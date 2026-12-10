@@ -9,6 +9,10 @@ const compile = @import("compile.zig");
 const L = @import("liveness.zig");
 const rt = @import("rt.zig");
 const conform = @import("conform.zig");
+const hint = @import("hint.zig");
+const evalcmd = @import("evalcmd.zig");
+const sim = @import("sim.zig");
+const mcp = @import("mcp.zig");
 
 const usage =
     \\tlz: explicit-state model checker for a TLA+ subset (TLC-compatible command line)
@@ -19,7 +23,15 @@ const usage =
     \\  -workers N|auto     search with N threads (default: one per core)
     \\  -deadlock           do not check for deadlock (overrides the cfg)
     \\  -json               print one JSON result object (the last line of stdout) instead of
-    \\                      TLC-style text
+    \\                      TLC-style text; every check ends with one, errors included
+    \\  -json=stream        -json plus -progress: NDJSON progress events, then the result
+    \\  -progress           report progress at most once a second (stderr; stdout NDJSON with -json)
+    \\  -maxstates N        stop after about N distinct states   (status "incomplete", exit 98)
+    \\  -maxdepth N         do not expand states deeper than N    (status "incomplete", exit 98)
+    \\  -timeout SECS       stop after SECS seconds, compiling included (status "incomplete", exit 98)
+    \\  -simulate [num=N]   random simulation: N behaviors (default 1000) from random initial states
+    \\  -depth N            simulation: steps per behavior (default 100)
+    \\  -seed N             simulation: the seed (the same seed repeats the run)
     \\  -budget SECS        how long the interpreter may try before the spec is compiled
     \\                      (default 2; with -interp: give up with exit 99 after SECS)
     \\  -interp             interpreter only         -compiled   compiled only
@@ -27,8 +39,9 @@ const usage =
     \\  -coverage [N]       per action (the disjuncts of Next, named by the operator they call):
     \\                      distinct new states found and successors generated, and a warning for
     \\                      actions that never fired; also in -json. N is ignored. Interpreter only.
-    \\  -fp N, -metadir DIR, -depth N, -seed N, -aril N, -lncheck M, -store S
+    \\  -fp N, -metadir DIR, -aril N, -lncheck M, -store S
     \\                      accepted and ignored
+    \\  -version            print the version
     \\
     \\Without -interp / -compiled, `tlz` (alias `tlz check`) is a hybrid: it emits Zig for the
     \\spec and looks for a binary built from that code in $TLZ_CACHE (default ~/.cache/tlz);
@@ -39,6 +52,10 @@ const usage =
     \\Other modes:
     \\  tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
     \\                                 (see `tlz conform -help`)
+    \\  tlz mcp                        a Model Context Protocol server (stdio) with the tools
+    \\                                 tlz_check, tlz_eval, tlz_simulate and tlz_conform
+    \\  tlz eval [options] SPEC 'EXPR' evaluate an expression, an invariant in a state, or an
+    \\                                 action's successors (see `tlz eval -help`)
     \\  tlz --parse Spec.tla...        parse only
     \\  tlz --emit-zig DIR [-config FILE.cfg] Spec.tla
     \\                                 write DIR/spec.zig, rt.zig, graph.zig, consts.bin (a compiled checker)
@@ -52,7 +69,8 @@ const usage =
     \\
     \\Exit codes: 0 success, 10 assumption false or not evaluable, 11 deadlock, 12 safety (invariant),
     \\13 liveness, 150 parse/semantic error, 151 config error, 255 evaluation error,
-    \\99 over the -budget (-interp only).
+    \\98 incomplete (-maxstates/-maxdepth/-timeout), 99 over the -budget (-interp only).
+    \\Agents: see AGENTS.md for the JSON format and a check-fix loop.
     \\
 ;
 
@@ -86,6 +104,28 @@ const conform_usage =
     \\
 ;
 
+const eval_usage =
+    \\tlz eval: evaluate an expression of a spec, with the cfg's constants
+    \\
+    \\Usage: tlz eval [options] SPEC[.tla] 'EXPR'
+    \\
+    \\  -config FILE     configuration file (default: SPEC.cfg; optional when the spec has no CONSTANTS)
+    \\  -state STATE     evaluate in this state: a predicate (x = 1 /\\ y = <<>>) or a JSON object
+    \\                   of variable values (paste a trace step, or its "stateText")
+    \\  -json            print one JSON object
+    \\
+    \\A constant expression prints its value. With -state, a state expression (an invariant, say)
+    \\prints its value in that state, and an action (Next, or Send("a")) lists the successors of
+    \\that state, each with the action that made it and the variables it changed.
+    \\
+    \\  tlz eval Spec.tla 'Cardinality(Nodes)'
+    \\  tlz eval Spec.tla 'TypeOK' -state 'x = 3 /\\ q = <<>>'
+    \\  tlz eval -json Spec.tla 'Next' -state '{"x": 3, "q": []}'
+    \\
+    \\Exit status: 0 evaluated, 255 evaluation error, 150/151 spec/config error.
+    \\
+;
+
 const Mode = enum { auto, interp, compiled };
 
 const Opts = struct {
@@ -108,7 +148,63 @@ const Opts = struct {
     behavior: bool = false,
     limit: usize = 100000,
     noconstraints: bool = false,
+    /// search bounds (outcome "incomplete", exit 98)
+    max_states: ?u64 = null,
+    max_depth: ?u64 = null,
+    timeout: ?f64 = null,
+    /// absolute end of -timeout (awake clock, ns), set once the options are read
+    deadline_ns: ?i96 = null,
+    /// progress reports while searching (NDJSON lines with -json)
+    progress: bool = false,
+    /// tlz eval: the expression and the -state predicate
+    eval_mode: bool = false,
+    eval_expr: ?[]const u8 = null,
+    eval_state: ?[]const u8 = null,
+    /// -simulate [num=N]: random behaviours instead of every state
+    simulate: bool = false,
+    sim_num: u64 = 1000,
+    sim_depth: u64 = 100,
+    seed: ?u64 = null,
 };
+
+/// Prints a progress report at most once a second: an NDJSON line on stdout
+/// with -json, a TLC-style line on stderr otherwise.
+const ProgressPrinter = struct {
+    io: std.Io,
+    json: bool,
+    t0: std.Io.Timestamp,
+    last_s: f64 = 0,
+
+    fn hook(pp: *ProgressPrinter) check.Progress {
+        return .{ .ctx = pp, .f = report };
+    }
+
+    fn report(ctx: *anyopaque, st: check.Stats) void {
+        const pp: *ProgressPrinter = @ptrCast(@alignCast(ctx));
+        const t = secsSince(pp.io, pp.t0);
+        if (t - pp.last_s < 1.0) return;
+        pp.last_s = t;
+        var buf: [512]u8 = undefined;
+        if (pp.json) {
+            var fw = std.Io.File.stdout().writer(pp.io, &buf);
+            fw.interface.print("{{\"event\":\"progress\",\"depth\":{d},\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"elapsed\":{d:.3}}}\n", .{ st.depth, st.generated, st.distinct, st.queue, t }) catch return;
+            fw.interface.flush() catch return;
+        } else std.debug.print("Progress({d}) at {d:.1} s: {d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ st.depth, t, st.generated, st.distinct, st.queue });
+    }
+};
+
+/// Where a setup problem is, and what may fix it.
+const Loc = struct {
+    file: ?[]const u8 = null,
+    line: u32 = 0,
+    col: u32 = 0,
+    hint: ?[]const u8 = null,
+};
+
+/// The fields every JSON result ends with: the tool version and the schema version.
+fn jsonTail(w: *std.Io.Writer) !void {
+    try w.print(",\"version\":\"{s}\",\"schema\":{d}", .{ rt.version, rt.schema });
+}
 
 /// Reports a problem that stops the run before (or instead of) a search.
 const Rep = struct {
@@ -116,30 +212,170 @@ const Rep = struct {
     io: std.Io,
     json: bool,
 
-    /// kind: "parse", "config" or "semantic" (as everystate's setup-error).
+    /// kind: "parse", "config", "semantic" (as everystate's setup-error) or
+    /// "unsupported" (valid TLA+ that tlz does not handle yet).
     fn fail(r: Rep, kind: []const u8, code: u8, comptime fmt: []const u8, args: anytype) u8 {
+        return r.failAt(kind, code, .{}, fmt, args);
+    }
+
+    fn failAt(r: Rep, kind: []const u8, code: u8, loc: Loc, comptime fmt: []const u8, args: anytype) u8 {
         const msg = std.fmt.allocPrint(r.a, fmt, args) catch "out of memory";
         if (r.json) {
-            rt.jsonSetupError(r.io, kind, msg);
-        } else std.debug.print("Error: {s}\n", .{msg});
+            var buf: [4096]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(r.io, &buf);
+            const w = &fw.interface;
+            r.setupJson(w, kind, msg, loc) catch {};
+            w.flush() catch {};
+        } else {
+            std.debug.print("Error: {s}\n", .{msg});
+            if (loc.hint) |h| std.debug.print("Hint: {s}\n", .{h});
+        }
         return code;
+    }
+
+    fn setupJson(_: Rep, w: *std.Io.Writer, kind: []const u8, msg: []const u8, loc: Loc) !void {
+        try w.writeAll("{\"status\":\"setup-error\",\"kind\":");
+        try rt.jsonStr(w, kind);
+        try w.writeAll(",\"message\":");
+        try rt.jsonStr(w, msg);
+        if (loc.file) |f| {
+            try w.writeAll(",\"file\":");
+            try rt.jsonStr(w, f);
+        }
+        if (loc.line > 0) try w.print(",\"line\":{d}", .{loc.line});
+        if (loc.col > 0) try w.print(",\"col\":{d}", .{loc.col});
+        if (loc.hint) |h| {
+            try w.writeAll(",\"hint\":");
+            try rt.jsonStr(w, h);
+        }
+        try jsonTail(w);
+        try w.writeAll("}\n");
     }
 
     /// An ASSUME that is false (status "assumption") or cannot be evaluated
     /// (status "error"): TLC's exit code 10 either way.
-    fn assume(r: Rep, status: []const u8, msg: []const u8) u8 {
+    fn assume(r: Rep, status: []const u8, msg: []const u8, loc: Loc) u8 {
         if (r.json) {
             var buf: [2048]u8 = undefined;
             var fw = std.Io.File.stdout().writer(r.io, &buf);
             const w = &fw.interface;
             w.print("{{\"status\":\"{s}\",\"message\":", .{status}) catch return 10;
             rt.jsonStr(w, msg) catch return 10;
-            w.writeAll(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0}\n") catch return 10;
+            w.writeAll(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0") catch return 10;
+            if (loc.file) |f| {
+                w.writeAll(",\"file\":") catch return 10;
+                rt.jsonStr(w, f) catch return 10;
+                w.print(",\"line\":{d},\"col\":{d}", .{ loc.line, loc.col }) catch return 10;
+            }
+            jsonTail(w) catch return 10;
+            w.writeAll("}\n") catch return 10;
             w.flush() catch return 10;
         } else std.debug.print("Error: {s}\n", .{msg});
         return 10;
     }
 };
+
+/// Line and column (1-based) of the first whole-word occurrence of `word` in
+/// `src` at or after line `from` (skips \* comments).
+fn findWord(src: []const u8, word: []const u8, from: u32) ?struct { line: u32, col: u32 } {
+    var line: u32 = 1;
+    var col: u32 = 1;
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        const ch = src[i];
+        if (ch == '\n') {
+            line += 1;
+            col = 1;
+            continue;
+        }
+        if (ch == '\\' and i + 1 < src.len and src[i + 1] == '*') {
+            while (i < src.len and src[i] != '\n') i += 1;
+            i -%= 1;
+            continue;
+        }
+        if (ch == '"') {
+            // a string literal: no words in it
+            i += 1;
+            col += 1;
+            while (i < src.len and src[i] != '"' and src[i] != '\n') : (i += 1) {
+                if (src[i] == '\\') {
+                    i += 1;
+                    col += 1;
+                }
+                col += 1;
+            }
+            // the loop's i += 1 moves past the closing quote, not past a newline
+            if (i < src.len and src[i] == '\n') i -= 1 else col += 1;
+            continue;
+        }
+        if (ch == '(' and i + 1 < src.len and src[i + 1] == '*') {
+            // (* block comment *): keep counting lines
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == ')')) : (i += 1) {
+                if (src[i] == '\n') {
+                    line += 1;
+                    col = 1;
+                } else col += 1;
+            }
+            i += 1;
+            col += 4;
+            continue;
+        }
+        if (line >= from and std.mem.startsWith(u8, src[i..], word)) {
+            const before_ok = i == 0 or !isWordChar(src[i - 1]);
+            const after = i + word.len;
+            const after_ok = after >= src.len or !isWordChar(src[after]);
+            if (before_ok and after_ok) return .{ .line = line, .col = col };
+        }
+        col += 1;
+    }
+    return null;
+}
+
+fn isWordChar(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '_';
+}
+
+/// Words of TLA+ that tlz does not parse yet (a parse error near one is "unsupported").
+const unsupported_words = [_][]const u8{ "INSTANCE", "LOCAL", "THEOREM", "LEMMA", "PROOF", "BY", "QED", "LAMBDA", "RECURSIVE" };
+
+fn parseUnsupported(near: []const u8) bool {
+    for (unsupported_words) |w| if (std.mem.eql(u8, near, w)) return true;
+    return false;
+}
+
+fn unsupportedHint(word: []const u8) []const u8 {
+    if (std.mem.eql(u8, word, "RECURSIVE")) return "delete the RECURSIVE declaration: tlz allows recursive operators, and uses before definitions, without it";
+    return "this TLA+ construct is not supported by tlz yet (see the README's What's supported)";
+}
+
+fn parseHint(near: []const u8) ?[]const u8 {
+    if (parseUnsupported(near)) return unsupportedHint(near);
+    if (std.mem.eql(u8, near, "==")) return "a definition must start at the beginning of a line or follow a complete expression";
+    return null;
+}
+
+/// The location of a name in a cfg (for "X is not defined" errors).
+fn cfgLoc(a: std.mem.Allocator, csrc: []const u8, cpath: []const u8, name: []const u8, p: *const E.Program) Loc {
+    var l = Loc{ .file = cpath };
+    if (findWord(csrc, name, 1)) |pos| {
+        l.line = pos.line;
+        l.col = pos.col;
+    }
+    var names: std.ArrayList([]const u8) = .empty;
+    for (p.m.defs) |d| names.append(a, d.name) catch break;
+    l.hint = hint.didYouMean(a, name, names.items);
+    return l;
+}
+
+/// The location of a resolver error in the spec.
+fn specLoc(src: []const u8, spath: []const u8, p: *const E.Program) Loc {
+    var l = Loc{ .file = spath, .line = p.err_line, .hint = p.err_hint };
+    if (p.err_name.len > 0) if (findWord(src, p.err_name, p.err_line)) |pos| if (pos.line == p.err_line) {
+        l.col = pos.col;
+    };
+    return l;
+}
 
 fn toValue(p: *E.Program, c: cfgp.CValue) !V.Value {
     return switch (c) {
@@ -207,6 +443,8 @@ const Prep = struct {
     prop_nodes: []*ast.Node,
     live: L.Live,
     check_deadlock: bool,
+    /// tlz eval: the first line of the appended definitions (0: none)
+    line_base: u32 = 0,
 };
 
 fn exists(io: std.Io, path: []const u8) bool {
@@ -230,17 +468,46 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     pr.spath = spath;
     pr.cpath = cpath;
 
-    const src = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
-        return rep.fail("semantic", 150, "Cannot find source file for module {s} ({s}).", .{ std.fs.path.stem(spath), spath });
-    const csrc = std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22)) catch
-        return rep.fail("config", 151, "TLC encountered the following error reading the configuration file {s}:\nFile not found.", .{cpath});
+    const src0 = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
+        return rep.failAt("semantic", 150, .{ .file = spath, .hint = "tlz reads SPEC.tla (and SPEC.cfg next to it); check the path" }, "Cannot find source file for module {s} ({s}).", .{ std.fs.path.stem(spath), spath });
+    var src = src0;
+    pr.line_base = 0;
+    if (o.eval_expr) |ex| {
+        // tlz eval: the state and the expression become two definitions at the end of the module
+        const sp = evalcmd.statePredicate(a, o.eval_state orelse "TRUE") catch
+            return rep.failAt("config", 151, .{ .hint = "-state takes a predicate (x = 1 /\\ y = 2) or a JSON object of variable values" }, "-state is not a predicate or a JSON object", .{});
+        var cut = src0.len;
+        var k: usize = src0.len;
+        while (k > 0) : (k -= 1) {
+            if (std.mem.startsWith(u8, src0[k - 1 ..], "====") and (k == 1 or src0[k - 2] == '\n')) {
+                cut = k - 1;
+                break;
+            }
+        }
+        const head = src0[0..cut];
+        pr.line_base = @intCast(std.mem.count(u8, head, "\n") + 2);
+        src = try std.fmt.allocPrint(a, "{s}\n{s} == {s}\n{s} == {s}\n{s}", .{ head, evalcmd.state_def, sp, evalcmd.expr_def, ex, src0[cut..] });
+    }
+    const csrc = std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22)) catch if (o.eval_mode) @as([]u8, @constCast("")) else return rep.failAt("config", 151, .{ .file = cpath, .hint = "write a cfg with INIT and NEXT (or SPECIFICATION) next to the spec, or pass -config FILE" }, "TLC encountered the following error reading the configuration file {s}:\nFile not found.", .{cpath});
 
     var diag: parser.Diag = .{};
-    const module = parser.parse(a, src, &diag) catch
-        return rep.fail("parse", 150, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
-    var cerr: []const u8 = "";
-    const cfg = cfgp.parse(a, csrc, &cerr) catch return rep.fail("config", 151, "{s}: {s}", .{ cpath, cerr });
-    if (cfg.unsupported) |w| return rep.fail("config", 151, "{s}: {s} is not supported yet", .{ cpath, w });
+    const module = parser.parse(a, src, &diag) catch {
+        if (pr.line_base > 0 and diag.line >= pr.line_base)
+            return rep.failAt("parse", 150, .{ .file = if (diag.line == pr.line_base) "<state>" else "<expr>", .hint = "check the expression's syntax" }, "in the {s}: {s} (near '{s}')", .{ if (diag.line == pr.line_base) "-state" else "expression", diag.msg, diag.near });
+        // a construct tlz does not support, up to the error, is the likely cause
+        // (on the error's line or the one before: the parser stops right after it)
+        const from = if (diag.line > 1) diag.line - 1 else 1;
+        for (unsupported_words) |w| if (findWord(src, w, from)) |pos| if (pos.line <= diag.line) {
+            return rep.failAt("unsupported", 150, .{ .file = spath, .line = pos.line, .col = pos.col, .hint = unsupportedHint(w) }, "{s}:{d}:{d}: {s} is not supported yet", .{ spath, pos.line, pos.col, w });
+        };
+        return rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = spath, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
+    };
+    var cdiag: cfgp.Diag = .{};
+    const cfg = cfgp.parse(a, csrc, &cdiag) catch {
+        const unsup = std.mem.indexOf(u8, cdiag.msg, "not supported") != null;
+        return rep.failAt(if (unsup) "unsupported" else "config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
+    };
+    if (cfg.unsupported) |w| return rep.failAt("unsupported", 151, .{ .file = cpath, .line = cfg.unsupported_line, .col = cfg.unsupported_col, .hint = "remove it from the cfg; tlz checks the full state space without it" }, "{s}: {s} is not supported yet", .{ cpath, w });
     pr.cfg = cfg;
     pr.check_deadlock = cfg.check_deadlock and !o.no_deadlock;
 
@@ -249,22 +516,28 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     // resolve every definition
     var r = E.Resolver{ .p = p };
     for (p.m.defs, 0..) |d, i| d.cov_id = @intCast(i + 1);
-    for (p.m.defs) |d| r.def(d) catch return rep.fail("semantic", 150, "{s}:{d}: {s}", .{ spath, p.err_line, p.err_msg });
-    for (p.m.assumes) |as| r.node(as.node) catch return rep.fail("semantic", 150, "{s}:{d}: {s}", .{ spath, p.err_line, p.err_msg });
+    for (p.m.defs) |d| r.def(d) catch {
+        if (pr.line_base > 0 and p.err_line >= pr.line_base)
+            return rep.failAt("semantic", 150, .{ .file = if (p.err_line == pr.line_base) "<state>" else "<expr>", .hint = p.err_hint }, "in the {s}: {s}", .{ if (p.err_line == pr.line_base) "-state" else "expression", p.err_msg });
+        return rep.failAt("semantic", 150, specLoc(src, spath, p), "{s}:{d}: {s}", .{ spath, p.err_line, p.err_msg });
+    };
+    for (p.m.assumes) |as| r.node(as.node) catch return rep.failAt("semantic", 150, specLoc(src, spath, p), "{s}:{d}: {s}", .{ spath, p.err_line, p.err_msg });
     // constants after the spec's strings, so their ids do not depend on the cfg
     p.consts = try a.alloc(V.Value, p.m.constants.len);
     for (p.m.constants, p.consts) |name, *slot| {
         const cv = for (cfg.constants.items) |c| {
             if (std.mem.eql(u8, c.name, name)) break c.val;
-        } else return rep.fail("config", 151, "constant {s} has no value in {s}", .{ name, cpath });
+        } else return rep.failAt("config", 151, .{ .file = cpath, .hint = try std.fmt.allocPrint(a, "add `{s} = <value>` under CONSTANTS in {s}", .{ name, cpath }) }, "constant {s} has no value in {s}", .{ name, cpath });
         slot.* = try toValue(p, cv);
     }
 
     // Init and Next
     var init_node: *ast.Node = undefined;
     var next_node: *ast.Node = undefined;
-    if (cfg.specification) |spec_name| {
-        const sd = p.m.findDef(spec_name) orelse return rep.fail("config", 151, "The specification {s} specified in the configuration file\nis not defined in the specification.", .{spec_name});
+    if (o.eval_mode and cfg.specification == null and (cfg.init == null or cfg.next == null)) {
+        // tlz eval needs neither
+    } else if (cfg.specification) |spec_name| {
+        const sd = p.m.findDef(spec_name) orelse return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, spec_name, p), "The specification {s} specified in the configuration file\nis not defined in the specification.", .{spec_name});
         var parts: std.ArrayList(*ast.Node) = .empty;
         try flattenConj(a, sd.body, &parts);
         var inits: std.ArrayList(*ast.Node) = .empty;
@@ -277,16 +550,16 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             .fairness => {},
             else => if (!isFairnessPart(part)) try inits.append(a, part),
         };
-        if (!found_next or inits.items.len == 0) return rep.fail("config", 151, "{s} is not of the form Init /\\ [][Next]_vars", .{spec_name});
+        if (!found_next or inits.items.len == 0) return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, spec_name, p), "{s} is not of the form Init /\\ [][Next]_vars", .{spec_name});
         if (inits.items.len == 1) init_node = inits.items[0] else {
             init_node = try a.create(ast.Node);
             init_node.* = .{ .line = sd.line, .data = .{ .conj = try inits.toOwnedSlice(a) } };
         }
     } else {
-        init_node = try identNode(a, cfg.init orelse return rep.fail("config", 151, "cfg has neither SPECIFICATION nor INIT", .{}));
-        next_node = try identNode(a, cfg.next orelse return rep.fail("config", 151, "cfg has no NEXT", .{}));
-        r.node(init_node) catch return rep.fail("config", 151, "{s}", .{p.err_msg});
-        r.node(next_node) catch return rep.fail("config", 151, "{s}", .{p.err_msg});
+        init_node = try identNode(a, cfg.init orelse return rep.failAt("config", 151, .{ .file = cpath, .hint = "add `INIT Init` and `NEXT Next` (or `SPECIFICATION Spec`) to the cfg" }, "cfg has neither SPECIFICATION nor INIT", .{}));
+        next_node = try identNode(a, cfg.next orelse return rep.failAt("config", 151, .{ .file = cpath, .hint = "add `NEXT Next` to the cfg" }, "cfg has no NEXT", .{}));
+        r.node(init_node) catch return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, cfg.init.?, p), "{s}", .{p.err_msg});
+        r.node(next_node) catch return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, cfg.next.?, p), "{s}", .{p.err_msg});
     }
     p.init = init_node;
     p.next = next_node;
@@ -294,7 +567,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     const invs = try a.alloc(*ast.Node, cfg.invariants.items.len);
     for (cfg.invariants.items, invs) |name, *n| {
         n.* = try identNode(a, name);
-        r.node(n.*) catch return rep.fail("config", 151, "The invariant {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
+        r.node(n.*) catch return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, name, p), "The invariant {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
     }
     p.invariants = invs;
     p.invariant_names = cfg.invariants.items;
@@ -302,25 +575,25 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     const prop_nodes = try a.alloc(*ast.Node, cfg.properties.items.len);
     for (cfg.properties.items, prop_nodes) |name, *n| {
         n.* = try identNode(a, name);
-        r.node(n.*) catch return rep.fail("config", 151, "The property {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
+        r.node(n.*) catch return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, name, p), "The property {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
     }
     pr.prop_nodes = prop_nodes;
     const cons = try a.alloc(*ast.Node, cfg.constraints.items.len);
     for (cfg.constraints.items, cons) |name, *n| {
         n.* = try identNode(a, name);
-        r.node(n.*) catch return rep.fail("config", 151, "The constraint {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
+        r.node(n.*) catch return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, name, p), "The constraint {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
     }
     p.constraints = cons;
     p.constraint_names = cfg.constraints.items;
     const acons = try a.alloc(*ast.Node, cfg.action_constraints.items.len);
     for (cfg.action_constraints.items, acons) |name, *n| {
         n.* = try identNode(a, name);
-        r.node(n.*) catch return rep.fail("config", 151, "The action constraint {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
+        r.node(n.*) catch return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, name, p), "The action constraint {s} specified in the configuration file\nis not defined in the specification ({s}).", .{ name, p.err_msg });
     }
     p.action_constraints = acons;
     p.action_constraint_names = cfg.action_constraints.items;
     if (prop_nodes.len > 0 and (cons.len > 0 or acons.len > 0))
-        return rep.fail("config", 151, "{s}: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported", .{cpath});
+        return rep.failAt("unsupported", 151, .{ .file = cpath, .hint = "check the PROPERTY in a cfg without CONSTRAINT / ACTION_CONSTRAINT" }, "{s}: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported", .{cpath});
 
     // Evaluate constant-level zero-arity definitions once.
     for (p.m.defs) |d| {
@@ -335,12 +608,12 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
 
     // ASSUME statements, now that the constants are bound (TLC: exit 10)
     for (p.m.assumes) |as| {
-        if (E.readsState(as.node)) return rep.fail("semantic", 150, "{s}:{d}: an ASSUME cannot refer to a variable", .{ spath, as.l1 });
+        if (E.readsState(as.node)) return rep.failAt("semantic", 150, .{ .file = spath, .line = as.l1, .col = as.c1 }, "{s}:{d}: an ASSUME cannot refer to a variable", .{ spath, as.l1 });
         const loc = try std.fmt.allocPrint(a, "line {d}, col {d} to line {d}, col {d} of module {s}", .{ as.l1, as.c1, as.l2, as.c2, p.m.name });
         var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
         const ok = c.evalBool(as.node, null) catch
-            return rep.assume("error", try std.fmt.allocPrint(a, "Evaluating assumption {s} failed.\n{s}", .{ loc, c.err_msg }));
-        if (!ok) return rep.assume("assumption", try std.fmt.allocPrint(a, "Assumption {s} is false.", .{loc}));
+            return rep.assume("error", try std.fmt.allocPrint(a, "Evaluating assumption {s} failed.\n{s}", .{ loc, c.err_msg }), .{ .file = spath, .line = as.l1, .col = as.c1 });
+        if (!ok) return rep.assume("assumption", try std.fmt.allocPrint(a, "Assumption {s} is false.", .{loc}), .{ .file = spath, .line = as.l1, .col = as.c1 });
     }
 
     // Fold closed constant subexpressions everywhere.
@@ -360,7 +633,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         if (cfg.specification) |spec_name| {
             const sd = p.m.findDef(spec_name).?;
             lc.fairness(sd.body, null) catch |e| switch (e) {
-                error.Unsupported => return rep.fail("config", 151, "{s}: {s}", .{ cpath, lc.err }),
+                error.Unsupported => return rep.failAt("unsupported", 151, .{ .file = cpath }, "{s}: {s}", .{ cpath, lc.err }),
                 else => return e,
             };
         }
@@ -368,7 +641,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         for (prop_nodes, cfg.properties.items) |n, name| {
             lc.name = name;
             lc.prop(n, null) catch |e| switch (e) {
-                error.Unsupported => return rep.fail("config", 151, "{s}: {s}", .{ cpath, lc.err }),
+                error.Unsupported => return rep.failAt("unsupported", 151, .{ .file = cpath }, "{s}: {s}", .{ cpath, lc.err }),
                 else => return e,
             };
         }
@@ -405,7 +678,8 @@ fn note(o: *const Opts, comptime fmt: []const u8, args: anytype) void {
     if (!o.json or o.verbose) std.debug.print("tlz: " ++ fmt ++ "\n", args);
 }
 
-fn writeState(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, st: []const V.Value) !void {
+/// A state as {"var": TLA+ text, ...} (the format of schema 1's "state").
+fn writeStateText(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, st: []const V.Value) !void {
     try w.writeAll("{");
     for (st, p.m.variables, 0..) |v, name, k| {
         if (k > 0) try w.writeByte(',');
@@ -417,6 +691,45 @@ fn writeState(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, st: 
         try rt.jsonStr(w, vb.written());
     }
     try w.writeAll("}");
+}
+
+/// A state as {"var": JSON value, ...}: the format `tlz conform` reads.
+fn writeStateJson(w: *std.Io.Writer, p: *const E.Program, st: []const V.Value) !void {
+    try w.writeAll("{");
+    for (st, p.m.variables, 0..) |v, name, k| {
+        if (k > 0) try w.writeByte(',');
+        try rt.jsonStr(w, name);
+        try w.writeByte(':');
+        try conform.writeValueJson(p.intern.names.items, w, v);
+    }
+    try w.writeAll("}");
+}
+
+/// ,"trace":[{"action", "changed", "state", "stateText"}, ...]: the step's
+/// action (null for an initial state), the variables it changed, and the state.
+fn writeTrace(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, tr: []const []const V.Value, labels: ?[]const u32) !void {
+    try w.writeAll(",\"trace\":[");
+    for (tr, 0..) |st, k| {
+        if (k > 0) try w.writeByte(',');
+        if (k == 0) try w.writeAll("{\"action\":null") else {
+            try w.writeAll("{\"action\":");
+            try rt.jsonStr(w, if (labels) |ls| E.labelName(p, ls[k], a) else "Next");
+            try w.writeAll(",\"changed\":[");
+            var n: usize = 0;
+            for (st, tr[k - 1], p.m.variables) |x, y, name| if (!V.eql(x, y)) {
+                if (n > 0) try w.writeByte(',');
+                try rt.jsonStr(w, name);
+                n += 1;
+            };
+            try w.writeByte(']');
+        }
+        try w.writeAll(",\"state\":");
+        try writeStateJson(w, p, st);
+        try w.writeAll(",\"stateText\":");
+        try writeStateText(a, w, p, st);
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
 }
 
 /// One line of the coverage report: an action and its counts.
@@ -445,7 +758,10 @@ fn coverageReport(a: std.mem.Allocator, p: *const E.Program, res: check.Result, 
     return lines.items;
 }
 
-fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res: check.Result, coverage: bool) !void {
+/// How a result came about, for the JSON tail.
+const RunInfo = struct { path: []const u8, secs: f64, spath: []const u8 };
+
+fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res: check.Result, coverage: bool, info: RunInfo) !void {
     const trace: ?[]const []const V.Value = res.trace orelse if (res.bad_state) |b| blk: {
         const one = try a.alloc([]const V.Value, 1);
         one[0] = b;
@@ -458,7 +774,7 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
         .deadlock => try w.writeAll("\"deadlock\""),
         .property => try w.writeAll("\"liveness\""),
         .eval_error => try w.writeAll("\"error\""),
-        .budget => try w.writeAll("\"budget\""),
+        .budget, .bound => try w.writeAll("\"incomplete\""),
     }
     if (res.outcome == .invariant or res.outcome == .property) {
         try w.writeAll(",\"name\":");
@@ -467,6 +783,15 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
     if (res.outcome == .eval_error) {
         try w.writeAll(",\"message\":");
         try rt.jsonStr(w, res.err_msg);
+        try w.writeAll(",\"file\":");
+        try rt.jsonStr(w, info.spath);
+        if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line});
+        if (res.trace != null) try w.writeAll(",\"hint\":\"the error happened while expanding the last state of the trace (computing its successors or checking them)\"");
+    }
+    if (res.outcome == .budget or res.outcome == .bound) {
+        try w.writeAll(",\"reason\":");
+        try rt.jsonStr(w, if (res.outcome == .budget) "budget" else @tagName(res.bound));
+        try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
     }
     // like everystate, a violation in an initial state counts that state
     const at_init = res.outcome == .invariant and trace != null and trace.?.len == 1;
@@ -474,20 +799,7 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
     if (res.outcome == .property) {
         if (res.back_to) |k| try w.print(",\"loopTo\":{d}", .{k}) else try w.writeAll(",\"loopTo\":-1");
     }
-    if (trace) |tr| {
-        try w.writeAll(",\"trace\":[");
-        for (tr, 0..) |st, k| {
-            if (k > 0) try w.writeByte(',');
-            if (k == 0) try w.writeAll("{\"action\":null,\"state\":") else {
-                try w.writeAll("{\"action\":");
-                try rt.jsonStr(w, if (res.trace_labels) |ls| E.labelName(p, ls[k], a) else "Next");
-                try w.writeAll(",\"state\":");
-            }
-            try writeState(a, w, p, st);
-            try w.writeByte('}');
-        }
-        try w.writeByte(']');
-    }
+    if (trace) |tr| try writeTrace(a, w, p, tr, res.trace_labels);
     if (coverage) {
         var never: std.ArrayList([]const u8) = .empty;
         const lines = try coverageReport(a, p, res, &never);
@@ -505,6 +817,8 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
         }
         try w.writeAll("]}");
     }
+    try w.print(",\"path\":\"{s}\",\"elapsed\":{d:.3}", .{ info.path, info.secs });
+    try jsonTail(w);
     try w.writeAll("}\n");
 }
 
@@ -516,6 +830,7 @@ fn exitCode(res: check.Result) u8 {
         .property => 13,
         .eval_error => 255,
         .budget => 99,
+        .bound => 98,
     };
 }
 
@@ -526,18 +841,28 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
     const p = &pr.p;
     const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
     if (over == null and !o.json) std.debug.print("tlz: checking {s} with {s} on {d} worker(s)\n", .{ pr.spath, pr.cpath, o.workers });
-    const res = check.run(p, .{ .threads = o.workers, .check_deadlock = pr.check_deadlock, .io = io, .stats = o.stats, .budget_s = budget, .live = live, .coverage = o.coverage }) catch |e| {
+    var pp = ProgressPrinter{ .io = io, .json = o.json, .t0 = t0 };
+    const res = check.run(p, .{
+        .threads = o.workers,
+        .check_deadlock = pr.check_deadlock,
+        .io = io,
+        .stats = o.stats,
+        .budget_s = budget,
+        .live = live,
+        .coverage = o.coverage,
+        .max_states = o.max_states,
+        .max_depth = o.max_depth,
+        .deadline_ns = o.deadline_ns,
+        .progress = if (o.progress) pp.hook() else null,
+    }) catch |e| {
         const rep = Rep{ .a = a, .io = io, .json = o.json };
         return rep.fail("semantic", 255, "{s}", .{@errorName(e)});
     };
-    if (res.outcome == .budget) {
-        if (over) |f| {
-            f.* = true;
-            return 99;
-        }
-        std.debug.print("tlz: over the {d} s budget at depth {d}\n", .{ budget.?, res.depth });
+    if (res.outcome == .budget) if (over) |f| {
+        f.* = true;
+        budget_stats = .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = res.queue_left };
         return 99;
-    }
+    };
     const secs = secsSince(io, t0);
     const code = exitCode(res);
     if (path_note) |n| note(o, "{s}", .{n});
@@ -545,7 +870,7 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
     var buf: [4096]u8 = undefined;
     if (o.json) {
         var fw = std.Io.File.stdout().writer(io, &buf);
-        try jsonResult(a, &fw.interface, p, res, o.coverage);
+        try jsonResult(a, &fw.interface, p, res, o.coverage, .{ .path = "interp", .secs = secs, .spath = pr.spath });
         try fw.interface.flush();
         return code;
     }
@@ -598,8 +923,30 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
             if (res.back_to) |k| try w.print("Back to state {d}: <Next>\n\n", .{k + 1});
             if (res.stutter) try w.print("Stuttering\n\n", .{});
         },
-        .budget => unreachable,
-        .eval_error => try w.print("Error: {s}:{d}: {s}\n", .{ pr.spath, res.err_line, res.err_msg }),
+        .budget, .bound => {
+            const why = switch (res.bound) {
+                .maxstates => "-maxstates reached",
+                .maxdepth => "-maxdepth reached",
+                .timeout => "-timeout reached",
+                .none => "over the -budget",
+            };
+            try w.print("Search stopped early ({s}): no error was found in the states explored so far, but not every state was explored.\n", .{why});
+        },
+        .eval_error => {
+            try w.print("Error: {s}:{d}: {s}\n", .{ pr.spath, res.err_line, res.err_msg });
+            if (res.trace) |trace| {
+                try w.print("Error: The error happened while expanding the last state of this behavior:\n", .{});
+                for (trace, 0..) |st, k| {
+                    if (k == 0) try w.print("State 1: <Initial predicate>\n", .{}) else try w.print("State {d}: <{s}>\n", .{ k + 1, if (res.trace_labels) |ls| E.labelName(p, ls[k], a) else "Next" });
+                    for (st, module.variables) |v, name| {
+                        try w.print("/\\ {s} = ", .{name});
+                        try V.format(v, p.intern.names.items, w);
+                        try w.print("\n", .{});
+                    }
+                    try w.print("\n", .{});
+                }
+            }
+        },
     }
     if (o.coverage) {
         var never: std.ArrayList([]const u8) = .empty;
@@ -611,6 +958,95 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
     try w.print("{d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.generated, res.distinct, res.queue_left });
     try w.print("The depth of the complete state graph search is {d}.\n", .{res.depth});
     try w.print("Finished in {d:.2} s ({d:.1} M states/s).\n", .{ secs, @as(f64, @floatFromInt(res.generated)) / secs / 1e6 });
+    try w.flush();
+    return code;
+}
+
+// ------------------------------------------------------------ simulation
+
+fn printTraceText(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32) !void {
+    for (trace, 0..) |st, k| {
+        if (k == 0) try w.print("State 1: <Initial predicate>\n", .{}) else try w.print("State {d}: <{s}>\n", .{ k + 1, if (labels) |ls| E.labelName(p, ls[k], a) else "Next" });
+        for (st, p.m.variables) |v, name| {
+            try w.print("/\\ {s} = ", .{name});
+            try V.format(v, p.intern.names.items, w);
+            try w.print("\n", .{});
+        }
+        try w.print("\n", .{});
+    }
+}
+
+fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const p = &pr.p;
+    const seed = o.seed orelse blk: {
+        var b: [8]u8 = undefined;
+        io.random(&b);
+        break :blk std.mem.readInt(u64, &b, .little) >> 11;
+    };
+    const res = try sim.run(p, .{ .num = o.sim_num, .depth = o.sim_depth, .seed = seed, .check_deadlock = pr.check_deadlock, .io = io, .deadline_ns = o.deadline_ns }, a);
+    const secs = secsSince(io, t0);
+    const code: u8 = switch (res.outcome) {
+        .ok => 0,
+        .invariant => 12,
+        .deadlock => 11,
+        .eval_error => 255,
+        .timeout => 98,
+    };
+    var buf: [4096]u8 = undefined;
+    if (o.json) {
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        const w = &fw.interface;
+        try w.writeAll("{\"status\":");
+        try w.writeAll(switch (res.outcome) {
+            .ok => "\"ok\"",
+            .invariant => if (res.trace != null and res.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\"",
+            .deadlock => "\"deadlock\"",
+            .eval_error => "\"error\"",
+            .timeout => "\"incomplete\",\"reason\":\"timeout\"",
+        });
+        if (res.outcome == .invariant) {
+            try w.writeAll(",\"name\":");
+            try rt.jsonStr(w, res.name);
+        }
+        if (res.outcome == .eval_error) {
+            try w.writeAll(",\"message\":");
+            try rt.jsonStr(w, res.err_msg);
+            try w.writeAll(",\"file\":");
+            try rt.jsonStr(w, pr.spath);
+            if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line});
+        }
+        try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d},\"aril\":0", .{ res.generated, res.depth, res.traces, res.seed });
+        if (res.outcome == .ok or res.outcome == .timeout)
+            try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
+        if (pr.prop_nodes.len > 0) {
+            try w.writeAll(",\"propertiesNotChecked\":[");
+            for (pr.cfg.properties.items, 0..) |nm, k| {
+                if (k > 0) try w.writeByte(',');
+                try rt.jsonStr(w, nm);
+            }
+            try w.writeByte(']');
+        }
+        if (res.trace) |tr| try writeTrace(a, w, p, tr, res.labels);
+        try w.print(",\"path\":\"interp\",\"elapsed\":{d:.3}", .{secs});
+        try jsonTail(w);
+        try w.writeAll("}\n");
+        try w.flush();
+        return code;
+    }
+    var fw = std.Io.File.stderr().writer(io, &buf);
+    const w = &fw.interface;
+    try w.print("Running random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ res.seed, o.sim_num, o.sim_depth });
+    if (pr.prop_nodes.len > 0) try w.print("Warning: PROPERTIES are not checked in simulation.\n", .{});
+    switch (res.outcome) {
+        .ok => try w.print("No error was found in {d} behaviors (this samples the state space; it is not a proof).\n", .{res.traces}),
+        .timeout => try w.print("Stopped at -timeout after {d} behaviors: no error was found (not a proof).\n", .{res.traces}),
+        .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{res.name}),
+        .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
+        .eval_error => try w.print("Error: {s}:{d}: {s}\n", .{ pr.spath, res.err_line, res.err_msg }),
+    }
+    if (res.trace) |tr| try printTraceText(a, w, p, tr, res.labels);
+    try w.print("The number of states generated: {d}\nSimulation using seed {d}\nFinished in {d:.2} s.\n", .{ res.generated, res.seed, secs });
     try w.flush();
     return code;
 }
@@ -650,19 +1086,62 @@ fn haveZig(io: std.Io) bool {
     return childCode(term) == 0;
 }
 
-fn runBinary(a: std.mem.Allocator, io: std.Io, o: *const Opts, bin: []const u8, consts: []const u8) !u8 {
+fn runBinary(a: std.mem.Allocator, io: std.Io, o: *const Opts, bin: []const u8, consts: []const u8, spath: []const u8) !u8 {
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ bin, "-workers", try std.fmt.allocPrint(a, "{d}", .{o.workers}), "-consts", consts });
+    try argv.appendSlice(a, &.{ bin, "-workers", try std.fmt.allocPrint(a, "{d}", .{o.workers}), "-consts", consts, "-file", spath });
     if (o.json) try argv.append(a, "-json");
+    if (o.progress) try argv.append(a, "-progress");
+    if (o.max_states) |n| try argv.appendSlice(a, &.{ "-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
+    if (o.max_depth) |n| try argv.appendSlice(a, &.{ "-maxdepth", try std.fmt.allocPrint(a, "{d}", .{n}) });
+    if (o.deadline_ns) |d| {
+        const left = @max(0, d - std.Io.Timestamp.now(io, .awake).nanoseconds);
+        try argv.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d:.3}", .{@as(f64, @floatFromInt(left)) / 1e9}) });
+    }
+    const rep = Rep{ .a = a, .io = io, .json = o.json };
     var child = std.process.spawn(io, .{ .argv = argv.items }) catch |e| {
-        const rep = Rep{ .a = a, .io = io, .json = o.json };
         return rep.fail("semantic", 255, "cannot run {s}: {s}", .{ bin, @errorName(e) });
     };
-    return childCode(try child.wait(io));
+    const term = try child.wait(io);
+    if (term == .signal) {
+        // it printed nothing (or not all): say what happened
+        const code = childCode(term);
+        if (o.json) {
+            var buf: [1024]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &buf);
+            const w = &fw.interface;
+            try w.print("\n{{\"status\":\"error\",\"message\":\"the compiled checker was killed by signal {d}\",\"hint\":\"often out of memory: add a CONSTRAINT, use -maxstates, or fewer -workers\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\"", .{@intFromEnum(term.signal)});
+            try jsonTail(w);
+            try w.writeAll("}\n");
+            try w.flush();
+        } else std.debug.print("Error: the compiled checker was killed by signal {d} (often out of memory)\n", .{@intFromEnum(term.signal)});
+        return code;
+    }
+    return childCode(term);
 }
 
-/// Builds the binary for spec.zig/rt.zig into `<cache>/<hash>/spec`; null if zig fails.
-fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted) !?[]const u8 {
+/// Kills a child process (the zig build) at a deadline, unless it is done first.
+const Watchdog = struct {
+    io: std.Io,
+    pid: std.process.Child.Id,
+    deadline_ns: ?i96,
+    done: std.atomic.Value(bool) = .init(false),
+    killed: bool = false,
+
+    fn run(d: *Watchdog) void {
+        while (!d.done.load(.acquire)) {
+            if (std.Io.Timestamp.now(d.io, .awake).nanoseconds >= d.deadline_ns.?) {
+                std.posix.kill(d.pid, .KILL) catch {};
+                d.killed = true;
+                return;
+            }
+            d.io.sleep(.fromMilliseconds(50), .awake) catch return;
+        }
+    }
+};
+
+/// Builds the binary for spec.zig/rt.zig into `<cache>/<hash>/spec`; null if zig
+/// fails (or is killed at `deadline_ns`).
+fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, deadline_ns: ?i96) !?[]const u8 {
     const cwd = std.Io.Dir.cwd();
     var sfx: [8]u8 = undefined;
     randomSuffix(io, &sfx);
@@ -682,7 +1161,13 @@ fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []cons
         cwd.deleteTree(io, tmp) catch {};
         return null;
     };
-    const ok = childCode(try child.wait(io)) == 0;
+    // -timeout: a watchdog kills the build when time is up
+    var dog = Watchdog{ .io = io, .pid = child.id.?, .deadline_ns = deadline_ns };
+    const dog_t: ?std.Thread = if (deadline_ns != null) std.Thread.spawn(.{}, Watchdog.run, .{&dog}) catch null else null;
+    const term = child.wait(io);
+    dog.done.store(true, .release);
+    if (dog_t) |t| t.join();
+    const ok = childCode(try term) == 0;
     if (!ok) {
         cwd.deleteTree(io, tmp) catch {};
         return null;
@@ -698,8 +1183,26 @@ fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []cons
     return bin;
 }
 
+/// The counts of the interpreter's run that went over its -budget (hybrid).
+var budget_stats: check.Stats = .{ .depth = 0, .generated = 0, .distinct = 0, .queue = 0 };
+
+/// -timeout ran out while the compiled checker was being built.
+fn timedOutBuilding(rep: Rep, o: *const Opts, secs: f64) u8 {
+    if (o.json) {
+        var buf: [1024]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(rep.io, &buf);
+        const w = &fw.interface;
+        w.print("{{\"status\":\"incomplete\",\"reason\":\"timeout\",\"hint\":\"-timeout ran out while compiling the spec (the interpreter alone did not finish within -budget). Raise -timeout, or use -interp\",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d},\"path\":\"interp\",\"elapsed\":{d:.3}", .{ budget_stats.generated, budget_stats.distinct, budget_stats.queue, budget_stats.depth, secs }) catch return 98;
+        jsonTail(w) catch return 98;
+        w.writeAll("}\n") catch return 98;
+        w.flush() catch return 98;
+    } else std.debug.print("Search stopped early (-timeout reached while compiling the spec): no error was found, but not every state was explored.\n", .{});
+    return 98;
+}
+
 fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const io = init.io;
+    const t_run = std.Io.Timestamp.now(io, .awake);
     const rep = Rep{ .a = init.arena.allocator(), .io = io, .json = o.json };
     // scratch memory for everything the compiler touches
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -768,8 +1271,12 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         }
         const t0 = std.Io.Timestamp.now(io, .awake);
         cwd.createDirPath(io, cache) catch {};
-        bin = try buildBinary(a, io, cache, hash, e);
+        bin = try buildBinary(a, io, cache, hash, e, o.deadline_ns);
         build_s = secsSince(io, t0);
+        if (bin == null and o.deadline_ns != null and std.Io.Timestamp.now(io, .awake).nanoseconds >= o.deadline_ns.?) {
+            // out of time while building: report what the interpreter did not finish
+            return timedOutBuilding(rep, o, secsSince(io, t_run));
+        }
         if (bin == null) {
             note(o, "zig build failed: using the interpreter", .{});
             var arena3 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -792,16 +1299,32 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const cpath = try std.fmt.allocPrint(a, "{s}/consts.bin", .{wd});
     cwd.writeFile(io, .{ .sub_path = cpath, .data = e.blob }) catch return rep.fail("semantic", 255, "cannot write {s}", .{cpath});
     note(o, "{s}", .{how});
-    return runBinary(a, io, o, bin.?, cpath);
+    return runBinary(a, io, o, bin.?, cpath, epr.spath);
 }
 
 // ------------------------------------------------------------------- main
 
+/// Every option tlz knows, for "did you mean" hints.
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed" };
+
 /// Options that take a value and are accepted for TLC compatibility, then ignored.
-const ignored_with_value = [_][]const u8{ "fp", "metadir", "depth", "seed", "aril", "lncheck", "store", "checkpoint", "recover", "dumpTrace", "tool-dir" };
+const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "dumpTrace", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
 
 pub fn main(init: std.process.Init) !u8 {
+    return realMain(init) catch |e| {
+        // with -json, even an internal error ends in one JSON object
+        const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
+        const json = for (args) |x| {
+            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream")) break true;
+        } else false;
+        if (!json) return e;
+        const rep = Rep{ .a = init.arena.allocator(), .io = init.io, .json = true };
+        return rep.failAt("internal", 255, .{ .hint = "this is a bug in tlz; please report it with the spec" }, "internal error: {s}", .{@errorName(e)});
+    };
+}
+
+fn realMain(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
@@ -812,12 +1335,36 @@ pub fn main(init: std.process.Init) !u8 {
     if (i < args.len and std.mem.eql(u8, args[i], "check")) i += 1 else if (i < args.len and std.mem.eql(u8, args[i], "conform")) {
         o.conform = true;
         i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "eval")) {
+        o.eval_mode = true;
+        i += 1;
     }
     // setup problems found while reading the options
     var bad: ?[]const u8 = null;
+    var bad_hint: ?[]const u8 = null;
+    if (i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
+    if (i < args.len and std.mem.eql(u8, args[i], "version")) {
+        var vb: [64]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &vb);
+        try fw.interface.print("tlz {s}\n", .{rt.version});
+        try fw.interface.flush();
+        return 0;
+    }
     args: while (i < args.len) : (i += 1) {
         const x = args[i];
-        if (x.len < 2 or x[0] != '-') {
+        const looks_option = x.len >= 2 and x[0] == '-' and blk: {
+            // in tlz eval, an operand like -1 is the expression, not an option
+            if (!o.eval_mode or o.spec == null or o.eval_expr != null) break :blk true;
+            const nm = if (std.mem.startsWith(u8, x, "--")) x[2..] else x[1..];
+            for (known_options) |k| if (std.mem.eql(u8, nm, k)) break :blk true;
+            break :blk std.mem.eql(u8, nm, "state");
+        };
+        if (!looks_option) {
+            // tlz eval SPEC EXPR: the second operand is the expression (it may start with -)
+            if (o.eval_mode and o.spec != null) {
+                o.eval_expr = x;
+                continue;
+            }
             try paths.append(a, x);
             o.spec = x;
             continue;
@@ -852,6 +1399,67 @@ pub fn main(init: std.process.Init) !u8 {
                 bad = "-budget needs a number of seconds";
                 break;
             };
+        } else if (eq(u8, name, "maxstates") or eq(u8, name, "maxdepth") or eq(u8, name, "timeout")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = try std.fmt.allocPrint(a, "-{s} needs a value", .{name});
+                break;
+            }
+            if (eq(u8, name, "timeout")) {
+                o.timeout = std.fmt.parseFloat(f64, args[i]) catch {
+                    bad = "-timeout needs a number of seconds";
+                    break;
+                };
+            } else {
+                const n = std.fmt.parseInt(u64, args[i], 10) catch {
+                    bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
+                    break;
+                };
+                if (eq(u8, name, "maxstates")) o.max_states = n else o.max_depth = n;
+            }
+        } else if (o.eval_mode and eq(u8, name, "state")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-state needs a predicate or a JSON object";
+                break;
+            }
+            o.eval_state = args[i];
+        } else if (eq(u8, name, "simulate")) {
+            o.simulate = true;
+            // TLC / everystate: -simulate [num=N][,file=PREFIX]
+            if (i + 1 < args.len and (std.mem.startsWith(u8, args[i + 1], "num=") or std.mem.startsWith(u8, args[i + 1], "file="))) {
+                i += 1;
+                var it = std.mem.splitScalar(u8, args[i], ',');
+                while (it.next()) |part| if (std.mem.startsWith(u8, part, "num=")) {
+                    o.sim_num = std.fmt.parseInt(u64, part[4..], 10) catch {
+                        bad = "-simulate num=N needs a number";
+                        break :args;
+                    };
+                };
+            }
+        } else if (eq(u8, name, "depth") or eq(u8, name, "seed")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
+                break;
+            }
+            // TLC allows a negative seed
+            const n: u64 = std.fmt.parseInt(u64, args[i], 10) catch @bitCast(std.fmt.parseInt(i64, args[i], 10) catch {
+                bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
+                break;
+            });
+            if (eq(u8, name, "depth")) o.sim_depth = n else o.seed = n;
+        } else if (eq(u8, name, "progress")) {
+            o.progress = true;
+        } else if (eq(u8, name, "json=stream")) {
+            o.json = true;
+            o.progress = true;
+        } else if (eq(u8, name, "version")) {
+            var vb: [64]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &vb);
+            try fw.interface.print("tlz {s}\n", .{rt.version});
+            try fw.interface.flush();
+            return 0;
         } else if (eq(u8, name, "emit-zig")) {
             i += 1;
             if (i >= args.len) {
@@ -901,7 +1509,7 @@ pub fn main(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "v") or eq(u8, name, "verbose")) {
             o.verbose = true;
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
-            std.debug.print("{s}", .{if (o.conform) conform_usage else usage});
+            std.debug.print("{s}", .{if (o.conform) conform_usage else if (o.eval_mode) eval_usage else usage});
             return 0;
         } else {
             for (ignored_with_value) |n| if (eq(u8, name, n)) {
@@ -910,13 +1518,16 @@ pub fn main(init: std.process.Init) !u8 {
             };
             for (ignored_flags) |n| if (eq(u8, name, n)) continue :args;
             bad = try std.fmt.allocPrint(a, "unknown option {s}", .{x});
+            bad_hint = hint.didYouMean(a, name, &known_options);
             break;
         }
     }
     const rep = Rep{ .a = a, .io = io, .json = o.json };
-    if (bad) |msg| return rep.fail("config", 151, "{s}", .{msg});
+    if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
+    if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));
     if (o.conform) {
         if (o.spec == null or o.trace == null) {
+            if (o.json) return rep.failAt("config", 1, .{ .hint = "tlz conform -trace FILE SPEC" }, "Missing {s}.", .{if (o.trace == null) "trace file (-trace FILE)" else "spec file"});
             var buf: [4096]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &buf);
             try fw.interface.print("Error: Missing {s}.\n\n{s}", .{ if (o.trace == null) "trace file (-trace FILE)" else "spec file", conform_usage });
@@ -928,7 +1539,19 @@ pub fn main(init: std.process.Init) !u8 {
         if (pc != 0) return pc;
         return conform.run(a, io, &pr.p, .{ .trace = o.trace.?, .hidden = o.hidden, .stutter = o.stutter, .behavior = o.behavior, .limit = o.limit, .noconstraints = o.noconstraints, .json = o.json });
     }
+    if (o.eval_mode) {
+        if (o.spec == null or o.eval_expr == null) {
+            if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz eval [-config FILE] [-state STATE] [-json] SPEC 'EXPR'" }, "tlz eval needs a spec and an expression", .{});
+            std.debug.print("{s}", .{eval_usage});
+            return 2;
+        }
+        const pr = try a.create(Prep);
+        const pc = try prepare(a, io, &o, rep, pr);
+        if (pc != 0) return pc;
+        return evalcmd.run(a, io, &pr.p, .{ .json = o.json, .expr_text = o.eval_expr.?, .has_state = o.eval_state != null }, pr.line_base);
+    }
     if (o.spec == null) {
+        if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});
         std.debug.print("{s}", .{usage});
         return 2;
     }
@@ -978,6 +1601,12 @@ pub fn main(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (o.simulate) {
+        const pr = try a.create(Prep);
+        const pc = try prepare(a, io, &o, rep, pr);
+        if (pc != 0) return pc;
+        return runSim(a, io, &o, pr);
+    }
     if (o.mode == .interp) {
         const pr = try a.create(Prep);
         const pc = try prepare(a, io, &o, rep, pr);

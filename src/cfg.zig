@@ -22,16 +22,28 @@ pub const Config = struct {
     action_constraints: std.ArrayList([]const u8) = .empty,
     check_deadlock: bool = true,
     unsupported: ?[]const u8 = null,
+    unsupported_line: u32 = 0,
+    unsupported_col: u32 = 0,
 };
+
+/// Where and why a cfg could not be read.
+pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0 };
+
+/// The keywords a cfg may use, for messages.
+pub const keywords = "SPECIFICATION, INIT, NEXT, CONSTANT(S), INVARIANT(S), PROPERTY/PROPERTIES, CONSTRAINT(S), ACTION_CONSTRAINT(S), CHECK_DEADLOCK";
 
 const Section = enum { none, constants, invariants, properties, constraints, action_constraints, other };
 
-pub fn parse(a: std.mem.Allocator, src: []const u8, err: *[]const u8) !Config {
+pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
     var l = lx.Lexer{ .src = src };
     var toks: std.ArrayList(lx.Token) = .empty;
+    var msg: []const u8 = "";
+    const err = &msg;
+    errdefer d.msg = msg;
     while (true) {
         const t = l.next() catch {
             err.* = l.err_msg;
+            d.line = l.err_line;
             return error.CfgError;
         };
         try toks.append(a, t);
@@ -87,12 +99,18 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, err: *[]const u8) !Config {
                 i += 1;
                 continue;
             } else if (eq(word, "SYMMETRY") or eq(word, "VIEW") or eq(word, "ALIAS")) {
-                c.unsupported = word;
+                if (c.unsupported == null) {
+                    c.unsupported = word;
+                    c.unsupported_line = t.line;
+                    c.unsupported_col = t.col;
+                }
                 sec = .other;
                 i += 1;
                 continue;
             }
         }
+        d.line = t.line;
+        d.col = t.col;
         switch (sec) {
             .constants => {
                 if (t.tag != .ident or ts[i + 1].tag != .eq) {
@@ -119,8 +137,13 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, err: *[]const u8) !Config {
                 try c.action_constraints.append(a, word);
                 i += 1;
             },
-            else => {
-                err.* = "unexpected token in cfg";
+            // the operands of an unsupported section (SYMMETRY S): reported by the caller
+            .other => i += 1,
+            .none => {
+                err.* = if (t.tag == .ident)
+                    std.fmt.allocPrint(a, "unexpected '{s}' in cfg: not a cfg keyword (" ++ keywords ++ ")", .{word}) catch "unexpected token in cfg"
+                else
+                    std.fmt.allocPrint(a, "unexpected '{s}' in cfg", .{word}) catch "unexpected token in cfg";
                 return error.CfgError;
             },
         }

@@ -33,7 +33,10 @@ The same model takes 36.5 s in everystate.
 - **Drop-in command line.** `tlz -workers 8 -config X.cfg X.tla` takes TLC's flags and ignores the ones it doesn't need.
 - **Readable counterexamples.** For an invariant violation or a deadlock, tlz prints the shortest trace. For a liveness violation it prints a lasso, which is a prefix followed by the loop that repeats forever.
 - **Liveness included.** `PROPERTIES` with `[]`, `<>`, `~>`, `[]<>` and `<>[]`, under `WF` and `SF` fairness.
-- **Machine-readable output.** `-json` prints one result object, for CI and for agents.
+- **Built for agents.** `-json` ends every run, errors included, with one result object. Traces
+  name each step's action and the variables it changed. Setup errors come with a file, line,
+  column and hint. Runs can be bounded (`-timeout`, `-maxstates`). `tlz eval` answers "why" in a
+  given state, and `tlz mcp` serves it all as MCP tools. See [AGENTS.md](AGENTS.md).
 - **One binary, no JVM.** You only need Zig installed if you want specs compiled.
 
 ## Quick start
@@ -46,6 +49,9 @@ export PATH="$PWD/zig-out/bin:$PATH"
 tlz check MySpec.tla            # uses MySpec.cfg
 tlz -config Other.cfg -workers 8 MySpec.tla
 tlz -json MySpec.tla | tail -1  # one JSON object on the last line
+tlz -json -timeout 60 MySpec.tla        # bounded: "incomplete" (exit 98) if time runs out
+tlz eval MySpec.tla 'Inv' -state 'x = 4 /\ y = 0'   # evaluate in a state from a trace
+tlz -simulate num=1000 -seed 1 MySpec.tla           # random behaviours, for big state spaces
 ```
 
 ## Benchmarks
@@ -103,22 +109,34 @@ tlz [check] [options] SPEC[.tla]
   -workers N|auto     threads (default: one per core)
   -deadlock           do not check for deadlock
   -json               print one JSON result object instead of TLC-style text
+  -json=stream        -json, with NDJSON progress events before the result
+  -progress           report progress about once a second
+  -maxstates N        stop after about N distinct states
+  -maxdepth N         do not expand states deeper than N
+  -timeout SECS       stop after SECS seconds, compiling included
+  -simulate [num=N]   random simulation: N behaviours (default 1000)
+  -depth N, -seed N   simulation: steps per behaviour (default 100), the random seed
   -budget SECS        interpreter time before compiling (default 2)
   -interp             interpreter only
   -compiled           compiled only
   -v                  say which path was taken
   -coverage           report states found per action and warn about actions never enabled
+  -version            print the version
 
   tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
+  tlz eval [options] SPEC 'EXPR'     evaluate an expression, in a state with -state
+  tlz mcp                            MCP server (stdio): tlz_check, tlz_eval, tlz_simulate, tlz_conform
   tlz --parse Spec.tla...            parse only
   tlz --emit-zig DIR Spec.tla        write the generated checker to DIR
 ```
+
+[AGENTS.md](AGENTS.md) describes the JSON result format (schema 2), `tlz eval` and the MCP server.
 
 Compiled binaries are cached in `$TLZ_CACHE`, or in `~/.cache/tlz` if that is not set.
 
 ### Exit codes
 
-These are the same as TLC's.
+These are the same as TLC's, plus 98 and 99 for runs that stopped early.
 
 | code | meaning |
 |---:|---|
@@ -127,6 +145,8 @@ These are the same as TLC's.
 | 11 | deadlock |
 | 12 | safety violation (invariant) |
 | 13 | liveness violation |
+| 98 | incomplete: `-maxstates`, `-maxdepth` or `-timeout` reached, no error found so far |
+| 99 | incomplete: over the `-budget` with `-interp` |
 | 150 / 151 | spec / config error |
 | 255 | evaluation error |
 
@@ -138,7 +158,8 @@ These are the same as TLC's.
 | **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`; `ASSUME` in the spec |
 | **Semantics** | TLC's rules for splitting an action into branches, so that the generated count matches: `\/` and `\E` branch, `IF` and `CASE` pick one branch, and `P => Q` inside an action branches on `P`. A definition may be used before it is defined. |
 | **Temporal** | `[]P`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`, with `WF_v` and `SF_v` fairness |
-| **Not yet** | `SYMMETRY`, `VIEW`, `INSTANCE`, simulation mode |
+| **Simulation** | `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES) |
+| **Not yet** | `SYMMETRY`, `VIEW`, `INSTANCE` (reported as `kind: "unsupported"`) |
 
 ## Conformance checking
 
@@ -168,7 +189,8 @@ are fine. It also checks the invariants of the cfg on the matched states.
 JSON is matched against the spec's values. An array is a sequence or a set, an object is a record or a function,
 a string is a string or a model value, and a number is an integer. A record or function has to have exactly the
 keys of the object. `{"k": 1, "...": 0}` matches any record or function that has at least the key `k`.
-Functions with tuple keys cannot be written in JSON yet.
+A key that is not a string or a number, such as a tuple, is written as its TLA+ text: `{"<<1, 2>>": "x"}`. This is
+how `tlz -json` writes it in a trace, so the `state` of each trace step can be read back as an observation.
 
 | option | meaning |
 |---|---|
@@ -202,6 +224,7 @@ log conforms and a note says so. Invariants are not checked on states reached by
 - [x] `ASSUME`, `CONSTRAINT` / `ACTION_CONSTRAINT`, action coverage, and the TLC module (`:>`, `@@`, `Print`, `Assert`)
 - [x] `tlz conform`, which checks JSON Lines logs from a running system against the spec
 - [x] Liveness in the compiled path
+- [x] Agent-first interface: structured traces, bounded runs, located errors with hints, `tlz eval`, simulation, `tlz mcp`
 - [ ] `[][A]_v` action properties in the compiled path (the compiler refuses them and the interpreter checks them)
 - [ ] `SYMMETRY` and `VIEW`
 - [ ] Distributed checking across machines
@@ -219,6 +242,10 @@ log conforms and a note says so. Invariants are not checked on states reached by
 | `src/compile.zig` | type inference and Zig code generation, including the state predicates and fairness actions of `PROPERTIES` |
 | `src/rt.zig` | runtime for the generated checker, generic over the state type, including its liveness graph and early checks |
 | `src/conform.zig` | `tlz conform`: trace conformance checking (interpreter only) |
+| `src/evalcmd.zig` | `tlz eval`: an expression, an invariant in a state, or an action's successors |
+| `src/sim.zig` | `-simulate`: random behaviours (interpreter only) |
+| `src/mcp.zig` | `tlz mcp`: the MCP server, which runs tlz with `-json` for each tool call |
+| `src/hint.zig` | "did you mean" suggestions |
 | `src/main.zig` | command line, JSON output, hybrid driver |
 
 ## Acknowledgements

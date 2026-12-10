@@ -336,7 +336,13 @@ fn keyMatches(names: []const []const u8, k: Value, s: []const u8) bool {
             const y = std.fmt.parseInt(i64, s, 10) catch break :blk false;
             break :blk x == y;
         },
-        else => false,
+        // another key (a tuple, say) is written as its TLA+ text, as tlz writes it
+        else => blk: {
+            var buf: [256]u8 = undefined;
+            var fw = std.Io.Writer.fixed(&buf);
+            V.format(k, names, &fw) catch break :blk false;
+            break :blk std.mem.eql(u8, fw.buffered(), s);
+        },
     };
 }
 
@@ -412,7 +418,7 @@ fn jm(names: []const []const u8, v: Value, j: J) bool {
     }
 }
 
-fn writeKey(names: []const []const u8, w: *std.Io.Writer, k: Value) !void {
+pub fn writeKey(names: []const []const u8, w: *std.Io.Writer, k: Value) !void {
     switch (k) {
         .str, .model => |i| try rt.jsonStr(w, names[i]),
         .int => |x| try w.print("\"{d}\"", .{x}),
@@ -427,7 +433,7 @@ fn writeKey(names: []const []const u8, w: *std.Io.Writer, k: Value) !void {
 
 /// A spec value as JSON: sequences and sets are arrays, records and
 /// functions objects, model values and strings JSON strings.
-fn writeValueJson(names: []const []const u8, w: *std.Io.Writer, v: Value) !void {
+pub fn writeValueJson(names: []const []const u8, w: *std.Io.Writer, v: Value) !void {
     switch (v) {
         .boolean => |b| try w.writeAll(if (b) "true" else "false"),
         .int => |x| try w.print("{d}", .{x}),

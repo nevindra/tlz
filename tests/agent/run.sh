@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Agent-facing behaviour: the -json result on every path, structured traces
+# (interpreter = compiled), trace -> conform round trips, bounds, error kinds
+# and hints, tlz eval, simulation, and the MCP server.
+# Usage: tests/agent/run.sh   (needs zig-out/bin/tlz, python3; zig for the compiled path)
+D="$(cd "$(dirname "$0")" && pwd)"
+T="${TLZ:-$D/../../zig-out/bin/tlz}"
+export TLZ_CACHE="${TLZ_CACHE:-$D/.cache}"
+cd "$D"
+fail=0
+ok() { echo "ok    $1"; }
+bad() { echo "FAIL  $1"; fail=1; }
+# last line of stdout as JSON, then a Python expression over it (r) must be true
+jcheck() { # name expr cmd...
+  local name=$1 expr=$2; shift 2
+  local out code
+  out=$("$@" 2>/dev/null); code=$?
+  if printf '%s' "$out" | CODE=$code python3 -c '
+import json, os, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+r = json.loads(lines[-1])
+code = int(os.environ["CODE"])
+sys.exit(0 if ('"$expr"') else 1)' 2>/dev/null; then ok "$name"; else bad "$name (exit $code): $(printf '%s' "$out" | tail -1 | cut -c1-300)"; fi
+}
+
+# --- every -json exit is one JSON object, with the version and schema
+for spec in Viol EvalErr Vals Typo Inst; do
+  for m in interp compiled; do
+    jcheck "json $spec $m" 'r["schema"] == 2 and r["version"]' "$T" -json -$m $spec.tla
+  done
+done
+jcheck "json setup unsupported cfg" 'r["kind"] == "unsupported" and r["line"] == 3 and r["file"] == "Sym.cfg" and code == 151' "$T" -json -config Sym.cfg Viol.tla
+jcheck "json setup INSTANCE" 'r["kind"] == "unsupported" and r["line"] == 4 and code == 150' "$T" -json Inst.tla
+jcheck "parse error after a valid ENABLED is the parse error" 'r["kind"] == "parse" and r["line"] == 9' "$T" -json EnabledTypo.tla
+jcheck "RECURSIVE: unsupported, with a fix" 'r["kind"] == "unsupported" and "delete" in r["hint"]' "$T" -json Rec.tla
+jcheck "json typo hint" '"did you mean" in r["hint"] and r["col"] == 26 and r["line"] == 5' "$T" -json Typo.tla
+jcheck "json cfg typo hint" "\"'Inv'\" in r[\"hint\"] and r[\"line\"] == 3" "$T" -json -config TypoInv.cfg Viol.tla
+jcheck "json unknown option" "\"'workers'\" in r[\"hint\"] and code == 151" "$T" -json -workerz 2 Viol.tla
+jcheck "json no spec" 'r["status"] == "setup-error" and code == 2' "$T" -json
+jcheck "json missing cfg" 'r["kind"] == "config" and "hint" in r' "$T" -json -config Nope.cfg Viol.tla
+
+# --- structured traces: the same on both paths, actions named
+cmp_paths() { # spec
+  local a b
+  a=$("$T" -json -interp "$1.tla" 2>/dev/null | tail -1); b=$("$T" -json -compiled "$1.tla" 2>/dev/null | tail -1)
+  if A="$a" B="$b" python3 -c '
+import json, os
+def key(r):
+    return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"],
+            [(s["action"], s.get("changed"), s["state"], s["stateText"]) for s in r.get("trace", [])])
+a, b = json.loads(os.environ["A"]), json.loads(os.environ["B"])
+assert key(a) == key(b), (key(a), key(b))'; then ok "interp = compiled: $1"; else bad "interp != compiled: $1"; fi
+}
+cmp_paths Viol
+cmp_paths EvalErr
+cmp_paths Vals
+cmp_paths Labels
+jcheck "trace actions and changed" 'r["trace"][1]["action"] == "Inc" and r["trace"][1]["changed"] == ["x"] and r["trace"][1]["state"]["x"] == 1' "$T" -json -interp Viol.tla
+jcheck "eval error has a line and a trace" 'r["status"] == "error" and r["line"] == 6 and len(r["trace"]) == 3 and code == 255' "$T" -json -interp EvalErr.tla
+jcheck "values: sets, seqs, records, functions, model values" 'r["trace"][1]["state"] == {"s":[1,2],"q":["u","v"],"r":{"name":"a\\\"b\\\\c","n":1},"f":[10,20],"g":{"3":True,"5":True},"m":"M2","t":{"<<1, 2>>":"x"},"b":True}' "$T" -json -interp Vals.tla
+
+# --- a trace is a conform log
+roundtrip() { # spec want_exit
+  "$T" -json -interp "$1.tla" 2>/dev/null | tail -1 | python3 -c '
+import json, sys
+r = json.loads(sys.stdin.read())
+for s in r["trace"]:
+    print(json.dumps({"action": s["action"], "state": s["state"]} if s["action"] else {"state": s["state"]}))' > "$D/.rt_$1.jsonl"
+  "$T" conform -trace "$D/.rt_$1.jsonl" "$1.tla" >/dev/null 2>&1; local c=$?
+  [ "$c" = "$2" ] && ok "round trip $1 -> conform exit $c" || bad "round trip $1: conform exit $c, want $2"
+  rm -f "$D/.rt_$1.jsonl"
+}
+roundtrip Viol 12
+roundtrip Vals 0
+
+# --- bounds
+jcheck "maxdepth interp" 'r["status"] == "incomplete" and r["reason"] == "maxdepth" and r["depth"] == 5 and code == 98' "$T" -json -interp -maxdepth 5 Inf.tla
+jcheck "maxdepth compiled" 'r["status"] == "incomplete" and r["reason"] == "maxdepth" and r["depth"] == 5 and code == 98' "$T" -json -compiled -maxdepth 5 Inf.tla
+jcheck "maxstates interp" 'r["status"] == "incomplete" and r["reason"] == "maxstates" and code == 98' "$T" -json -interp -maxstates 100 Inf.tla
+jcheck "timeout interp" 'r["status"] == "incomplete" and r["reason"] == "timeout" and code == 98' timeout 20 "$T" -json -interp -timeout 1 Inf.tla
+jcheck "budget -interp" 'r["status"] == "incomplete" and r["reason"] == "budget" and code == 99' "$T" -json -interp -budget 0.5 Inf.tla
+t0=$(date +%s)
+jcheck "timeout hybrid, empty cache (bounds the zig build too)" 'r["status"] == "incomplete" and code == 98' env TLZ_CACHE="$D/.cache-empty-$$" timeout 30 "$T" -json -timeout 3 Inf.tla
+t1=$(date +%s); [ $((t1 - t0)) -le 6 ] && ok "timeout hybrid took $((t1 - t0)) s" || bad "timeout hybrid took $((t1 - t0)) s"
+rm -rf "$D/.cache-empty-$$"
+out=$("$T" -json=stream -interp -timeout 2.5 Inf.tla 2>/dev/null)
+if printf '%s' "$out" | python3 -c '
+import json, sys
+ls = [json.loads(l) for l in sys.stdin.read().splitlines() if l.strip()]
+assert len(ls) >= 2 and all(l["event"] == "progress" for l in ls[:-1]) and ls[-1]["status"] == "incomplete"'; then ok "json=stream"; else bad "json=stream"; fi
+
+# --- tlz eval
+jcheck "eval constant" 'r["value"] == [[1,"a"],[2,"a"]] and code == 0' "$T" eval -json Viol.tla '{1,2} \X {"a"}'
+jcheck "eval invariant in a state" 'r["states"][0]["value"] is False' "$T" eval -json Viol.tla Inv -state 'x = 4 /\ y = [a |-> 1]'
+jcheck "eval successors from a JSON state" 'r["states"][0]["successors"][0]["action"] == "Reset" and r["states"][0]["successors"][0]["changed"] == ["x","y"]' "$T" eval -json Viol.tla Next -state '{"x": 5, "y": {"a": 1}}'
+jcheck "eval successors with params" '[s["params"] for s in r["states"][0]["successors"]] == [["a"],["b"]]' "$T" eval -json EvalErr.tla Next -state '{"stateText": {"q": "<<\"a\">>"}}'
+jcheck "eval needs every variable" 'r["status"] == "error" and code == 255' "$T" eval -json Viol.tla Inv -state 'x = 1'
+jcheck "eval typo" "r[\"file\"] == \"<expr>\" and \"'x'\" in r[\"hint\"]" "$T" eval -json Viol.tla 'xx + 1' -state 'x = 1 /\ y = 2'
+
+# --- simulation
+a=$("$T" -json -simulate num=50 -depth 3 -seed 42 Inf.tla | sed 's/"elapsed":[0-9.]*//'); b=$("$T" -json -simulate num=50 -depth 3 -seed 42 Inf.tla | sed 's/"elapsed":[0-9.]*//')
+[ "$a" = "$b" ] && ok "simulate: same seed, same run" || bad "simulate: seed not reproducible"
+jcheck "simulate counts (as everystate)" 'r["mode"] == "simulate" and r["generated"] == 151 and r["depth"] == 4 and r["traces"] == 50 and "hint" in r' "$T" -json -simulate num=50 -depth 3 Inf.tla
+jcheck "simulate: CONSTRAINT bounds behaviours" 'r["status"] == "ok" and r["generated"] == 1201 and r["depth"] == 5' "$T" -json -simulate num=200 -seed 3 -config ../stage4/Con1.cfg ../stage4/Con.tla
+jcheck "simulate: states outside the model are checked" 'r["status"] == "invariant" and r["name"] == "XLt4" and r["trace"][-1]["state"]["x"] == 4' "$T" -json -simulate num=200 -seed 3 -config ../stage4/T1.cfg ../stage4/Con.tla
+jcheck "simulate: no initial state in the model" 'r["status"] == "error" and code == 255' "$T" -json -simulate num=5 -config ../stage4/T3.cfg ../stage4/Con.tla
+jcheck "simulate finds the violation" 'r["status"] == "invariant" and r["trace"][-1]["state"]["x"] == 4 and code == 12' "$T" -json -simulate num=10 -seed 1 Viol.tla
+
+# --- MCP server
+out=$(printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"Viol.tla","mode":"interp"}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"Typo.tla"}}}' \
+  | "$T" mcp)
+if printf '%s' "$out" | python3 -c '
+import json, sys
+ms = {m["id"]: m for m in map(json.loads, sys.stdin.read().splitlines())}
+assert ms[1]["result"]["serverInfo"]["name"] == "tlz"
+assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_eval", "tlz_simulate", "tlz_conform"]
+assert ms[3]["result"]["structuredContent"]["status"] == "invariant" and not ms[3]["result"]["isError"]
+assert ms[4]["result"]["isError"]'; then ok "mcp"; else bad "mcp: $(printf '%s' "$out" | head -c 300)"; fi
+
+v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
+exit $fail

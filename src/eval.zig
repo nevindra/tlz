@@ -8,6 +8,7 @@
 //! variables is one generated state, which is how TLC counts them.
 
 const std = @import("std");
+const hint = @import("hint.zig");
 const ast = @import("ast.zig");
 const V = @import("value.zig");
 const Value = V.Value;
@@ -50,6 +51,9 @@ pub const Program = struct {
     var_names: []const []const u8 = &.{},
     err_msg: []const u8 = "",
     err_line: u32 = 0,
+    /// the unknown name of an "unknown identifier" error, and a suggestion
+    err_name: []const u8 = "",
+    err_hint: ?[]const u8 = null,
 
     pub fn failAt(p: *Program, line: u32, comptime fmt: []const u8, args: anytype) error{ResolveFailed} {
         p.err_msg = std.fmt.allocPrint(p.a, fmt, args) catch "out of memory";
@@ -106,7 +110,21 @@ pub const Resolver = struct {
         if (indexOf(r.p.m.constants, name)) |i| return .{ .constant = i };
         if (r.p.m.findDef(name)) |d| return .{ .op = d };
         if (builtins.get(name)) |b| return .{ .builtin = b };
+        r.p.err_name = name;
+        r.p.err_hint = r.suggest(name);
         return r.p.failAt(line, "unknown identifier '{s}'", .{name});
+    }
+
+    /// "did you mean ...?" among the names visible here.
+    fn suggest(r: *Resolver, name: []const u8) ?[]const u8 {
+        const a = r.p.a;
+        var cs: std.ArrayList([]const u8) = .empty;
+        cs.appendSlice(a, r.scope.items) catch return null;
+        cs.appendSlice(a, r.p.m.variables) catch return null;
+        cs.appendSlice(a, r.p.m.constants) catch return null;
+        for (r.p.m.defs) |d| cs.append(a, d.name) catch return null;
+        cs.appendSlice(a, builtins.keys()) catch return null;
+        return hint.didYouMean(a, name, cs.items);
     }
 
     fn push(r: *Resolver, name: []const u8) !void {
@@ -1517,11 +1535,11 @@ pub const Ctx = struct {
 pub const line_bit: u32 = 0x8000_0000;
 pub const init_label: u32 = 0xFFFF_FFFF;
 
-fn lineLabel(line: u32) u32 {
+pub fn lineLabel(line: u32) u32 {
     return line_bit | line;
 }
 
-fn defLabel(d: *const ast.Def) u32 {
+pub fn defLabel(d: *const ast.Def) u32 {
     return if (d.cov_id != 0) d.cov_id else lineLabel(d.line);
 }
 

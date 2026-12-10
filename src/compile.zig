@@ -143,6 +143,14 @@ pub const Compiler = struct {
     live: ?*const L.Live = null,
     err_msg: []const u8 = "",
     err_line: u32 = 0,
+    /// action labels of Next's successors, by the interpreter's rule (see
+    /// eval.Ctx.actLabeled): on while generating Next, the current label, whether
+    /// this is a branch of a disjunction or \E, and the labels used
+    lab_on: bool = false,
+    lab: u32 = 0,
+    lab_branch: bool = false,
+    lab_root: ?*ast.Def = null,
+    labs_used: std.ArrayList(u32) = .empty,
 
     pub fn create(a: std.mem.Allocator, p: *E.Program) Err!Compiler {
         const vty = try a.alloc(T, p.var_names.len);
@@ -322,6 +330,42 @@ pub const Compiler = struct {
                 break :blk nm;
             },
         };
+    }
+
+    /// The type's shape for rt.printS: which slices are sequences and which sets
+    /// (the Zig types are the same). b i s m: scalars; S/Q elem: set/sequence;
+    /// F key val: function; T/R fields '.': tuple/record.
+    fn shape(c: *Compiler, out: *std.ArrayList(u8), t: T) Err!void {
+        switch (t.*) {
+            .unknown => try out.append(c.a, 'u'),
+            .boolean => try out.append(c.a, 'b'),
+            .int => try out.append(c.a, 'i'),
+            .str => try out.append(c.a, 's'),
+            .model => try out.append(c.a, 'm'),
+            .set => |x| {
+                try out.append(c.a, 'S');
+                try c.shape(out, x);
+            },
+            .seq => |x| {
+                try out.append(c.a, 'Q');
+                try c.shape(out, x);
+            },
+            .func => |f| {
+                try out.append(c.a, 'F');
+                try c.shape(out, f.k);
+                try c.shape(out, f.v);
+            },
+            .tuple => |xs| {
+                try out.append(c.a, 'T');
+                for (xs) |x| try c.shape(out, x);
+                try out.append(c.a, '.');
+            },
+            .rec => |fs| {
+                try out.append(c.a, 'R');
+                for (fs) |f| try c.shape(out, f.ty);
+                try out.append(c.a, '.');
+            },
+        }
     }
 
     fn elemOf(t: T) T {
@@ -1519,7 +1563,12 @@ pub const Compiler = struct {
             if (path.same[i]) mask |= @as(u64, 1) << @intCast(i);
             try s.print(c.a, ".@\"{s}\" = {s}, ", .{ c.p.var_names[i], code });
         }
-        try s.print(c.a, "}}, {d}); ", .{mask});
+        if (c.lab_on and c.lab != 0) {
+            for (c.labs_used.items) |l| {
+                if (l == c.lab) break;
+            } else try c.labs_used.append(c.a, c.lab);
+        }
+        try s.print(c.a, "}}, {d}, {d}); ", .{ mask, if (c.lab_on) c.lab else 0 });
         return s.items;
     }
 
@@ -1542,6 +1591,19 @@ pub const Compiler = struct {
         return c.pr("if ({s}) {{ {s}}} ", .{ cond, body });
     }
 
+    /// One branch of a disjunction or \E body: an inline action is labelled by its line.
+    fn actLabeled(c: *Compiler, x: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
+        if (c.lab_on and c.lab == 0) switch (x.data) {
+            .disj, .exists, .if_, .case_, .let, .ident, .app => {},
+            else => {
+                c.lab = E.lineLabel(x.line);
+                defer c.lab = 0;
+                return c.act(x, env, rest, path);
+            },
+        };
+        return c.act(x, env, rest, path);
+    }
+
     fn act(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
         switch (n.data) {
             .conj => |xs| {
@@ -1556,17 +1618,23 @@ pub const Compiler = struct {
                 return c.act(xs[0], env, r, path);
             },
             .disj => |xs| {
+                const saved = c.lab_branch;
+                if (c.lab_on) c.lab_branch = true;
+                defer c.lab_branch = saved;
                 var s: std.ArrayList(u8) = .empty;
                 for (xs) |x| {
                     var p2 = try c.copyPath(path);
-                    try s.print(c.a, "{{ {s}}} ", .{try c.act(x, env, rest, &p2)});
+                    try s.print(c.a, "{{ {s}}} ", .{try c.actLabeled(x, env, rest, &p2)});
                 }
                 return s.items;
             },
             .exists => |x| {
+                const saved = c.lab_branch;
+                if (c.lab_on) c.lab_branch = true;
+                defer c.lab_branch = saved;
                 const o = try c.openBinds(x.binds, env, path);
                 var p2 = try c.copyPath(path);
-                return c.pr("{s}{s}{s}", .{ o.open, try c.act(x.body, o.env, rest, &p2), o.close });
+                return c.pr("{s}{s}{s}", .{ o.open, try c.actLabeled(x.body, o.env, rest, &p2), o.close });
             },
             .if_ => |x| {
                 const cond = try c.boolEx(x.c, env, path);
@@ -1606,6 +1674,9 @@ pub const Compiler = struct {
                     if (c.depth > 64) return c.fail(n.line, "action '{s}' is recursive", .{t.d.name});
                     c.depth += 1;
                     defer c.depth -= 1;
+                    const saved_lab = c.lab;
+                    defer c.lab = saved_lab;
+                    if (c.lab_on and c.lab == 0 and c.lab_branch and t.d != c.lab_root) c.lab = E.defLabel(t.d);
                     var decls: std.ArrayList(u8) = .empty;
                     var e = t.env;
                     for (args) |arg| {
@@ -1757,6 +1828,7 @@ pub const Compiler = struct {
 
     fn genAll(c: *Compiler) Err!Parts {
         c.uniq = 0;
+        c.labs_used.clearRetainingCapacity();
         c.recfns.clearRetainingCapacity();
         c.fn_decls.clearRetainingCapacity();
         c.init_mode = true;
@@ -1764,7 +1836,15 @@ pub const Compiler = struct {
         const init = try c.act(c.p.init, null, null, &p0);
         c.init_mode = false;
         var p1 = try c.freshPath();
-        const next = try c.act(c.p.next, null, null, &p1);
+        c.lab_on = true;
+        c.lab = 0;
+        c.lab_branch = false;
+        c.lab_root = E.coverageRoot(c.p);
+        const next = c.act(c.p.next, null, null, &p1) catch |e| {
+            c.lab_on = false;
+            return e;
+        };
+        c.lab_on = false;
         const invs = try c.a.alloc([]const u8, c.cands.items.len);
         for (c.cands.items, invs, 0..) |cd, *code, i| {
             if (cd.excluded) continue;
@@ -1790,7 +1870,7 @@ pub const Compiler = struct {
 };
 
 /// TRUE when n (and what it calls) has no prime or temporal operator.
-fn statePred(n: *const Node, seen: *std.AutoHashMapUnmanaged(*const ast.Def, void), a: std.mem.Allocator) bool {
+pub fn statePred(n: *const Node, seen: *std.AutoHashMapUnmanaged(*const ast.Def, void), a: std.mem.Allocator) bool {
     switch (n.data) {
         .prime, .action_sq, .action_angle, .fairness => return false,
         .unop => |u| return switch (u.op) {
@@ -2105,6 +2185,12 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.appendSlice(a, "pub var check_deadlock = false; // from the cfg, at startup\n");
     try out.appendSlice(a, "pub var names: []const []const u8 = &.{};\n\npub const State = struct {\n");
     for (c.vty, c.p.var_names) |t, nm| try out.print(a, "    @\"{s}\": {s},\n", .{ nm, try c.zt(t) });
+    try out.appendSlice(a, "};\n\n/// the variables' shapes, for printing (rt.printS)\npub const var_shapes = [_][]const u8{ ");
+    for (c.vty) |t| {
+        var sh: std.ArrayList(u8) = .empty;
+        try c.shape(&sh, t);
+        try out.print(a, "\"{s}\", ", .{sh.items});
+    }
     try out.appendSlice(a, "};\n\n// the cfg's constants, read at startup\n");
     var load: std.ArrayList(u8) = .empty;
     for (c.p.consts, 0..) |v, i| {
@@ -2118,6 +2204,10 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.print(a, "\npub fn setup(c: *rt.Ctx) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n{s}}}\n", .{c.setup.items});
     try out.print(a, "\npub fn init(c: *rt.Ctx, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.init});
     try out.print(a, "pub fn next(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.next});
+    // the names of Next's actions, for traces
+    try out.appendSlice(a, "pub fn labelName(l: u32) []const u8 {\n    return switch (l) {\n");
+    for (c.labs_used.items) |l| try out.print(a, "        {d} => {s},\n", .{ l, try quoted(a, E.labelName(c.p, l, a)) });
+    try out.appendSlice(a, "        else => \"Next\",\n    };\n}\n\n");
     // every candidate invariant; the cfg's, in its order, are active
     try out.appendSlice(a, "pub const inv_names = [_][]const u8{ ");
     for (c.cands.items) |cd| try out.print(a, "{s}, ", .{try quoted(a, cd.name)});

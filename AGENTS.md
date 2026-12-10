@@ -1,0 +1,143 @@
+# tlz for agents
+
+tlz is built to be driven by programs, coding agents included. This page covers the loop, the
+JSON it prints, and the exit codes. The README covers the rest.
+
+## The loop
+
+```sh
+tlz -json -timeout 120 Spec.tla          # check; read the last line of stdout
+tlz eval -json Spec.tla 'Inv' -state '…' # ask why: evaluate in a state from the trace
+tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
+# fix the spec (or the code), check again
+```
+
+1. **Always bound the run.** A spec with an unbounded variable (a counter, a growing queue) never
+   finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
+   hits a bound reports `"status":"incomplete"` and exits 98. That means no error was found in the
+   states explored so far. It is not a proof.
+2. **Read the last line of stdout.** With `-json`, every check, simulation and `tlz eval`,
+   errors included, ends with exactly one JSON object on the last line. `tlz conform -json` does
+   too, in everystate's conform format. `--parse`, `--emit-zig` and `-help` print text only. With `-json=stream`, progress events come before it, one per
+   line (`{"event":"progress",…}`).
+3. **Branch on the exit code or `status`.** See the table below.
+4. **For a violation, read `trace`.** Each step has the `action` that made it (`null` for the
+   initial state), the variables it `changed`, the `state` as JSON values, and `stateText` as
+   TLA+ text.
+5. **Dig in with `tlz eval`.** Paste a trace step (or its `stateText`) as `-state`. You can
+   evaluate an invariant or any expression there, or list the successors of an action.
+6. **For a setup error, read `file`, `line`, `col` and `hint`.** `kind` says what is wrong:
+   `parse`, `config`, `semantic`, or `unsupported`. `unsupported` means valid TLA+ that tlz does
+   not handle yet, so do not keep "fixing" the syntax.
+
+## Results (`schema` 2)
+
+Every result of a check, a simulation or `tlz eval` has `status`, `version` and `schema`.
+`tlz conform -json` keeps everystate's format: no `version` or `schema`, and TLA+ text under
+`behavior[].state`. Results of a search also have `generated`,
+`distinct`, `queue` and `depth`, the `path` taken (`interp` or `compiled`), and `elapsed` in
+seconds.
+
+| status | exit | meaning | extra fields |
+|---|---:|---|---|
+| `ok` | 0 | no error in the whole state space; with `"mode":"simulate"`, only in the behaviours tried | `coverage` with `-coverage` |
+| `invariant`, `invariant-init` | 12 | an invariant is violated | `name`, `trace` |
+| `deadlock` | 11 | a state has no successor | `trace` |
+| `liveness` | 13 | a temporal property is violated | `name`, `trace`, `loopTo` (the index the lasso loops back to, -1 if it ends stuttering) |
+| `error` | 255 | evaluation error (e.g. index out of range) | `message`, `file`, `line`, `trace` to the state being expanded, `hint` |
+| `incomplete` | 98 | stopped at a bound, no error found so far | `reason`: `maxstates`, `maxdepth`, `timeout`; `hint` |
+| `incomplete` | 99 | `-interp -budget` ran out | `reason`: `budget` |
+| `assumption` | 10 | an `ASSUME` is false | `message`, `file`, `line`, `col` |
+| `setup-error` | 150 / 151 | the spec / cfg cannot be used | `kind`, `message`, `file`, `line`, `col`, `hint` |
+
+A trace step looks like this:
+
+```json
+{"action": "Send", "changed": ["queue"],
+ "state": {"queue": ["m1"], "count": 0},
+ "stateText": {"queue": "<<\"m1\">>", "count": "0"}}
+```
+
+`state` uses the JSON encoding that `tlz conform` reads:
+
+- a set or a sequence is an array;
+- a record or a function is an object (a function on 1..n is an array);
+- a string or a model value is a string.
+
+A function key that is not a string or a number, such as a tuple, is written as its TLA+ text:
+`{"<<1, 2>>": "x"}`. JSON cannot tell a set from a sequence, or a string from a model value.
+Where that matters, use `stateText`. Schema 1, before tlz 0.1.0, had TLA+ text under `state`; it
+is now under `stateText`.
+
+## Round trip with a real system
+
+A `trace` turned into JSON Lines is a log that `tlz conform` accepts. Keep `action` and `state`
+of each step, and drop `action` on the first:
+
+```sh
+tlz -json Spec.tla | tail -1 | jq -c '.trace[] | if .action then {action, state} else {state} end' > run.jsonl
+tlz conform -json -trace run.jsonl Spec.tla
+```
+
+Turned around, an agent that writes both the spec and the code can log the code's steps in the
+same form, and use `tlz conform` to check that the code does what the spec says.
+
+## tlz eval
+
+```sh
+tlz eval Spec.tla 'Cardinality(Nodes) * 2'                                   # a constant expression
+tlz eval -json Spec.tla 'TypeOK' -state 'x = 3 /\ q = <<>>'                  # a predicate in a state
+tlz eval -json Spec.tla 'Next' -state '{"stateText": {"x": "3", "q": "<<>>"}}' # an action's successors
+```
+
+`-state` takes either a TLA+ predicate that fixes every variable, or a JSON object. The object
+can be a trace step (its `stateText` is used, else its `state`) or a plain map from variables to
+values. Each value is TLA+ text (a string) or JSON (a number, a Boolean, an array as a sequence,
+or an object as a record).
+
+For an action, the result lists each successor with its `action`, its `params` (the arguments of
+the action operator), the variables it `changed`, and its `state`. `"enabled": false` means the
+action cannot happen in that state.
+
+## Simulation
+
+`tlz -json -simulate num=1000 -depth 100 -seed 7 Spec.tla` follows random behaviours and checks
+invariants and deadlock on them. Use it to find bugs quickly in a state space too big to search.
+`"mode":"simulate"` with `"status":"ok"` means no error in the behaviours tried. It is not a
+proof, and PROPERTIES are not checked; they are listed under `propertiesNotChecked`. Simulation
+exits 0 then, as TLC and everystate do, so a caller that only looks at the exit code cannot tell
+a sampled run from a full check. Look at `mode`. The same `-seed` repeats the same run.
+
+As in the full search, CONSTRAINT and ACTION_CONSTRAINT decide which steps a behaviour can take.
+States outside the model are still checked against the invariants.
+
+## MCP
+
+`tlz mcp` is a Model Context Protocol server over stdio. It offers four tools, each of which runs
+tlz with `-json` and returns its result object, both as text and as `structuredContent`:
+
+- `tlz_check`: bounded by `timeout`, 120 s by default;
+- `tlz_eval`;
+- `tlz_simulate`;
+- `tlz_conform`.
+
+`isError` is set only for setup errors, because a violation is a successful check. To register
+it in Claude Code:
+
+```sh
+claude mcp add tlz -- tlz mcp
+```
+
+## Things that trip agents up
+
+- `-deadlock` turns deadlock checking off. It does not turn it on.
+- Hybrid mode (the default) may spend up to `-budget` seconds (default 2) in the interpreter, then
+  build a native checker with `zig`. `-timeout` covers both. Use `-interp` for small specs, so
+  that runs are repeatable and do not compile.
+- `-maxstates` is checked between chunks of states, so the count can go a little past N.
+- An `error` trace ends at the state that was being expanded. The failing expression was
+  evaluated on that state or on one of its successors.
+- With `tlz eval -state`, a JSON array is read as a sequence. For a set, give the value as TLA+
+  text (`stateText`).
+- tlz supports a subset of TLA+: no `INSTANCE`, `SYMMETRY` or `VIEW`. These give
+  `kind: "unsupported"`.

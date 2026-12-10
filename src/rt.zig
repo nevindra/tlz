@@ -10,6 +10,10 @@
 const std = @import("std");
 const G = @import("graph.zig");
 
+/// The tlz version, and the version of the JSON result format (`schema`).
+pub const version = "0.1.0";
+pub const schema = 2;
+
 pub const Str = enum(u32) { _ };
 pub const Model = enum(u32) { _ };
 
@@ -448,12 +452,189 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
     }
 }
 
+/// The length of the first shape in `sh` (see compile.Compiler.shape).
+fn shapeEnd(comptime sh: []const u8) usize {
+    comptime {
+        return switch (sh[0]) {
+            'S', 'Q' => 1 + shapeEnd(sh[1..]),
+            'F' => blk: {
+                const k = 1 + shapeEnd(sh[1..]);
+                break :blk k + shapeEnd(sh[k..]);
+            },
+            'T', 'R' => blk: {
+                var i: usize = 1;
+                while (sh[i] != '.') i += shapeEnd(sh[i..]);
+                break :blk i + 1;
+            },
+            else => 1,
+        };
+    }
+}
+
+/// print, knowing from the type's shape which slices are sequences (<<...>>)
+/// and which are sets ({...}).
+pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+            const seq = sh[0] == 'Q';
+            try w.writeAll(if (seq) "<<" else "{");
+            for (v, 0..) |e, i| {
+                if (i > 0) try w.writeAll(", ");
+                try printS(p.child, esh, e, names, w);
+            }
+            try w.writeAll(if (seq) ">>" else "}");
+        },
+        .@"struct" => |s| {
+            if (comptime isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                if (comptime @typeInfo(KT) == .int) {
+                    const seq = for (v.keys, 0..) |k, i| {
+                        if (@as(i64, @intCast(k)) != @as(i64, @intCast(i + 1))) break false;
+                    } else true;
+                    if (seq) {
+                        try w.writeAll("<<");
+                        for (v.vals, 0..) |x, i| {
+                            if (i > 0) try w.writeAll(", ");
+                            try printS(VT, vsh, x, names, w);
+                        }
+                        try w.writeAll(">>");
+                        return;
+                    }
+                }
+                try w.writeAll("(");
+                for (v.keys, v.vals, 0..) |k, x, i| {
+                    if (i > 0) try w.writeAll(" @@ ");
+                    try printS(KT, ksh, k, names, w);
+                    try w.writeAll(" :> ");
+                    try printS(VT, vsh, x, names, w);
+                }
+                try w.writeAll(")");
+                return;
+            }
+            try w.writeAll(if (s.is_tuple) "<<" else "[");
+            comptime var off: usize = 1;
+            inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
+                off += fsh.len;
+                if (i > 0) try w.writeAll(", ");
+                if (!s.is_tuple) try w.print("{s} |-> ", .{f});
+                try printS(FT, fsh, @field(v, f), names, w);
+            }
+            try w.writeAll(if (s.is_tuple) ">>" else "]");
+        },
+        else => try print(T, v, names, w),
+    }
+}
+
+/// Prints variable number `i` of a state of S (by its shape when S has them).
+pub fn printVar(comptime S: type, comptime i: usize, comptime FT: type, v: FT, w: *std.Io.Writer) !void {
+    if (comptime @hasDecl(S, "var_shapes")) return printS(FT, S.var_shapes[i], v, S.names, w);
+    return print(FT, v, S.names, w);
+}
+
+/// A value as JSON, as the interpreter writes it (and `tlz conform` reads it):
+/// sets and sequences are arrays, records and functions objects, strings and
+/// model values JSON strings. A function's non-scalar keys are written as TLA+ text.
+pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
+    switch (@typeInfo(T)) {
+        .bool => try w.writeAll(if (v) "true" else "false"),
+        .int => try w.print("{d}", .{v}),
+        .@"enum" => try jsonStr(w, names[@intFromEnum(v)]),
+        .pointer => |p| {
+            try w.writeByte('[');
+            for (v, 0..) |e, i| {
+                if (i > 0) try w.writeByte(',');
+                try printJson(p.child, e, names, w);
+            }
+            try w.writeByte(']');
+        },
+        .@"struct" => |s| {
+            if (comptime isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                if (comptime @typeInfo(KT) == .int) {
+                    const seq = for (v.keys, 0..) |k, i| {
+                        if (@as(i64, @intCast(k)) != @as(i64, @intCast(i + 1))) break false;
+                    } else true;
+                    if (seq) {
+                        try w.writeByte('[');
+                        for (v.vals, 0..) |x, i| {
+                            if (i > 0) try w.writeByte(',');
+                            try printJson(VT, x, names, w);
+                        }
+                        try w.writeByte(']');
+                        return;
+                    }
+                }
+                try w.writeByte('{');
+                for (v.keys, v.vals, 0..) |k, x, i| {
+                    if (i > 0) try w.writeByte(',');
+                    switch (@typeInfo(KT)) {
+                        .int => try w.print("\"{d}\"", .{k}),
+                        .@"enum" => try jsonStr(w, names[@intFromEnum(k)]),
+                        else => {
+                            var buf: [256]u8 = undefined;
+                            var fw = std.Io.Writer.fixed(&buf);
+                            print(KT, k, names, &fw) catch {};
+                            try jsonStr(w, fw.buffered());
+                        },
+                    }
+                    try w.writeByte(':');
+                    try printJson(VT, x, names, w);
+                }
+                try w.writeByte('}');
+            } else if (s.is_tuple) {
+                try w.writeByte('[');
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try printJson(FT, @field(v, f), names, w);
+                }
+                try w.writeByte(']');
+            } else {
+                try w.writeByte('{');
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try jsonStr(w, f);
+                    try w.writeByte(':');
+                    try printJson(FT, @field(v, f), names, w);
+                }
+                try w.writeByte('}');
+            }
+        },
+        else => @compileError("cannot print " ++ @typeName(T)),
+    }
+}
+
 // ------------------------------------------------------------------ search
 
 pub const Prop = G.Prop;
 pub const Kind = G.Kind;
 
-pub const Outcome = enum { ok, invariant, deadlock, eval_error, property };
+pub const Outcome = enum { ok, invariant, deadlock, eval_error, property, bound };
+
+/// Why a search stopped early (outcome .bound).
+pub const Bound = enum { none, maxstates, maxdepth, timeout };
+
+/// Limits and reports for a search.
+pub const RunOpts = struct {
+    threads: usize,
+    io: std.Io,
+    max_states: ?u64 = null,
+    max_depth: ?u64 = null,
+    deadline_ns: ?i96 = null,
+    /// NDJSON progress lines on stdout (json) or text on stderr, at most once a second
+    progress: bool = false,
+    json: bool = false,
+    t0: std.Io.Timestamp = undefined,
+};
+
+fn nowNs(io: std.Io) i96 {
+    return std.Io.Timestamp.now(io, .awake).nanoseconds;
+}
 
 pub fn Result(comptime S: type) type {
     return struct {
@@ -478,6 +659,12 @@ pub fn Result(comptime S: type) type {
         prop_kind: Kind = .leadsto,
         back_to: ?usize = null,
         stutter: bool = false,
+        /// the action label of each state of `trace` (see S.labelName)
+        trace_labels: ?[]const u32 = null,
+        /// .bound: which bound stopped the search
+        bound: Bound = .none,
+        /// .eval_error: the state being expanded when it happened (0: initial)
+        err_fp: u64 = 0,
     };
 }
 
@@ -586,6 +773,8 @@ pub fn Search(comptime S: type) type {
             result: *Result(S),
             /// the cfg has a CONSTRAINT or ACTION_CONSTRAINT
             constrained: bool = false,
+            opts: RunOpts,
+            bound_hit: std.atomic.Value(u8) = .init(0),
         };
 
         pub const Worker = struct {
@@ -607,6 +796,7 @@ pub fn Search(comptime S: type) type {
             replay_target: u64 = 0,
             replay_keep: std.mem.Allocator = undefined,
             replay_found: ?S.State = null,
+            replay_label: u32 = 0,
             /// 0: searching; 1: replaying; 2: enumerating fairness action
             /// `fair_k` (liveness). One flag keeps the hot path's check as it was.
             mode: u8 = 0,
@@ -617,11 +807,13 @@ pub fn Search(comptime S: type) type {
             pbits: []u64 = &.{},
             fair_k: usize = 0,
             fair_enabled: u64 = 0,
+            /// states of the current level expanded by this worker
+            expanded: u64 = 0,
 
             /// A successor (or initial state); `same` has bit i set when
             /// field i is the current state's, so its hash is reused.
-            pub fn emit(w: *Worker, st: S.State, comptime same: u64) !void {
-                if (w.mode != 0) return w.specialEmit(st, same);
+            pub fn emit(w: *Worker, st: S.State, comptime same: u64, comptime label: u32) !void {
+                if (w.mode != 0) return w.specialEmit(st, same, label);
                 w.generated += 1;
                 w.successors += 1;
                 var fp: u64 = fp_seed;
@@ -666,8 +858,8 @@ pub fn Search(comptime S: type) type {
                 inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &w.out, @field(st, f));
             }
 
-            fn specialEmit(w: *Worker, st: S.State, comptime same: u64) !void {
-                if (w.mode == 1) return w.replayEmit(st, same);
+            fn specialEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
+                if (w.mode == 1) return w.replayEmit(st, same, label);
                 if (comptime S.has_live) return w.fairEmit(st, same);
                 unreachable;
             }
@@ -736,7 +928,7 @@ pub fn Search(comptime S: type) type {
                 }
             }
 
-            fn replayEmit(w: *Worker, st: S.State, comptime same: u64) !void {
+            fn replayEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
                 if (w.replay_found != null) return;
                 var fp: u64 = fp_seed;
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
@@ -752,6 +944,7 @@ pub fn Search(comptime S: type) type {
                 inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &buf, @field(st, f));
                 var rd = Reader{ .b = buf.items };
                 w.replay_found = try rd.read(S.State, w.replay_keep);
+                w.replay_label = label;
             }
 
             fn fail(w: *Worker, what: Outcome, st: S.State, name: []const u8, fp: u64, outside: bool) void {
@@ -777,8 +970,9 @@ pub fn Search(comptime S: type) type {
                 if (w.sh.fail_lock.swap(true, .acq_rel)) return;
                 const r = w.sh.result;
                 r.outcome = .eval_error;
-                r.err_msg = w.ctx.err_msg;
+                r.err_msg = pa.dupe(u8, w.ctx.err_msg) catch "";
                 r.err_line = w.ctx.err_line;
+                r.err_fp = w.cur_fp;
                 w.sh.stop.store(true, .release);
             }
 
@@ -815,6 +1009,19 @@ pub fn Search(comptime S: type) type {
                 while (!sh.stop.load(.acquire)) {
                     const start = sh.cursor.fetchAdd(chunk, .monotonic);
                     if (start >= sh.frontier.len) break;
+                    if (sh.opts.max_states != null or sh.opts.deadline_ns != null) {
+                        const b: Bound = if (sh.opts.max_states != null and sh.visited.count.load(.monotonic) >= sh.opts.max_states.?)
+                            .maxstates
+                        else if (sh.opts.deadline_ns != null and nowNs(sh.opts.io) >= sh.opts.deadline_ns.?)
+                            .timeout
+                        else
+                            .none;
+                        if (b != .none) {
+                            _ = sh.bound_hit.cmpxchgStrong(0, @intFromEnum(b), .monotonic, .monotonic);
+                            sh.stop.store(true, .release);
+                            return;
+                        }
+                    }
                     const end = @min(start + chunk, sh.frontier.len);
                     for (sh.frontier[start..end]) |st| {
                         w.expand(st) catch |e| {
@@ -822,6 +1029,7 @@ pub fn Search(comptime S: type) type {
                             sh.stop.store(true, .release);
                             return;
                         };
+                        w.expanded += 1;
                         if (sh.stop.load(.acquire)) return;
                     }
                 }
@@ -832,7 +1040,15 @@ pub fn Search(comptime S: type) type {
         /// is an initial state, every next one a successor of the previous.
         /// States are allocated from `a`.
         pub fn replay(fps: []const u64, a: std.mem.Allocator) ![]S.State {
+            return replayL(fps, a, null);
+        }
+
+        /// replay, also giving the action label of each step.
+        pub fn replayL(fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32) ![]S.State {
             const states = try a.alloc(S.State, fps.len);
+            const labs = try a.alloc(u32, fps.len);
+            @memset(labs, 0);
+            if (labels) |l| l.* = labs;
             var arena = std.heap.ArenaAllocator.init(pa);
             defer arena.deinit();
             for (fps, 0..) |fp, k| {
@@ -848,14 +1064,29 @@ pub fn Search(comptime S: type) type {
                     try S.next(&c, cur, &sink);
                 }
                 states[k] = sink.replay_found orelse return error.BrokenTrace;
+                if (k > 0) labs[k] = sink.replay_label;
             }
             return states;
         }
 
-        pub fn run(threads: usize) !Result(S) {
+        fn progress(o: RunOpts, last: *f64, res: *const Result(S), queue: usize) void {
+            const t = @as(f64, @floatFromInt(o.t0.durationTo(std.Io.Timestamp.now(o.io, .awake)).nanoseconds)) / 1e9;
+            if (t - last.* < 1.0) return;
+            last.* = t;
+            var buf: [512]u8 = undefined;
+            if (o.json) {
+                var fw = std.Io.File.stdout().writer(o.io, &buf);
+                fw.interface.print("{{\"event\":\"progress\",\"depth\":{d},\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"elapsed\":{d:.3}}}\n", .{ res.depth, res.generated, res.distinct, queue, t }) catch return;
+                fw.interface.flush() catch return;
+            } else std.debug.print("Progress({d}) at {d:.1} s: {d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.depth, t, res.generated, res.distinct, queue });
+        }
+
+        pub fn run(opts: RunOpts) !Result(S) {
+            const threads = opts.threads;
             var res = Result(S){};
             var visited = try Visited.init(1 << 20);
-            var sh = Shared{ .visited = &visited, .result = &res, .constrained = S.cactive.len > 0 or S.aactive.len > 0 };
+            var last_progress: f64 = 0;
+            var sh = Shared{ .visited = &visited, .result = &res, .constrained = S.cactive.len > 0 or S.aactive.len > 0, .opts = opts };
             const workers = try pa.alloc(Worker, threads);
             const npw: usize = if (S.has_live) (S.npreds + 63) / 64 else 0;
             for (workers) |*w| w.* = .{ .sh = &sh, .arena = .init(pa), .pbits = try pa.alloc(u64, npw) };
@@ -899,9 +1130,25 @@ pub fn Search(comptime S: type) type {
                     res.queue_left = frontier.items.len;
                     break;
                 }
+                if (opts.progress) progress(opts, &last_progress, &res, frontier.items.len);
+                const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
+                    .maxdepth
+                else if (opts.max_states != null and res.distinct >= opts.max_states.?)
+                    .maxstates
+                else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
+                    .timeout
+                else
+                    .none;
+                if (stop_at != .none) {
+                    res.outcome = .bound;
+                    res.bound = stop_at;
+                    res.queue_left = frontier.items.len;
+                    break;
+                }
                 try visited.reserve(frontier.items.len * 16);
                 sh.frontier = frontier.items;
                 sh.cursor.store(0, .monotonic);
+                for (workers) |*w| w.expanded = 0;
                 if (threads == 1) {
                     workers[0].run();
                 } else {
@@ -914,6 +1161,18 @@ pub fn Search(comptime S: type) type {
                     res.generated += w.generated;
                     w.generated = 0;
                     if (w.err) |e| if (res.outcome == .ok) return e;
+                }
+                if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
+                    res.outcome = .bound;
+                    res.bound = @enumFromInt(sh.bound_hit.load(.monotonic));
+                    var done: u64 = 0;
+                    for (workers) |*w| done += w.expanded;
+                    res.queue_left = frontier.items.len - done;
+                    for (workers) |*w| {
+                        res.distinct += w.offsets.items.len;
+                        res.queue_left += w.offsets.items.len;
+                    }
+                    break;
                 }
                 if (res.outcome != .ok) {
                     for (workers) |*w| res.distinct += w.offsets.items.len;
@@ -945,13 +1204,24 @@ pub fn Search(comptime S: type) type {
                     const all = try pa.alloc(u64, fps.len + 1);
                     @memcpy(all[0..fps.len], fps);
                     all[fps.len] = normFp(res.bad_fp);
-                    res.trace = replay(all, pa) catch null;
+                    var labs: []u32 = &.{};
+                    res.trace = replayL(all, pa, &labs) catch null;
+                    if (res.trace != null) res.trace_labels = labs;
                 } else |_| {}
             } else if (res.outcome == .invariant or res.outcome == .deadlock) {
                 // Rebuild the counterexample: parent fingerprints back to an
                 // initial state, then replay forwards.
                 if (visited.path(pa, res.bad_fp)) |fps| {
-                    res.trace = replay(fps, pa) catch null;
+                    var labs: []u32 = &.{};
+                    res.trace = replayL(fps, pa, &labs) catch null;
+                    if (res.trace != null) res.trace_labels = labs;
+                } else |_| {}
+            } else if (res.outcome == .eval_error and res.err_fp != 0) {
+                // the path to the state whose expansion failed
+                if (visited.path(pa, res.err_fp)) |fps| {
+                    var labs: []u32 = &.{};
+                    res.trace = replayL(fps, pa, &labs) catch null;
+                    if (res.trace != null) res.trace_labels = labs;
                 } else |_| {}
             }
             if (comptime S.has_live) if (res.outcome == .ok) {
@@ -971,6 +1241,7 @@ pub fn Search(comptime S: type) type {
         /// states expanded so far are used, nothing is kept, and TRUE means a
         /// violation was found and put in `res`.
         fn liveCheck(visited: *Visited, workers: []Worker, npw: usize, res: *Result(S), partial: bool) !bool {
+            var res_labs: []u32 = &.{};
             const n: usize = visited.count.load(.monotonic);
             const bufs = try pa.alloc([]const u64, workers.len);
             defer pa.free(bufs);
@@ -991,7 +1262,8 @@ pub fn Search(comptime S: type) type {
                 .ok => return false,
                 .bad => |b| {
                     const fps = try visited.path(pa, g.fps[b.node]);
-                    res.trace = try replay(fps, pa);
+                    res.trace = try replayL(fps, pa, &res_labs);
+                    res.trace_labels = res_labs;
                     res.outcome = .property;
                     res.prop_kind = S.props[b.prop].kind;
                     res.bad_invariant = S.props[b.prop].name;
@@ -1002,7 +1274,8 @@ pub fn Search(comptime S: type) type {
                     try all.appendSlice(pa, base);
                     for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
                     for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
-                    res.trace = try replay(all.items, pa);
+                    res.trace = try replayL(all.items, pa, &res_labs);
+                    res.trace_labels = res_labs;
                     res.outcome = .property;
                     res.prop_kind = S.props[x.prop].kind;
                     res.bad_invariant = S.props[x.prop].name;
@@ -1045,6 +1318,22 @@ pub fn jsonSetupError(io: std.Io, kind: []const u8, msg: []const u8) void {
 
 /// main() of a compiled spec: same output and exit codes as tlz.
 pub fn main(comptime S: type, init: std.process.Init) !u8 {
+    return mainInner(S, init) catch |e| {
+        // with -json, even an internal error ends in one JSON object
+        const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
+        const json = for (args) |x| {
+            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json")) break true;
+        } else false;
+        if (!json) return e;
+        var buf: [512]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(init.io, &buf);
+        fw.interface.print("\n{{\"status\":\"error\",\"message\":\"internal error in the compiled checker: {s}\",\"hint\":\"OutOfMemory: add a CONSTRAINT or use -maxstates; otherwise a bug in tlz (rerun with -interp)\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ @errorName(e), version, schema }) catch return e;
+        fw.interface.flush() catch return e;
+        return 255;
+    };
+}
+
+fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(a);
@@ -1052,6 +1341,8 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
     var consts_path: []const u8 = "consts.bin";
     var json = false;
     var no_deadlock = false;
+    var ro = RunOpts{ .threads = 1, .io = io };
+    var spec_file: ?[]const u8 = null;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const x = args[i];
@@ -1067,9 +1358,27 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             json = true;
         } else if (std.mem.eql(u8, x, "-deadlock") or std.mem.eql(u8, x, "--deadlock")) {
             no_deadlock = true;
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-file")) {
+            i += 1;
+            spec_file = args[i];
+        } else if (std.mem.eql(u8, x, "-progress")) {
+            ro.progress = true;
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-maxstates")) {
+            i += 1;
+            ro.max_states = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-maxdepth")) {
+            i += 1;
+            ro.max_depth = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-timeout")) {
+            i += 1;
+            const t = try std.fmt.parseFloat(f64, args[i]);
+            ro.deadline_ns = nowNs(io) + @as(i96, @intFromFloat(t * 1e9));
         }
     }
     const t0 = std.Io.Timestamp.now(io, .awake);
+    ro.threads = threads;
+    ro.json = json;
+    ro.t0 = t0;
     // the cfg: names, then constants
     const blob = std.Io.Dir.cwd().readFileAlloc(io, consts_path, a, .limited(1 << 26)) catch {
         if (json) {
@@ -1112,13 +1421,14 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             if (json) {
                 try w.print("{{\"status\":\"error\",\"message\":", .{});
                 try jsonStr(w, c.err_msg);
-                try w.print(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0}}\n", .{});
+                if (c.err_line > 0) try w.print(",\"line\":{d}", .{c.err_line});
+                try w.print(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ version, schema });
                 try w.flush();
             } else std.debug.print("Error: line {d}: {s}\n", .{ c.err_line, c.err_msg });
             return 255;
         };
     }
-    const res = try Search(S).run(threads);
+    const res = try Search(S).run(ro);
     const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 
     var code: u8 = switch (res.outcome) {
@@ -1127,6 +1437,7 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
         .deadlock => 11,
         .eval_error => 255,
         .property => 13,
+        .bound => 98,
     };
     if (json) {
         try w.writeAll("{\"status\":");
@@ -1136,6 +1447,7 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             .deadlock => try w.writeAll("\"deadlock\""),
             .eval_error => try w.writeAll("\"error\""),
             .property => try w.writeAll("\"liveness\""),
+            .bound => try w.writeAll("\"incomplete\""),
         }
         if (res.outcome == .invariant or res.outcome == .property) {
             try w.writeAll(",\"name\":");
@@ -1144,6 +1456,16 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
         if (res.outcome == .eval_error) {
             try w.writeAll(",\"message\":");
             try jsonStr(w, res.err_msg);
+            if (spec_file) |f| {
+                try w.writeAll(",\"file\":");
+                try jsonStr(w, f);
+            }
+            if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line});
+            if (res.trace != null) try w.writeAll(",\"hint\":\"the error happened while expanding the last state of the trace (computing its successors or checking them)\"");
+        }
+        if (res.outcome == .bound) {
+            try w.print(",\"reason\":\"{s}\"", .{@tagName(res.bound)});
+            try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
         }
         const at_init = res.outcome == .invariant and res.trace != null and res.trace.?.len == 1;
         try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and res.trace != null) res.trace.?.len else res.depth });
@@ -1155,13 +1477,34 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             try w.writeAll(",\"trace\":[");
             for (trace, 0..) |st, k| {
                 if (k > 0) try w.writeByte(',');
-                try w.writeAll(if (k == 0) "{\"action\":null,\"state\":{" else "{\"action\":\"Next\",\"state\":{");
+                if (k == 0) try w.writeAll("{\"action\":null") else {
+                    try w.writeAll("{\"action\":");
+                    try jsonStr(w, if (res.trace_labels) |ls| S.labelName(ls[k]) else "Next");
+                    try w.writeAll(",\"changed\":[");
+                    var n: usize = 0;
+                    inline for (fields.field_names, fields.field_types) |f, FT| {
+                        if (!eql(FT, @field(st, f), @field(trace[k - 1], f))) {
+                            if (n > 0) try w.writeByte(',');
+                            try jsonStr(w, f);
+                            n += 1;
+                        }
+                    }
+                    try w.writeByte(']');
+                }
+                try w.writeAll(",\"state\":{");
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
+                    if (fi > 0) try w.writeByte(',');
+                    try jsonStr(w, f);
+                    try w.writeByte(':');
+                    try printJson(FT, @field(st, f), S.names, w);
+                }
+                try w.writeAll("},\"stateText\":{");
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
                     if (fi > 0) try w.writeByte(',');
                     try jsonStr(w, f);
                     try w.writeByte(':');
                     var vb: std.Io.Writer.Allocating = .init(a);
-                    try print(FT, @field(st, f), S.names, &vb.writer);
+                    try printVar(S, fi, FT, @field(st, f), &vb.writer);
                     try jsonStr(w, vb.written());
                     vb.deinit();
                 }
@@ -1169,7 +1512,7 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             }
             try w.writeByte(']');
         }
-        try w.writeAll("}\n");
+        try w.print(",\"path\":\"compiled\",\"elapsed\":{d:.3},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ secs, version, schema });
         try w.flush();
         return code;
     }
@@ -1184,10 +1527,10 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             if (res.trace) |trace| {
                 try w.print("Error: The behavior up to this point is:\n", .{});
                 for (trace, 0..) |st, k| {
-                    try w.print("State {d}: {s}\n", .{ k + 1, if (k == 0) "<Initial predicate>" else "<Next>" });
-                    inline for (fields.field_names, fields.field_types) |f, FT| {
+                    if (k == 0) try w.print("State 1: <Initial predicate>\n", .{}) else try w.print("State {d}: <{s}>\n", .{ k + 1, if (res.trace_labels) |ls| S.labelName(ls[k]) else "Next" });
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
                         try w.print("/\\ {s} = ", .{f});
-                        try print(FT, @field(st, f), S.names, w);
+                        try printVar(S, fi, FT, @field(st, f), w);
                         try w.print("\n", .{});
                     }
                     try w.print("\n", .{});
@@ -1195,9 +1538,9 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             } else {
                 try w.print("The violating state (depth {d}):\n", .{res.depth + 1});
                 if (res.bad_state) |st| {
-                    inline for (fields.field_names, fields.field_types) |f, FT| {
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
                         try w.print("/\\ {s} = ", .{f});
-                        try print(FT, @field(st, f), S.names, w);
+                        try printVar(S, fi, FT, @field(st, f), w);
                         try w.print("\n", .{});
                     }
                 }
@@ -1211,9 +1554,9 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
             }
             for (res.trace.?, 0..) |st, k| {
                 try w.print("State {d}: {s}\n", .{ k + 1, if (k == 0) "<Initial predicate>" else "<Next>" });
-                inline for (fields.field_names, fields.field_types) |f, FT| {
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
                     try w.print("/\\ {s} = ", .{f});
-                    try print(FT, @field(st, f), S.names, w);
+                    try printVar(S, fi, FT, @field(st, f), w);
                     try w.print("\n", .{});
                 }
                 try w.print("\n", .{});
@@ -1223,8 +1566,21 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
         },
         .eval_error => {
             try w.print("Error: line {d}: {s}\n", .{ res.err_line, res.err_msg });
+            if (res.trace) |trace| {
+                try w.print("Error: The error happened while expanding the last state of this behavior:\n", .{});
+                for (trace, 0..) |st, k| {
+                    if (k == 0) try w.print("State 1: <Initial predicate>\n", .{}) else try w.print("State {d}: <{s}>\n", .{ k + 1, if (res.trace_labels) |ls| S.labelName(ls[k]) else "Next" });
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
+                        try w.print("/\\ {s} = ", .{f});
+                        try printVar(S, fi, FT, @field(st, f), w);
+                        try w.print("\n", .{});
+                    }
+                    try w.print("\n", .{});
+                }
+            }
             code = 255;
         },
+        .bound => try w.print("Search stopped early (-{s} reached): no error was found in the states explored so far, but not every state was explored.\n", .{@tagName(res.bound)}),
     }
     try w.print("{d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.generated, res.distinct, res.queue_left });
     try w.print("The depth of the complete state graph search is {d}.\n", .{res.depth});

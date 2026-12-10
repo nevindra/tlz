@@ -24,13 +24,32 @@ pub const Options = struct {
     live: ?*const L.Live = null,
     /// count, per action, the successors generated and the new states found
     coverage: bool = false,
+    /// stop (outcome .bound) once this many distinct states are stored
+    max_states: ?u64 = null,
+    /// stop (outcome .bound) before expanding states deeper than this (initial states: 1)
+    max_depth: ?u64 = null,
+    /// stop (outcome .bound) at this time (awake clock, ns)
+    deadline_ns: ?i96 = null,
+    /// called after each level
+    progress: ?Progress = null,
 };
+
+/// The counts so far, for progress reports.
+pub const Stats = struct { depth: u64, generated: u64, distinct: u64, queue: u64 };
+
+pub const Progress = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, st: Stats) void,
+};
+
+/// Why a search stopped early (outcome .bound).
+pub const Bound = enum { none, maxstates, maxdepth, timeout };
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, .awake).nanoseconds;
 }
 
-pub const Outcome = enum { ok, invariant, deadlock, eval_error, budget, property };
+pub const Outcome = enum { ok, invariant, deadlock, eval_error, budget, property, bound };
 
 /// Coverage of one action label (see eval.labelName).
 pub const CovRow = struct { label: u32, generated: u64, distinct: u64 };
@@ -62,6 +81,10 @@ pub const Result = struct {
     cov: []const CovRow = &.{},
     /// the action label of each step of `trace` (index 0, the initial state, is 0)
     trace_labels: ?[]const u32 = null,
+    /// .bound: which bound stopped the search
+    bound: Bound = .none,
+    /// .eval_error: the state being expanded when it happened (0: an initial state)
+    err_fp: u64 = 0,
 };
 
 // ------------------------------------------------------------ visited set
@@ -261,6 +284,8 @@ const Shared = struct {
     constrained: bool = false,
     cov_on: bool = false,
     cov_root: ?*ast.Def = null,
+    /// set by a worker that hit -maxstates or -timeout (a Bound)
+    bound_hit: std.atomic.Value(u8) = .init(0),
 };
 
 const ActViol = struct { from: u64, to: u64, act: u32 };
@@ -337,6 +362,8 @@ const Worker = struct {
     pbits: []u64 = &.{},
     cov: std.AutoHashMapUnmanaged(u32, [2]u64) = .empty,
     cur_label: u32 = 0,
+    /// states of the current level expanded by this worker
+    expanded: u64 = 0,
 
     fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
         const w: *Worker = @ptrCast(@alignCast(ctx));
@@ -476,6 +503,7 @@ const Worker = struct {
         r.outcome = .eval_error;
         r.err_msg = std.heap.page_allocator.dupe(u8, c.err_msg) catch "";
         r.err_line = c.err_line;
+        r.err_fp = w.cur_fp;
         w.sh.stop.store(true, .release);
     }
 
@@ -546,12 +574,25 @@ const Worker = struct {
         }
     }
 
+    /// -maxstates / -timeout, checked once per chunk of states.
+    fn overBound(w: *Worker) ?Bound {
+        const o = w.sh.opts;
+        if (o.max_states) |m| if (w.sh.visited.count.load(.monotonic) >= m) return .maxstates;
+        if (o.deadline_ns) |d| if (nowNs(o.io) >= d) return .timeout;
+        return null;
+    }
+
     fn run(w: *Worker) void {
         const sh = w.sh;
         const chunk = 256;
         while (!sh.stop.load(.acquire)) {
             const start = sh.cursor.fetchAdd(chunk, .monotonic);
             if (start >= sh.frontier.len) break;
+            if (sh.opts.max_states != null or sh.opts.deadline_ns != null) if (w.overBound()) |b| {
+                _ = sh.bound_hit.cmpxchgStrong(0, @intFromEnum(b), .monotonic, .monotonic);
+                sh.stop.store(true, .release);
+                return;
+            };
             const end = @min(start + chunk, sh.frontier.len);
             for (sh.frontier[start..end]) |s| {
                 w.expand(s) catch |e| {
@@ -559,6 +600,7 @@ const Worker = struct {
                     sh.stop.store(true, .release);
                     return;
                 };
+                w.expanded += 1;
                 if (sh.stop.load(.acquire)) return;
             }
         }
@@ -638,6 +680,21 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
             res.queue_left = frontier.items.len;
             break;
         };
+        if (opts.progress) |pg| pg.f(pg.ctx, .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = frontier.items.len });
+        const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
+            .maxdepth
+        else if (opts.max_states != null and res.distinct >= opts.max_states.?)
+            .maxstates
+        else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
+            .timeout
+        else
+            .none;
+        if (stop_at != .none) {
+            res.outcome = .bound;
+            res.bound = stop_at;
+            res.queue_left = frontier.items.len;
+            break;
+        }
 
         const t_res0 = nowNs(opts.io);
         try visited.reserve(frontier.items.len * 16);
@@ -648,6 +705,7 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
         sh.frontier = frontier.items;
         sh.level = @intCast(res.depth);
         sh.cursor.store(0, .monotonic);
+        for (workers) |*w| w.expanded = 0;
         if (opts.threads == 1) {
             workers[0].run();
         } else {
@@ -672,6 +730,19 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
                 @as(f64, @floatFromInt(t_res1 - t_res0)) / 1e9,     visited.count.load(.monotonic),
                 visited.slots.len,                                  (visited.slots.len * 16) >> 20,
             });
+        }
+        if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
+            res.outcome = .bound;
+            res.bound = @enumFromInt(sh.bound_hit.load(.monotonic));
+            // what is left: the unexpanded part of this level and the next level so far
+            var done: u64 = 0;
+            for (workers) |*w| done += w.expanded;
+            res.queue_left = frontier.items.len - done;
+            for (workers) |*w| {
+                res.distinct += w.offsets.items.len;
+                res.queue_left += w.offsets.items.len;
+            }
+            break;
         }
         if (res.outcome != .ok) {
             // count what this level added before stopping
@@ -744,6 +815,14 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
             if (res.trace != null) res.trace_labels = labs;
         } else |_| {}
     }
+    if (res.outcome == .eval_error and res.err_fp != 0) {
+        // the path to the state whose expansion failed
+        var labs: []u32 = &.{};
+        if (visited.path(pa, res.err_fp)) |fps| {
+            res.trace = replayL(p, fps, pa, &labs) catch null;
+            if (res.trace != null) res.trace_labels = labs;
+        } else |_| {}
+    }
     if (opts.live) |lv| if (res.outcome == .ok) {
         _ = liveCheck(p, lv, &visited, &sh, workers, npw, &res, false) catch |e| switch (e) {
             error.OutOfMemory => return e,
@@ -764,13 +843,15 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
 /// put in `res`; with a full graph the result is always TRUE or the property holds.
 fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Shared, workers: []Worker, npw: usize, res: *Result, partial: bool) !bool {
     const pa = std.heap.page_allocator;
+    var res_labs: []u32 = &.{};
     // [][A]_v violations were seen while searching
     if (sh.act_viol) |av| {
         const fps = try visited.path(pa, av.from);
         const all = try pa.alloc(u64, fps.len + 1);
         @memcpy(all[0..fps.len], fps);
         all[fps.len] = av.to;
-        res.trace = try replay(p, all, pa);
+        res.trace = try replayL(p, all, pa, &res_labs);
+        res.trace_labels = res_labs;
         res.outcome = .property;
         res.prop_kind = .action_box;
         res.bad_invariant = for (lv.props) |pr| {
@@ -801,7 +882,8 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
         .ok => return false,
         .bad => |b| {
             const fps = try visited.path(pa, g.fps[b.node]);
-            res.trace = try replay(p, fps, pa);
+            res.trace = try replayL(p, fps, pa, &res_labs);
+            res.trace_labels = res_labs;
             res.outcome = .property;
             res.prop_kind = lv.props[b.prop].kind;
             res.bad_invariant = lv.props[b.prop].name;
@@ -812,7 +894,8 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
             try all.appendSlice(pa, base);
             for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
             for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
-            res.trace = try replay(p, all.items, pa);
+            res.trace = try replayL(p, all.items, pa, &res_labs);
+            res.trace_labels = res_labs;
             res.outcome = .property;
             res.prop_kind = lv.props[x.prop].kind;
             res.bad_invariant = lv.props[x.prop].name;
