@@ -1,0 +1,1168 @@
+//! `tlz conform`: checks that a recorded run of a real system (JSON Lines) is a
+//! behaviour of the spec. Interpreter only.
+//!
+//! Each log entry is an observation `{"action":..,"params":..,"state":{..}}`.
+//! We keep the set of full spec states consistent with the log so far (the
+//! frontier, deduplicated by fingerprint) and advance it one observation at a
+//! time: the first one must match an initial state, every next one a successor
+//! (by Next, by the named action if given) of a frontier state. Variables an
+//! observation leaves out are unconstrained, which is why there can be many
+//! candidates. Output, JSON shape and exit codes follow `everystate conform`.
+
+const std = @import("std");
+const V = @import("value.zig");
+const E = @import("eval.zig");
+const ast = @import("ast.zig");
+const rt = @import("rt.zig");
+const Value = V.Value;
+const J = std.json.Value;
+
+pub const Options = struct {
+    trace: []const u8,
+    hidden: u32 = 0,
+    stutter: bool = false,
+    behavior: bool = false,
+    limit: usize = 100000,
+    noconstraints: bool = false,
+    json: bool = false,
+};
+
+const NONE: u32 = std.math.maxInt(u32);
+const fp_seed: u64 = 0x5eed_7a1a;
+const var_seed: u64 = 0x7a1a_5eed;
+
+// ------------------------------------------------------------ observations
+
+const StVar = struct { idx: u32, val: J };
+
+const Obs = struct {
+    line: usize,
+    raw: []const u8,
+    action: ?[]const u8 = null,
+    params: ?J = null,
+    state: []const StVar = &.{},
+};
+
+const TraceError = struct { line: ?usize, msg: []const u8 };
+
+const Loaded = struct {
+    obs: []Obs = &.{},
+    ignored: usize = 0,
+    err: ?TraceError = null,
+};
+
+fn stringify(a: std.mem.Allocator, j: J) []const u8 {
+    return std.json.Stringify.valueAlloc(a, j, .{}) catch "?";
+}
+
+fn terr(l: *Loaded, line: ?usize, msg: []const u8) void {
+    l.err = .{ .line = line, .msg = msg };
+}
+
+// ------------------------------------------------------------------ engine
+
+const Node = struct { vals: []const Value, parent: u32, label: u32, args: []const Value, line: usize };
+
+const Step = struct { label: u32, args: []const Value, vals: []const Value, from: u32, outside: bool };
+
+const Seen = std.AutoHashMapUnmanaged(u64, u32);
+
+const Eng = struct {
+    a: std.mem.Allocator,
+    io: std.Io,
+    p: *const E.Program,
+    o: Options,
+    nvars: usize,
+    nodes: std.ArrayList(Node) = .empty,
+    names: []const []const u8,
+    root: ?*ast.Def,
+    err_msg: []const u8 = "",
+    err_line: u32 = 0,
+    buf: std.ArrayList(u8) = .empty,
+    trail: []u32,
+    same: []bool,
+
+    fn fpOf(vals: []const Value) u64 {
+        var fp: u64 = fp_seed;
+        for (vals) |v| fp = V.mix(fp, V.hash(var_seed, v));
+        return fp;
+    }
+
+    /// Copies values out of a scratch arena into the long-lived one.
+    fn keep(e: *Eng, vals: []const Value) ![]const Value {
+        e.buf.clearRetainingCapacity();
+        for (vals) |v| try V.serialize(&e.buf, e.a, v);
+        var rd = V.Reader{ .b = e.buf.items };
+        const out = try e.a.alloc(Value, vals.len);
+        for (out) |*v| v.* = try rd.read(e.a);
+        return out;
+    }
+
+    fn addNode(e: *Eng, vals: []const Value, parent: u32, label: u32, args: []const Value, line: usize) !u32 {
+        const kv = try e.keep(vals);
+        const kargs = if (args.len == 0) args else try e.keep(args);
+        try e.nodes.append(e.a, .{ .vals = kv, .parent = parent, .label = label, .args = kargs, .line = line });
+        return @intCast(e.nodes.items.len - 1);
+    }
+
+    fn stateMatches(e: *const Eng, vals: []const Value, obs: *const Obs) bool {
+        for (obs.state) |sv| if (!jm(e.names, vals[sv.idx], sv.val)) return false;
+        return true;
+    }
+
+    fn labelIs(e: *const Eng, label: u32, name: []const u8) bool {
+        if (e.root) |r| if (std.mem.eql(u8, r.name, name)) return true;
+        if (label == 0 or label == E.init_label or label & E.line_bit != 0) return false;
+        return std.mem.eql(u8, e.p.m.defs[label - 1].name, name);
+    }
+
+    fn defOf(e: *const Eng, label: u32) ?*ast.Def {
+        if (label == 0 or label == E.init_label or label & E.line_bit != 0) return null;
+        return e.p.m.defs[label - 1];
+    }
+
+    fn paramsMatch(e: *const Eng, label: u32, args: []const Value, params: J) bool {
+        switch (params) {
+            .array => |arr| {
+                if (arr.items.len != args.len) return false;
+                for (arr.items, args) |j, v| if (!jm(e.names, v, j)) return false;
+                return true;
+            },
+            .object => |obj| {
+                const d = e.defOf(label) orelse return obj.count() == 0;
+                var it = obj.iterator();
+                while (it.next()) |kv| {
+                    const i = for (d.params, 0..) |pn, k| {
+                        if (std.mem.eql(u8, pn, kv.key_ptr.*)) break k;
+                    } else return false;
+                    if (i >= args.len or !jm(e.names, args[i], kv.value_ptr.*)) return false;
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn actionMatches(e: *const Eng, obs: *const Obs, label: u32, args: []const Value) bool {
+        const name = obs.action orelse return true;
+        if (!e.labelIs(label, name)) return false;
+        if (obs.params) |pj| return e.paramsMatch(label, args, pj);
+        return true;
+    }
+
+    fn describe(e: *const Eng, w: *std.Io.Writer, label: u32, args: []const Value) !void {
+        if (label == E.init_label) return w.writeAll("initial state");
+        const nm = e.root_label(label);
+        try w.writeAll(nm);
+        if (args.len > 0) {
+            try w.writeByte('(');
+            for (args, 0..) |v, i| {
+                if (i > 0) try w.writeAll(", ");
+                try V.format(v, e.names, w);
+            }
+            try w.writeByte(')');
+        }
+    }
+
+    fn root_label(e: *const Eng, label: u32) []const u8 {
+        if (label == 0) return if (e.root) |r| r.name else "Next";
+        if (label == E.init_label) return "Init";
+        if (label & E.line_bit != 0) return "Next";
+        return e.p.m.defs[label - 1].name;
+    }
+
+    fn describeAlloc(e: *const Eng, label: u32, args: []const Value) []const u8 {
+        var aw: std.Io.Writer.Allocating = .init(e.a);
+        e.describe(&aw.writer, label, args) catch {};
+        return aw.written();
+    }
+};
+
+const Mode = enum { filter, any, all };
+
+/// Receives the successors (or initial states) of one state.
+const Sink = struct {
+    e: *Eng,
+    parent: u32,
+    mode: Mode,
+    obs: ?*const Obs,
+    init_mode: bool,
+    line: usize,
+    seen: *Seen,
+    list: *std.ArrayList(u32),
+    steps: ?*std.ArrayList(Step) = null,
+    limit: usize,
+
+    fn outside(s: *Sink, c: *E.Ctx, vals: []const Value) !bool {
+        const e = s.e;
+        if (e.o.noconstraints) return false;
+        if (!s.init_mode) for (e.p.action_constraints) |n| {
+            if (!try c.evalBool(n, null)) return true;
+        };
+        var ic = E.Ctx{ .p = e.p, .a = c.a, .cur = vals, .next = &.{}, .level = 2 };
+        for (e.p.constraints) |n| {
+            if (!try ic.evalBool(n, null)) return true;
+        }
+        return false;
+    }
+
+    fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
+        const s: *Sink = @ptrCast(@alignCast(ctx));
+        const e = s.e;
+        const vals = try c.a.alloc(Value, c.next.len);
+        for (c.next, vals, 0..) |nv, *v, i| {
+            v.* = nv orelse {
+                c.err_msg = std.fmt.allocPrint(c.a, "successor state does not assign variable '{s}'", .{e.p.var_names[i]}) catch "";
+                return error.EvalFailed;
+            };
+        }
+        const label: u32 = if (s.init_mode) E.init_label else c.cov_label;
+        const args = c.cov_args;
+        const out = if (s.init_mode) false else try s.outside(c, vals);
+        if (s.steps) |st| {
+            try st.append(e.a, .{ .label = label, .args = try e.keep(args), .vals = try e.keep(vals), .from = s.parent, .outside = out });
+        }
+        if (s.mode == .all or out) return;
+        if (s.mode == .filter) {
+            const obs = s.obs.?;
+            if (!e.actionMatches(obs, label, args)) return;
+            if (!e.stateMatches(vals, obs)) return;
+        }
+        const fp = Eng.fpOf(vals);
+        const g = try s.seen.getOrPut(e.a, fp);
+        if (g.found_existing) return;
+        const idx = try e.addNode(vals, s.parent, label, args, s.line);
+        g.value_ptr.* = idx;
+        try s.list.append(e.a, idx);
+        if (s.mode == .filter and s.list.items.len > s.limit) return error.Limit;
+    }
+};
+
+fn runAct(e: *Eng, node: ?u32, sink: *Sink) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+    const next = try sa.alloc(?Value, e.nvars);
+    @memset(next, null);
+    var c = E.Ctx{
+        .p = e.p,
+        .a = sa,
+        .cur = if (node) |n| e.nodes.items[n].vals else &.{},
+        .next = next,
+        .init_mode = node == null,
+        .trail = e.trail,
+        .same = e.same,
+        .level = if (node == null) 1 else 2,
+        .cov_on = node != null,
+        .cov_root = e.root,
+    };
+    const body = if (node == null) e.p.init else e.p.next;
+    body_blk: {
+        c.act(body, null, null, .{ .ctx = sink, .emit = Sink.emit }) catch |er| {
+            if (er == error.EvalFailed) {
+                e.err_msg = e.a.dupe(u8, c.err_msg) catch "";
+                e.err_line = c.err_line;
+            }
+            return er;
+        };
+        break :body_blk;
+    }
+}
+
+const Layer = struct {
+    list: std.ArrayList(u32) = .empty,
+    seen: Seen = .empty,
+};
+
+fn initNodes(e: *Eng, line: usize) !std.ArrayList(u32) {
+    var l = Layer{};
+    var sink = Sink{ .e = e, .parent = NONE, .mode = .any, .obs = null, .init_mode = true, .line = line, .seen = &l.seen, .list = &l.list, .limit = e.o.limit };
+    try runAct(e, null, &sink);
+    return l.list;
+}
+
+fn addExisting(e: *Eng, l: *Layer, idx: u32) !void {
+    const g = try l.seen.getOrPut(e.a, Eng.fpOf(e.nodes.items[idx].vals));
+    if (g.found_existing) return;
+    g.value_ptr.* = idx;
+    try l.list.append(e.a, idx);
+    if (l.list.items.len > e.o.limit) return error.Limit;
+}
+
+/// The nodes consistent with `obs` once up to `hidden` unlogged steps have
+/// happened from `from`. With `as_state`, `from` are states the observation
+/// itself describes (the first observation, no action): it is matched against
+/// them and their hidden successors; otherwise it is matched against the
+/// successors by one logged step.
+fn advance(e: *Eng, from: []const u32, obs: *const Obs, hidden: u32, as_state: bool) !std.ArrayList(u32) {
+    var out = Layer{};
+    var visited: Seen = .empty;
+    for (from) |f| try visited.put(e.a, Eng.fpOf(e.nodes.items[f].vals), f);
+    var layer: std.ArrayList(u32) = .empty;
+    try layer.appendSlice(e.a, from);
+    var h: u32 = 0;
+    while (true) {
+        if (as_state) {
+            for (layer.items) |n| if (e.stateMatches(e.nodes.items[n].vals, obs)) try addExisting(e, &out, n);
+        } else {
+            for (layer.items) |n| {
+                var sink = Sink{ .e = e, .parent = n, .mode = .filter, .obs = obs, .init_mode = false, .line = obs.line, .seen = &out.seen, .list = &out.list, .limit = e.o.limit };
+                try runAct(e, n, &sink);
+            }
+            if (obs.action == null and e.o.stutter) {
+                for (layer.items) |n| if (e.stateMatches(e.nodes.items[n].vals, obs)) try addExisting(e, &out, n);
+            }
+        }
+        if (h >= hidden) break;
+        var next: std.ArrayList(u32) = .empty;
+        for (layer.items) |n| {
+            var sink = Sink{ .e = e, .parent = n, .mode = .any, .obs = null, .init_mode = false, .line = obs.line, .seen = &visited, .list = &next, .limit = e.o.limit };
+            try runAct(e, n, &sink);
+            if (next.items.len > e.o.limit * 10) return error.Limit;
+        }
+        if (next.items.len == 0) break;
+        layer = next;
+        h += 1;
+    }
+    return out.list;
+}
+
+// ------------------------------------------------------------ JSON <-> value
+
+fn keyMatches(names: []const []const u8, k: Value, s: []const u8) bool {
+    return switch (k) {
+        .str, .model => |i| std.mem.eql(u8, names[i], s),
+        .int => |x| blk: {
+            const y = std.fmt.parseInt(i64, s, 10) catch break :blk false;
+            break :blk x == y;
+        },
+        else => false,
+    };
+}
+
+fn isSeqFunc(f: *const V.Func) bool {
+    for (f.keys, 0..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i + 1))) return false;
+    return true;
+}
+
+/// Does the spec value `v` match the observed JSON `j`? Arrays match sequences
+/// and sets, objects records and functions, strings strings and model values;
+/// an object with a "..." key matches a record or function having at least its keys.
+fn jm(names: []const []const u8, v: Value, j: J) bool {
+    switch (j) {
+        .null => return false,
+        .bool => |b| return v == .boolean and v.boolean == b,
+        .integer => |x| return v == .int and v.int == x,
+        .float => |f| return v == .int and @as(f64, @floatFromInt(v.int)) == f,
+        .number_string => |s| {
+            const x = std.fmt.parseInt(i64, s, 10) catch return false;
+            return v == .int and v.int == x;
+        },
+        .string => |s| return switch (v) {
+            .str, .model => |i| std.mem.eql(u8, names[i], s),
+            else => false,
+        },
+        .array => |arr| switch (v) {
+            .seq => |xs| {
+                if (xs.len != arr.items.len) return false;
+                for (xs, arr.items) |x, y| if (!jm(names, x, y)) return false;
+                return true;
+            },
+            .func => |f| {
+                if (!isSeqFunc(f) or f.vals.len != arr.items.len) return false;
+                for (f.vals, arr.items) |x, y| if (!jm(names, x, y)) return false;
+                return true;
+            },
+            .set => |xs| {
+                for (xs) |x| {
+                    const ok = for (arr.items) |y| {
+                        if (jm(names, x, y)) break true;
+                    } else false;
+                    if (!ok) return false;
+                }
+                for (arr.items) |y| {
+                    const ok = for (xs) |x| {
+                        if (jm(names, x, y)) break true;
+                    } else false;
+                    if (!ok) return false;
+                }
+                return true;
+            },
+            else => return false,
+        },
+        .object => |obj| switch (v) {
+            .func => |f| {
+                const wild = obj.contains("...");
+                const n = obj.count() - @as(usize, if (wild) 1 else 0);
+                if (!wild and n != f.keys.len) return false;
+                if (n > f.keys.len) return false;
+                var it = obj.iterator();
+                while (it.next()) |kv| {
+                    if (std.mem.eql(u8, kv.key_ptr.*, "...")) continue;
+                    const i = for (f.keys, 0..) |k, idx| {
+                        if (keyMatches(names, k, kv.key_ptr.*)) break idx;
+                    } else return false;
+                    if (!jm(names, f.vals[i], kv.value_ptr.*)) return false;
+                }
+                return true;
+            },
+            .set, .seq => |xs| return xs.len == 0 and (obj.count() == 0 or obj.contains("...")),
+            else => return false,
+        },
+    }
+}
+
+fn writeKey(names: []const []const u8, w: *std.Io.Writer, k: Value) !void {
+    switch (k) {
+        .str, .model => |i| try rt.jsonStr(w, names[i]),
+        .int => |x| try w.print("\"{d}\"", .{x}),
+        else => {
+            var buf: [256]u8 = undefined;
+            var fw = std.Io.Writer.fixed(&buf);
+            V.format(k, names, &fw) catch {};
+            try rt.jsonStr(w, fw.buffered());
+        },
+    }
+}
+
+/// A spec value as JSON: sequences and sets are arrays, records and
+/// functions objects, model values and strings JSON strings.
+fn writeValueJson(names: []const []const u8, w: *std.Io.Writer, v: Value) !void {
+    switch (v) {
+        .boolean => |b| try w.writeAll(if (b) "true" else "false"),
+        .int => |x| try w.print("{d}", .{x}),
+        .str, .model => |i| try rt.jsonStr(w, names[i]),
+        .set, .seq => |xs| {
+            try w.writeByte('[');
+            for (xs, 0..) |x, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeValueJson(names, w, x);
+            }
+            try w.writeByte(']');
+        },
+        .func => |f| {
+            if (isSeqFunc(f)) {
+                try w.writeByte('[');
+                for (f.vals, 0..) |x, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try writeValueJson(names, w, x);
+                }
+                try w.writeByte(']');
+                return;
+            }
+            try w.writeByte('{');
+            for (f.keys, f.vals, 0..) |k, x, i| {
+                if (i > 0) try w.writeByte(',');
+                try writeKey(names, w, k);
+                try w.writeByte(':');
+                try writeValueJson(names, w, x);
+            }
+            try w.writeByte('}');
+        },
+    }
+}
+
+fn valueJson(e: *const Eng, v: Value) []const u8 {
+    var aw: std.Io.Writer.Allocating = .init(e.a);
+    writeValueJson(e.names, &aw.writer, v) catch {};
+    return aw.written();
+}
+
+fn formatValue(e: *const Eng, v: Value) []const u8 {
+    var aw: std.Io.Writer.Allocating = .init(e.a);
+    V.format(v, e.names, &aw.writer) catch {};
+    return aw.written();
+}
+
+// ------------------------------------------------------------------ loading
+
+fn loadTrace(e: *Eng, src: []const u8, actions: []const []const u8) Loaded {
+    const a = e.a;
+    var l = Loaded{};
+    var entries: std.ArrayList(struct { line: usize, v: J }) = .empty;
+    const trimmed = std.mem.trim(u8, src, " \t\r\n");
+    if (trimmed.len == 0) {
+        terr(&l, null, "the trace is empty");
+        return l;
+    }
+    if (trimmed[0] == '[') {
+        const parsed = std.json.parseFromSliceLeaky(J, a, trimmed, .{}) catch |er| {
+            terr(&l, null, std.fmt.allocPrint(a, "not valid JSON: {s}", .{jsonErrText(er)}) catch "not valid JSON");
+            return l;
+        };
+        if (parsed != .array) {
+            terr(&l, null, "the trace must be JSON Lines or one JSON array");
+            return l;
+        }
+        for (parsed.array.items, 1..) |x, i| entries.append(a, .{ .line = i, .v = x }) catch {};
+    } else {
+        var it = std.mem.splitScalar(u8, src, '\n');
+        var ln: usize = 0;
+        while (it.next()) |raw| {
+            ln += 1;
+            const t = std.mem.trim(u8, raw, " \t\r");
+            if (t.len == 0) continue;
+            const parsed = std.json.parseFromSliceLeaky(J, a, t, .{}) catch |er| {
+                terr(&l, ln, std.fmt.allocPrint(a, "not valid JSON: {s}", .{jsonErrText(er)}) catch "not valid JSON");
+                return l;
+            };
+            entries.append(a, .{ .line = ln, .v = parsed }) catch {};
+        }
+    }
+    var obs: std.ArrayList(Obs) = .empty;
+    for (entries.items) |en| {
+        if (en.v != .object) {
+            terr(&l, en.line, "an observation must be a JSON object such as {\"action\": \"Send\", \"state\": {\"sent\": 1}}");
+            return l;
+        }
+        const o = en.v.object;
+        const aj = o.get("action");
+        const sj = o.get("state");
+        const has_a = aj != null and aj.? != .null;
+        const has_s = sj != null and sj.? != .null;
+        if (!has_a and !has_s) {
+            l.ignored += 1;
+            continue;
+        }
+        var ob = Obs{ .line = en.line, .raw = stringify(a, en.v) };
+        if (has_a) {
+            if (aj.? != .string) {
+                terr(&l, en.line, "\"action\" must be a string (the name of an action of the spec)");
+                return l;
+            }
+            const nm = aj.?.string;
+            const known = for (actions) |x| {
+                if (std.mem.eql(u8, x, nm)) break true;
+            } else false;
+            if (!known) {
+                terr(&l, en.line, std.fmt.allocPrint(a, "\"{s}\" is not an action of {s}. Its actions are: {s}.", .{ nm, e.p.m.name, std.mem.join(a, ", ", actions) catch "" }) catch "unknown action");
+                return l;
+            }
+            ob.action = nm;
+            if (o.get("params")) |pj| if (pj != .null) {
+                if (pj != .array and pj != .object) {
+                    terr(&l, en.line, "\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)");
+                    return l;
+                }
+                if (pj == .object) {
+                    for (pj.object.keys()) |k| {
+                        var ok = false;
+                        var plist: std.ArrayList([]const u8) = .empty;
+                        for (e.p.m.defs) |d| if (std.mem.eql(u8, d.name, nm)) {
+                            for (d.params) |pn| {
+                                plist.append(a, pn) catch {};
+                                if (std.mem.eql(u8, pn, k)) ok = true;
+                            }
+                            break;
+                        };
+                        if (!ok) {
+                            terr(&l, en.line, std.fmt.allocPrint(a, "\"{s}\" is not a parameter of action {s}. Its parameters are: {s}.", .{ k, nm, std.mem.join(a, ", ", plist.items) catch "" }) catch "unknown parameter");
+                            return l;
+                        }
+                    }
+                }
+                ob.params = pj;
+            };
+        } else if (o.get("params")) |pj| if (pj != .null and pj != .array and pj != .object) {
+            terr(&l, en.line, "\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)");
+            return l;
+        };
+        if (has_s) {
+            if (sj.? != .object) {
+                terr(&l, en.line, "\"state\" must be a JSON object mapping variable names to values");
+                return l;
+            }
+            var sv: std.ArrayList(StVar) = .empty;
+            var it = sj.?.object.iterator();
+            while (it.next()) |kv| {
+                const idx = for (e.p.m.variables, 0..) |vn, i| {
+                    if (std.mem.eql(u8, vn, kv.key_ptr.*)) break i;
+                } else {
+                    const sorted = a.dupe([]const u8, e.p.m.variables) catch continue;
+                    std.mem.sort([]const u8, sorted, {}, strLess);
+                    terr(&l, en.line, std.fmt.allocPrint(a, "\"{s}\" is not a variable of {s}. Its variables are: {s}.", .{ kv.key_ptr.*, e.p.m.name, std.mem.join(a, ", ", sorted) catch "" }) catch "unknown variable");
+                    return l;
+                };
+                sv.append(a, .{ .idx = @intCast(idx), .val = kv.value_ptr.* }) catch {};
+            }
+            ob.state = sv.items;
+        }
+        obs.append(a, ob) catch {};
+    }
+    if (obs.items.len == 0) {
+        terr(&l, null, std.fmt.allocPrint(a, "the trace has no observations: none of its {d} entries has an \"action\" or a \"state\" key", .{entries.items.len}) catch "the trace has no observations");
+        l.ignored = entries.items.len;
+        return l;
+    }
+    l.obs = obs.items;
+    return l;
+}
+
+fn strLess(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+fn jsonErrText(er: anyerror) []const u8 {
+    return switch (er) {
+        error.OutOfMemory => "out of memory",
+        error.UnexpectedEndOfInput => "unexpected end of input",
+        else => "invalid JSON value",
+    };
+}
+
+// ------------------------------------------------------------------- output
+
+const Report = struct {
+    e: *Eng,
+    w: *std.Io.Writer,
+    json: bool,
+    n_obs: usize,
+    ignored: usize,
+
+    fn head(r: Report, status: []const u8) !void {
+        try r.w.print("{{\"status\":\"{s}\"", .{status});
+    }
+
+    fn tail(r: Report, matched: usize, cands: usize) !void {
+        try r.w.print(",\"observations\":{d},\"ignored\":{d},\"matched\":{d},\"candidates\":{d}", .{ r.n_obs, r.ignored, matched, cands });
+    }
+};
+
+fn writeBehavior(e: *Eng, w: *std.Io.Writer, node: u32, json: bool) !void {
+    var path: std.ArrayList(u32) = .empty;
+    var cur = node;
+    while (cur != NONE) : (cur = e.nodes.items[cur].parent) try path.append(e.a, cur);
+    std.mem.reverse(u32, path.items);
+    if (json) {
+        try w.writeAll(",\"vars\":[");
+        for (e.p.m.variables, 0..) |vn, i| {
+            if (i > 0) try w.writeByte(',');
+            try rt.jsonStr(w, vn);
+        }
+        try w.writeAll("],\"behavior\":[");
+        for (path.items, 0..) |ni, k| {
+            const n = e.nodes.items[ni];
+            if (k > 0) try w.writeByte(',');
+            try w.print("{{\"line\":{d},\"action\":", .{n.line});
+            if (n.parent == NONE) try w.writeAll("null") else try rt.jsonStr(w, e.root_label(n.label));
+            try w.writeAll(",\"state\":{");
+            for (n.vals, e.p.m.variables, 0..) |v, vn, i| {
+                if (i > 0) try w.writeByte(',');
+                try rt.jsonStr(w, vn);
+                try w.writeByte(':');
+                try rt.jsonStr(w, formatValue(e, v));
+            }
+            try w.writeAll("}}");
+        }
+        try w.writeByte(']');
+        return;
+    }
+    for (path.items, 0..) |ni, k| {
+        const n = e.nodes.items[ni];
+        if (n.parent == NONE) try w.print("State {d}: <Initial predicate>\n", .{k + 1}) else {
+            try w.print("State {d}: <", .{k + 1});
+            try e.describe(w, n.label, n.args);
+            try w.writeAll(">\n");
+        }
+        for (n.vals, e.p.m.variables) |v, vn| {
+            try w.print("/\\ {s} = ", .{vn});
+            try V.format(v, e.names, w);
+            try w.writeByte('\n');
+        }
+        try w.writeByte('\n');
+    }
+    try w.writeAll("(State: trace line)  ");
+    for (path.items, 0..) |ni, k| {
+        if (k > 0) try w.writeAll(", ");
+        try w.print("{d}: line {d}", .{ k + 1, e.nodes.items[ni].line });
+    }
+    try w.writeByte('\n');
+}
+
+/// The observed variables of a state as `a = 1, b = ...` or a JSON object.
+fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Obs, json: bool, as_json_text: bool) !void {
+    if (json) {
+        try w.writeByte('{');
+        for (obs.state, 0..) |sv, i| {
+            if (i > 0) try w.writeByte(',');
+            try rt.jsonStr(w, e.p.m.variables[sv.idx]);
+            try w.writeByte(':');
+            try writeValueJson(e.names, w, vals[sv.idx]);
+        }
+        try w.writeByte('}');
+        return;
+    }
+    _ = as_json_text;
+    for (obs.state, 0..) |sv, i| {
+        if (i > 0) try w.writeAll(", ");
+        try w.print("{s} = ", .{e.p.m.variables[sv.idx]});
+        try writeValueJson(e.names, w, vals[sv.idx]);
+    }
+}
+
+const Diff = struct { idx: u32, observed: J };
+
+fn diffsOf(e: *Eng, vals: []const Value, obs: *const Obs) []const Diff {
+    var out: std.ArrayList(Diff) = .empty;
+    for (obs.state) |sv| if (!jm(e.names, vals[sv.idx], sv.val)) out.append(e.a, .{ .idx = sv.idx, .observed = sv.val }) catch {};
+    return out.items;
+}
+
+const Scored = struct { step: Step, diffs: []const Diff, action_ok: bool, score: usize };
+
+fn scoredLess(_: void, x: Scored, y: Scored) bool {
+    return x.score < y.score;
+}
+
+const Hints = std.ArrayList([]const u8);
+
+/// Everything the mismatch report says, for text and JSON.
+fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, matched_line: ?usize, hints_in: Hints) !void {
+    const e = r.e;
+    const a = e.a;
+    const w = r.w;
+    const first = k == 0;
+    // all steps from the previous candidates (or the initial states), unfiltered
+    var steps: std.ArrayList(Step) = .empty;
+    if (first and obs.action == null) {
+        for (from) |n| try steps.append(a, .{ .label = E.init_label, .args = &.{}, .vals = e.nodes.items[n].vals, .from = n, .outside = false });
+    } else {
+        var lay = Layer{};
+        for (from) |n| {
+            var sink = Sink{ .e = e, .parent = n, .mode = .all, .obs = null, .init_mode = false, .line = obs.line, .seen = &lay.seen, .list = &lay.list, .steps = &steps, .limit = e.o.limit };
+            try runAct(e, n, &sink);
+        }
+    }
+    var scored: std.ArrayList(Scored) = .empty;
+    var any_action = false;
+    var any_params = false;
+    var outside_match: usize = 0;
+    for (steps.items) |st| {
+        const aok = e.actionMatches(obs, st.label, st.args);
+        if (obs.action) |nm| if (!st.outside and e.labelIs(st.label, nm)) {
+            any_action = true;
+            if (aok) any_params = true;
+        };
+        const d = diffsOf(e, st.vals, obs);
+        if (st.outside and d.len == 0 and aok) {
+            outside_match += 1;
+            continue;
+        }
+        if (st.outside) continue;
+        try scored.append(a, .{ .step = st, .diffs = d, .action_ok = aok, .score = d.len * 2 + @as(usize, if (aok) 0 else 1) });
+    }
+    std.mem.sort(Scored, scored.items, {}, scoredLess);
+
+    var msg: []const u8 = undefined;
+    const multi = from.len > 1;
+    if (first and obs.action == null) {
+        msg = "No initial state of the spec has the observed values.";
+    } else if (obs.action) |nm| {
+        if (!any_action) {
+            msg = try std.fmt.allocPrint(a, "{s} cannot happen here: the spec does not allow it in {s}.", .{ nm, if (multi) "any state the trace may have reached" else "the state the trace has reached" });
+        } else if (obs.params != null and !any_params) {
+            var allowed: std.ArrayList(u8) = .empty;
+            var seen_args: std.ArrayList([]const u8) = .empty;
+            for (steps.items) |st| if (e.labelIs(st.label, nm)) {
+                var aw: std.Io.Writer.Allocating = .init(a);
+                try aw.writer.writeByte('(');
+                for (st.args, 0..) |v, i| {
+                    if (i > 0) try aw.writer.writeAll(", ");
+                    try V.format(v, e.names, &aw.writer);
+                }
+                try aw.writer.writeByte(')');
+                const txt = aw.written();
+                const dup = for (seen_args.items) |x| {
+                    if (std.mem.eql(u8, x, txt)) break true;
+                } else false;
+                if (!dup) {
+                    try seen_args.append(a, txt);
+                    if (allowed.items.len > 0) try allowed.appendSlice(a, ", ");
+                    try allowed.appendSlice(a, txt);
+                }
+            };
+            msg = try std.fmt.allocPrint(a, "{s} cannot happen here with these parameters; the spec allows it with {s}.", .{ nm, allowed.items });
+        } else {
+            msg = try std.fmt.allocPrint(a, "{s} can happen here, but it does not produce the observed values.", .{nm});
+        }
+    } else {
+        msg = "No step the spec allows here produces the observed values.";
+    }
+
+    // hints
+    var hints: Hints = .empty;
+    for (hints_in.items) |h| try hints.append(a, h);
+    if (outside_match > 0) {
+        const cname = if (e.p.constraint_names.len > 0) e.p.constraint_names[0] else if (e.p.action_constraint_names.len > 0) e.p.action_constraint_names[0] else "";
+        const kind = if (e.p.constraint_names.len > 0) "CONSTRAINT" else "ACTION_CONSTRAINT";
+        try hints.append(a, try std.fmt.allocPrint(a, "{d} matching state{s} outside the model's bound {s} (a {s} in the configuration). Rerun with -noconstraints to follow the trace beyond it.", .{ outside_match, if (outside_match == 1) " is" else "s are", cname, kind }));
+    }
+
+    const cands = from.len;
+    if (r.json) {
+        try r.head("mismatch");
+        try w.writeAll(",\"message\":");
+        try rt.jsonStr(w, msg);
+        try w.print(",\"line\":{d}", .{obs.line});
+        try r.tail(k, cands);
+        try w.print(",\"failed\":{{\"index\":{d},\"line\":{d},\"observation\":{s}}}", .{ k + 1, obs.line, obs.raw });
+        if (matched_line) |ml| try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k, ml, cands }) else try w.writeAll(",\"lastMatched\":null");
+        try w.writeAll(",\"before\":[");
+        if (!first) for (from[0..@min(from.len, 5)], 0..) |n, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeObserved(e, w, e.nodes.items[n].vals, obs, true, false);
+        };
+        try w.writeAll("],\"nearest\":[");
+        var shown: usize = 0;
+        var seen_txt: std.ArrayList([]const u8) = .empty;
+        for (scored.items) |sc| {
+            if (shown >= 3) break;
+            const nm = e.describeAlloc(sc.step.label, sc.step.args);
+            const key = try std.fmt.allocPrint(a, "{s}", .{nm});
+            const dup = for (seen_txt.items) |x| {
+                if (std.mem.eql(u8, x, key)) break true;
+            } else false;
+            if (dup) continue;
+            try seen_txt.append(a, key);
+            if (shown > 0) try w.writeByte(',');
+            shown += 1;
+            try w.writeAll("{\"action\":");
+            if (sc.step.label == E.init_label) try w.writeAll("null") else try rt.jsonStr(w, nm);
+            try w.writeAll(",\"differs\":[");
+            for (sc.diffs, 0..) |d, i| {
+                if (i > 0) try w.writeByte(',');
+                try w.writeAll("{\"var\":");
+                try rt.jsonStr(w, e.p.m.variables[d.idx]);
+                try w.print(",\"observed\":{s},\"expected\":", .{stringify(a, d.observed)});
+                try writeValueJson(e.names, w, sc.step.vals[d.idx]);
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}");
+        }
+        try w.writeAll("],\"enabled\":[");
+        var shown2: usize = 0;
+        var seen2: std.ArrayList([]const u8) = .empty;
+        for (steps.items) |st| {
+            if (st.outside or shown2 >= 20 or st.label == E.init_label) continue;
+            var aw: std.Io.Writer.Allocating = .init(a);
+            try e.describe(&aw.writer, st.label, st.args);
+            const nm = aw.written();
+            try aw.writer.writeByte('\x00');
+            try writeObserved(e, &aw.writer, st.vals, obs, true, false);
+            const key = aw.written();
+            const dup = for (seen2.items) |x| {
+                if (std.mem.eql(u8, x, key)) break true;
+            } else false;
+            if (dup) continue;
+            try seen2.append(a, key);
+            if (shown2 > 0) try w.writeByte(',');
+            shown2 += 1;
+            try w.writeAll("{\"action\":");
+            try rt.jsonStr(w, nm);
+            try w.writeAll(",\"produces\":");
+            try writeObserved(e, w, st.vals, obs, true, false);
+            try w.print(",\"matchesState\":{s}}}", .{if (diffsOf(e, st.vals, obs).len == 0) "true" else "false"});
+        }
+        try w.writeByte(']');
+        if (hints.items.len > 0) {
+            try w.writeAll(",\"hints\":[");
+            for (hints.items, 0..) |h, i| {
+                if (i > 0) try w.writeByte(',');
+                try rt.jsonStr(w, h);
+            }
+            try w.writeByte(']');
+        }
+        try w.writeAll("}\n");
+        return;
+    }
+
+    try w.print("Error: Trace does not conform to {s}: line {d} (observation {d} of {d}) cannot be matched.\n\n", .{ e.p.m.name, obs.line, k + 1, r.n_obs });
+    try w.print("  line {d}: {s}\n", .{ obs.line, obs.raw });
+    if (matched_line) |ml| {
+        try w.print("  last matched: line {d} ({d} spec state{s} consistent with the trace up to there)\n", .{ ml, cands, if (cands == 1) "" else "s" });
+    } else try w.writeAll("  last matched: none\n");
+    if (!first and obs.state.len > 0 and from.len > 0) {
+        try w.writeAll("  before this step: ");
+        try writeObserved(e, w, e.nodes.items[from[0]].vals, obs, false, false);
+        if (from.len > 1) try w.print(" (one of {d} candidates)", .{from.len});
+        try w.writeByte('\n');
+    }
+    try w.print("\n{s}\n", .{msg});
+    if (scored.items.len > 0) {
+        try w.writeAll(if (first and obs.action == null) "Closest initial state:\n" else "Closest step the spec allows:\n");
+        var shown: usize = 0;
+        var seen_txt: std.ArrayList([]const u8) = .empty;
+        for (scored.items) |sc| {
+            if (shown >= 3) break;
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const ww = &aw.writer;
+            try ww.writeAll("  ");
+            try e.describe(ww, sc.step.label, sc.step.args);
+            try ww.writeAll(": ");
+            if (sc.diffs.len > 0) {
+                for (sc.diffs, 0..) |d, i| {
+                    if (i > 0) try ww.writeAll("; ");
+                    try ww.print("{s} is ", .{e.p.m.variables[d.idx]});
+                    try writeValueJson(e.names, ww, sc.step.vals[d.idx]);
+                    try ww.print(" in the spec, {s} in the trace", .{stringify(a, d.observed)});
+                }
+            } else if (!sc.action_ok) {
+                try ww.writeAll("gives the observed values, but it is a different action");
+            } else try ww.writeAll("gives the observed values");
+            const line = aw.written();
+            const dup = for (seen_txt.items) |x| {
+                if (std.mem.eql(u8, x, line)) break true;
+            } else false;
+            if (dup) continue;
+            try seen_txt.append(a, line);
+            shown += 1;
+            try w.print("{s}\n", .{line});
+        }
+    }
+    if (!(first and obs.action == null)) {
+        try w.writeAll(if (obs.state.len > 0) "Steps the spec allows here, and the observed variables after each:\n" else "Steps the spec allows here:\n");
+        var shown: usize = 0;
+        var seen_txt: std.ArrayList([]const u8) = .empty;
+        for (steps.items) |st| {
+            if (st.outside or shown >= 20) continue;
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const ww = &aw.writer;
+            try ww.writeAll("  ");
+            try e.describe(ww, st.label, st.args);
+            if (obs.state.len > 0) {
+                try ww.writeAll("  ");
+                try writeObserved(e, ww, st.vals, obs, false, false);
+            }
+            const line = aw.written();
+            const dup = for (seen_txt.items) |x| {
+                if (std.mem.eql(u8, x, line)) break true;
+            } else false;
+            if (dup) continue;
+            try seen_txt.append(a, line);
+            shown += 1;
+            try w.print("{s}\n", .{line});
+        }
+    }
+    for (hints.items) |h| try w.print("Hint: {s}\n", .{h});
+}
+
+fn traceErrorOut(r: Report, te: TraceError, ignored: usize) !void {
+    if (r.json) {
+        try r.head("trace-error");
+        try r.w.writeAll(",\"message\":");
+        try rt.jsonStr(r.w, te.msg);
+        if (te.line) |l| try r.w.print(",\"line\":{d}", .{l});
+        try r.w.print(",\"observations\":0,\"ignored\":{d},\"matched\":0,\"candidates\":0,\"lastMatched\":null}}\n", .{ignored});
+    } else if (te.line) |l| {
+        try r.w.print("Error: trace line {d}: {s}\n", .{ l, te.msg });
+    } else try r.w.print("Error: {s}\n", .{te.msg});
+}
+
+fn limitOut(r: Report, k: usize, obs: *const Obs, matched_line: ?usize, prev: usize) !void {
+    const msg = try std.fmt.allocPrint(r.e.a, "More than {d} spec states are consistent with the trace at line {d}; the check was stopped without a verdict.", .{ r.e.o.limit, obs.line });
+    const hint = "Narrow the candidates: log more variables, name the action in each observation, or use a smaller -hidden. Or raise the limit with -limit N.";
+    const w = r.w;
+    if (r.json) {
+        try r.head("limit");
+        try w.writeAll(",\"message\":");
+        try rt.jsonStr(w, msg);
+        try r.tail(k, 0);
+        try w.print(",\"failed\":{{\"index\":{d},\"line\":{d},\"observation\":{s}}}", .{ k + 1, obs.line, obs.raw });
+        if (matched_line) |ml| try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k, ml, prev }) else try w.writeAll(",\"lastMatched\":null");
+        try w.writeAll(",\"hints\":[");
+        try rt.jsonStr(w, hint);
+        try w.writeAll("]}\n");
+        return;
+    }
+    try w.print("Error: {s}\n", .{msg});
+    if (matched_line) |ml| try w.print("  last matched: line {d} ({d} spec state{s} consistent with the trace up to there)\n", .{ ml, prev, if (prev == 1) "" else "s" });
+    try w.print("Hint: {s}\n", .{hint});
+}
+
+// --------------------------------------------------------------------- run
+
+fn exitWrite(io: std.Io, out: []const u8) void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    fw.interface.writeAll(out) catch {};
+    fw.interface.flush() catch {};
+}
+
+fn actionNames(e: *Eng) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const labels = try E.coverageActions(e.p, e.a);
+    for (labels) |l| {
+        if (l & E.line_bit != 0) continue;
+        const nm = e.p.m.defs[l - 1].name;
+        const dup = for (out.items) |x| {
+            if (std.mem.eql(u8, x, nm)) break true;
+        } else false;
+        if (!dup) try out.append(e.a, nm);
+    }
+    if (out.items.len == 0) if (e.root) |r| {
+        const dup = for (out.items) |x| {
+            if (std.mem.eql(u8, x, r.name)) break true;
+        } else false;
+        if (!dup) try out.append(e.a, r.name);
+    };
+    std.mem.sort([]const u8, out.items, {}, strLess);
+    return out.items;
+}
+
+/// Checks the trace; prints the verdict to stdout and returns the exit code.
+pub fn run(a: std.mem.Allocator, io: std.Io, p: *const E.Program, o: Options) !u8 {
+    const nvars = p.m.variables.len;
+    var e = Eng{
+        .a = a,
+        .io = io,
+        .p = p,
+        .o = o,
+        .nvars = nvars,
+        .names = p.intern.names.items,
+        .root = E.coverageRoot(p),
+        .trail = try a.alloc(u32, nvars + 1),
+        .same = try a.alloc(bool, nvars),
+    };
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    var r = Report{ .e = &e, .w = w, .json = o.json, .n_obs = 0, .ignored = 0 };
+    const code = runInner(&e, &r, w) catch |er| blk: {
+        if (er == error.EvalFailed) {
+            const msg = if (e.err_msg.len > 0) e.err_msg else "evaluation error";
+            if (o.json) {
+                try w.writeAll("{\"status\":\"error\",\"message\":");
+                try rt.jsonStr(w, msg);
+                try w.writeAll("}\n");
+            } else try w.print("Error: line {d}: {s}\n", .{ e.err_line, msg });
+            break :blk @as(u8, 255);
+        }
+        return er;
+    };
+    exitWrite(io, out.written());
+    return code;
+}
+
+fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {
+    const a = e.a;
+    const o = e.o;
+    const src = std.Io.Dir.cwd().readFileAlloc(e.io, o.trace, a, .limited(1 << 30)) catch |er| {
+        const te = TraceError{ .line = null, .msg = try std.fmt.allocPrint(a, "cannot read the trace file {s} ({s})", .{ o.trace, @errorName(er) }) };
+        try traceErrorOut(r.*, te, 0);
+        return 21;
+    };
+    const actions = try actionNames(e);
+    const loaded = loadTrace(e, src, actions);
+    r.ignored = loaded.ignored;
+    if (loaded.err) |te| {
+        try traceErrorOut(r.*, te, loaded.ignored);
+        return 21;
+    }
+    const obs = loaded.obs;
+    r.n_obs = obs.len;
+
+    var frontier = try initNodes(e, obs[0].line);
+    var notes: std.ArrayList([]const u8) = .empty;
+    var matched_line: ?usize = null;
+    for (obs, 0..) |*ob, k| {
+        const from = frontier.items;
+        const as_state = k == 0 and ob.action == null;
+        const next = advance(e, from, ob, o.hidden, as_state) catch |er| {
+            if (er == error.Limit) {
+                try limitOut(r.*, k, ob, matched_line, from.len);
+                return 22;
+            }
+            return er;
+        };
+        if (next.items.len == 0) {
+            var hints: Hints = .empty;
+            // would unlogged steps explain it?
+            var kk = o.hidden + 1;
+            while (kk <= o.hidden + 3) : (kk += 1) {
+                const probe = advance(e, from, ob, kk, as_state) catch break;
+                if (probe.items.len > 0) {
+                    try hints.append(a, try std.fmt.allocPrint(a, "The observation can be matched if {d} step{s} went unlogged before it. If the log does not record every step, rerun with -hidden {d}.", .{ kk - o.hidden, if (kk - o.hidden == 1) "" else "s", kk }));
+                    break;
+                }
+            }
+            try reportMismatch(r.*, k, ob, from, matched_line, hints);
+            return 20;
+        }
+        frontier = next;
+        matched_line = ob.line;
+        // invariants on the candidates
+        if (e.p.invariants.len > 0) {
+            var bad: usize = 0;
+            var first_bad: u32 = NONE;
+            var bad_name: []const u8 = "";
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            for (frontier.items) |n| {
+                _ = arena.reset(.retain_capacity);
+                var ic = E.Ctx{ .p = e.p, .a = arena.allocator(), .cur = e.nodes.items[n].vals, .next = &.{}, .level = @intCast(k + 1) };
+                for (e.p.invariants, e.p.invariant_names) |inv, name| {
+                    const ok = ic.evalBool(inv, null) catch |er| {
+                        e.err_msg = try a.dupe(u8, ic.err_msg);
+                        e.err_line = ic.err_line;
+                        return er;
+                    };
+                    if (!ok) {
+                        bad += 1;
+                        if (first_bad == NONE) {
+                            first_bad = n;
+                            bad_name = name;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (bad == frontier.items.len) {
+                const msg = try std.fmt.allocPrint(a, "Invariant {s} is violated by the recorded behaviour at line {d}.", .{ bad_name, ob.line });
+                if (o.json) {
+                    try r.head("invariant");
+                    try w.writeAll(",\"name\":");
+                    try rt.jsonStr(w, bad_name);
+                    try w.writeAll(",\"message\":");
+                    try rt.jsonStr(w, msg);
+                    try w.print(",\"line\":{d}", .{ob.line});
+                    try r.tail(k + 1, frontier.items.len);
+                    try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k + 1, ob.line, frontier.items.len });
+                    try writeBehavior(e, w, first_bad, true);
+                    try w.writeAll("}\n");
+                } else {
+                    try w.print("Error: {s}\nThe trace is a behaviour of the spec, so the spec itself allows this state and model checking finds it too: fix the model (or the invariant) first.\n\nThe behaviour up to this point is:\n", .{msg});
+                    try writeBehavior(e, w, first_bad, false);
+                }
+                return 12;
+            }
+            if (bad > 0 and notes.items.len < 5) {
+                try notes.append(a, try std.fmt.allocPrint(a, "Invariant {s} is violated in {d} of the {d} spec states consistent with the trace at line {d}. The trace does not say which state the system was in; model-check the spec.", .{ bad_name, bad, frontier.items.len, ob.line }));
+            }
+        }
+    }
+
+    const cands = frontier.items.len;
+    if (o.json) {
+        try r.head("conforms");
+        try r.tail(obs.len, cands);
+        if (notes.items.len > 0) {
+            try w.writeAll(",\"notes\":[");
+            for (notes.items, 0..) |n, i| {
+                if (i > 0) try w.writeByte(',');
+                try rt.jsonStr(w, n);
+            }
+            try w.writeByte(']');
+        }
+        if (o.behavior) try writeBehavior(e, w, frontier.items[0], true);
+        try w.writeAll("}\n");
+        return 0;
+    }
+    try w.print("Trace conforms: {d} observation{s} matched; the recorded run is a behaviour of {s}.\n", .{ obs.len, if (obs.len == 1) "" else "s", e.p.m.name });
+    if (cands > 1) try w.print("{d} spec states are consistent with the whole trace.\n", .{cands});
+    if (loaded.ignored > 0) try w.print("({d} trace entr{s} without an \"action\" or \"state\" key ignored.)\n", .{ loaded.ignored, if (loaded.ignored == 1) "y" else "ies" });
+    for (notes.items) |n| try w.print("Note: {s}\n", .{n});
+    if (o.behavior) {
+        try w.writeAll("\nOne behaviour of the spec that matches the trace:\n");
+        try writeBehavior(e, w, frontier.items[0], false);
+    }
+    return 0;
+}

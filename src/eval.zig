@@ -1,0 +1,1691 @@
+//! Name resolution, expression evaluation and TLC-style action enumeration.
+//!
+//! Successor generation follows TLC's getNextStates: in an action, a
+//! disjunction (bulleted or infix) branches, \E branches per element, IF and
+//! CASE pick a branch, LET and user-defined operators are expanded in place,
+//! `x' = e` / `x' \in S` assign an unassigned primed variable, UNCHANGED
+//! assigns, and anything else is a guard. Every branch that assigns all
+//! variables is one generated state, which is how TLC counts them.
+
+const std = @import("std");
+const ast = @import("ast.zig");
+const V = @import("value.zig");
+const Value = V.Value;
+const Node = ast.Node;
+
+pub const Error = error{ EvalFailed, OutOfMemory };
+
+// ---------------------------------------------------------------- interning
+
+pub const Interner = struct {
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+    names: std.ArrayList([]const u8) = .empty,
+
+    pub fn id(in: *Interner, a: std.mem.Allocator, s: []const u8) !u32 {
+        if (in.map.get(s)) |x| return x;
+        const x: u32 = @intCast(in.names.items.len);
+        try in.names.append(a, s);
+        try in.map.put(a, s, x);
+        return x;
+    }
+};
+
+// ----------------------------------------------------------------- program
+
+pub const Program = struct {
+    a: std.mem.Allocator, // lives as long as the program
+    m: ast.Module,
+    intern: Interner = .{},
+    consts: []Value = &.{},
+    init: *Node = undefined,
+    next: *Node = undefined,
+    invariants: []*Node = &.{},
+    invariant_names: []const []const u8 = &.{},
+    /// the cfg's CONSTRAINT (state predicates) and ACTION_CONSTRAINT (actions)
+    constraints: []*Node = &.{},
+    constraint_names: []const []const u8 = &.{},
+    action_constraints: []*Node = &.{},
+    action_constraint_names: []const []const u8 = &.{},
+    /// the module's name, for messages
+    var_names: []const []const u8 = &.{},
+    err_msg: []const u8 = "",
+    err_line: u32 = 0,
+
+    pub fn failAt(p: *Program, line: u32, comptime fmt: []const u8, args: anytype) error{ResolveFailed} {
+        p.err_msg = std.fmt.allocPrint(p.a, fmt, args) catch "out of memory";
+        p.err_line = line;
+        return error.ResolveFailed;
+    }
+};
+
+const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
+    .{ "Nat", .nat },
+    .{ "Int", .int },
+    .{ "Cardinality", .cardinality },
+    .{ "Len", .len },
+    .{ "Append", .append },
+    .{ "Head", .head },
+    .{ "Tail", .tail },
+    .{ "Seq", .seq_set },
+    .{ "SubSeq", .subseq },
+    .{ "IsFiniteSet", .is_finite_set },
+    .{ "Print", .print },
+    .{ "PrintT", .print_t },
+    .{ "Assert", .assert },
+    .{ "ToString", .to_string },
+    .{ "TLCGet", .tlc_get },
+    .{ "Permutations", .permutations },
+    .{ "SortSeq", .sort_seq },
+});
+
+// ----------------------------------------------------------------- resolver
+
+pub const Resolver = struct {
+    p: *Program,
+    scope: std.ArrayList([]const u8) = .empty,
+
+    const RErr = error{ ResolveFailed, OutOfMemory };
+
+    fn lookupLocal(r: *Resolver, name: []const u8) ?u32 {
+        var i = r.scope.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, r.scope.items[i], name)) return @intCast(r.scope.items.len - 1 - i);
+        }
+        return null;
+    }
+
+    fn indexOf(list: []const []const u8, name: []const u8) ?u32 {
+        for (list, 0..) |x, i| if (std.mem.eql(u8, x, name)) return @intCast(i);
+        return null;
+    }
+
+    fn resolveName(r: *Resolver, name: []const u8, line: u32) RErr!ast.Ref {
+        if (r.lookupLocal(name)) |i| return .{ .local = i };
+        if (indexOf(r.p.m.variables, name)) |i| return .{ .variable = i };
+        if (indexOf(r.p.m.constants, name)) |i| return .{ .constant = i };
+        if (r.p.m.findDef(name)) |d| return .{ .op = d };
+        if (builtins.get(name)) |b| return .{ .builtin = b };
+        return r.p.failAt(line, "unknown identifier '{s}'", .{name});
+    }
+
+    fn push(r: *Resolver, name: []const u8) !void {
+        try r.scope.append(r.p.a, name);
+    }
+
+    fn popN(r: *Resolver, n: usize) void {
+        r.scope.items.len -= n;
+    }
+
+    fn binds(r: *Resolver, bs: []ast.Bind) RErr!usize {
+        for (bs) |b| try r.node(b.set);
+        var n: usize = 0;
+        for (bs) |b| for (b.names) |name| {
+            try r.push(name);
+            n += 1;
+        };
+        return n;
+    }
+
+    pub fn def(r: *Resolver, d: *ast.Def) RErr!void {
+        var pushed: usize = 0;
+        for (d.params) |x| {
+            try r.push(x);
+            pushed += 1;
+        }
+        if (d.fn_binds) |bs| pushed += try r.binds(bs);
+        try r.node(d.body);
+        r.popN(pushed);
+    }
+
+    pub fn node(r: *Resolver, n: *Node) RErr!void {
+        switch (n.data) {
+            .num, .boolean, .boolean_set, .at => {},
+            .str => |*s| s.id = try r.p.intern.id(r.p.a, s.text),
+            .ident => |*x| x.ref = try r.resolveName(x.name, n.line),
+            .app => |*x| {
+                x.ref = try r.resolveName(x.name, n.line);
+                for (x.args) |e| try r.node(e);
+            },
+            .prime => |e| try r.node(e),
+            .unop => |x| try r.node(x.e),
+            .binop => |x| {
+                try r.node(x.l);
+                try r.node(x.r);
+            },
+            .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| try r.node(e),
+            .if_ => |x| {
+                try r.node(x.c);
+                try r.node(x.t);
+                try r.node(x.e);
+            },
+            .case_ => |x| {
+                for (x.arms) |arm| {
+                    try r.node(arm.cond);
+                    try r.node(arm.val);
+                }
+                if (x.other) |o| try r.node(o);
+            },
+            .let => |x| {
+                for (x.defs) |d| {
+                    try r.push(d.name); // visible to itself (recursive functions) and later defs
+                    try r.def(d);
+                }
+                try r.node(x.body);
+                r.popN(x.defs.len);
+            },
+            .exists, .forall => |x| {
+                const k = try r.binds(x.binds);
+                try r.node(x.body);
+                r.popN(k);
+            },
+            .choose => |x| {
+                try r.node(x.set);
+                try r.push(x.name);
+                try r.node(x.body);
+                r.popN(1);
+            },
+            .set_filter => |x| {
+                try r.node(x.set);
+                try r.push(x.name);
+                try r.node(x.pred);
+                r.popN(1);
+            },
+            .set_map => |x| {
+                const k = try r.binds(x.binds);
+                try r.node(x.e);
+                r.popN(k);
+            },
+            .func => |x| {
+                const k = try r.binds(x.binds);
+                try r.node(x.body);
+                r.popN(k);
+            },
+            .record, .record_set => |fs| {
+                for (fs) |*f| {
+                    f.id = try r.p.intern.id(r.p.a, f.name);
+                    try r.node(f.e);
+                }
+                // keys in value order, so building a record needs no sort
+                std.sort.insertion(ast.Field, fs, {}, struct {
+                    fn lt(_: void, x: ast.Field, y: ast.Field) bool {
+                        return x.id < y.id;
+                    }
+                }.lt);
+                const ks = try r.p.a.alloc(Value, fs.len);
+                for (fs, ks) |f, *k| k.* = .{ .str = f.id };
+                n.cache = V.shapes.intern(ks);
+            },
+            .func_set => |x| {
+                try r.node(x.dom);
+                try r.node(x.rng);
+            },
+            .apply => |x| {
+                try r.node(x.f);
+                for (x.args) |e| try r.node(e);
+            },
+            .dot => |*x| {
+                x.id = try r.p.intern.id(r.p.a, x.field);
+                try r.node(x.e);
+            },
+            .except => |x| {
+                try r.node(x.f);
+                for (x.updates) |u| {
+                    for (u.path) |*pe| switch (pe.*) {
+                        .index => |args| for (args) |e| try r.node(e),
+                        .field => |*f| f.id = try r.p.intern.id(r.p.a, f.name),
+                    };
+                    try r.node(u.val);
+                }
+            },
+            .action_sq, .action_angle => |x| {
+                try r.node(x.a);
+                try r.node(x.sub);
+            },
+            .fairness => |x| {
+                try r.node(x.a);
+                try r.node(x.sub);
+            },
+        }
+    }
+};
+
+/// TRUE when evaluating n can read a state variable.
+pub fn readsState(n: *const Node) bool {
+    return switch (n.data) {
+        .num, .str, .boolean, .boolean_set, .at => false,
+        .ident => |x| refReadsState(x.ref),
+        .app => |x| blk: {
+            if (refReadsState(x.ref)) break :blk true;
+            for (x.args) |e| if (readsState(e)) break :blk true;
+            break :blk false;
+        },
+        .prime => true,
+        .unop => |x| x.op == .unchanged or readsState(x.e),
+        .binop => |x| readsState(x.l) or readsState(x.r),
+        .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
+            if (readsState(e)) break true;
+        } else false,
+        .if_ => |x| readsState(x.c) or readsState(x.t) or readsState(x.e),
+        .case_ => |x| blk: {
+            for (x.arms) |arm| if (readsState(arm.cond) or readsState(arm.val)) break :blk true;
+            break :blk if (x.other) |o| readsState(o) else false;
+        },
+        .let => |x| blk: {
+            for (x.defs) |d| if (readsState(d.body)) break :blk true;
+            break :blk readsState(x.body);
+        },
+        .exists, .forall => |x| bindsRead(x.binds) or readsState(x.body),
+        .choose => |x| readsState(x.set) or readsState(x.body),
+        .set_filter => |x| readsState(x.set) or readsState(x.pred),
+        .set_map => |x| bindsRead(x.binds) or readsState(x.e),
+        .func => |x| bindsRead(x.binds) or readsState(x.body),
+        .record, .record_set => |fs| for (fs) |f| {
+            if (readsState(f.e)) break true;
+        } else false,
+        .func_set => |x| readsState(x.dom) or readsState(x.rng),
+        .apply => |x| readsState(x.f) or for (x.args) |e| {
+            if (readsState(e)) break true;
+        } else false,
+        .dot => |x| readsState(x.e),
+        .except => |x| blk: {
+            if (readsState(x.f)) break :blk true;
+            for (x.updates) |u| {
+                if (readsState(u.val)) break :blk true;
+                for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (readsState(e)) break :blk true;
+            }
+            break :blk false;
+        },
+        .action_sq, .action_angle, .fairness => true,
+    };
+}
+
+/// TRUE when n refers to no bound variable from outside itself and no @.
+pub fn closed(n: *const Node, inner: u32) bool {
+    return switch (n.data) {
+        .num, .str, .boolean, .boolean_set => true,
+        .at => false,
+        .ident => |x| x.ref != .local or x.ref.local < inner,
+        .app => |x| blk: {
+            if (x.ref == .local and x.ref.local >= inner) break :blk false;
+            for (x.args) |e| if (!closed(e, inner)) break :blk false;
+            break :blk true;
+        },
+        .prime => |e| closed(e, inner),
+        .unop => |x| closed(x.e, inner),
+        .binop => |x| closed(x.l, inner) and closed(x.r, inner),
+        .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
+            if (!closed(e, inner)) break false;
+        } else true,
+        .if_ => |x| closed(x.c, inner) and closed(x.t, inner) and closed(x.e, inner),
+        .case_ => |x| blk: {
+            for (x.arms) |arm| if (!closed(arm.cond, inner) or !closed(arm.val, inner)) break :blk false;
+            break :blk if (x.other) |o| closed(o, inner) else true;
+        },
+        .let => |x| blk: {
+            const k: u32 = @intCast(x.defs.len);
+            for (x.defs) |d| {
+                // a LET definition sees the defs before it, itself, and its params
+                const extra: u32 = @intCast(d.params.len + if (d.fn_binds) |bs| countBindNames(bs) else 0);
+                if (!closed(d.body, inner + k + extra)) break :blk false;
+                if (d.fn_binds) |bs| for (bs) |b| if (!closed(b.set, inner + k)) break :blk false;
+            }
+            break :blk closed(x.body, inner + k);
+        },
+        .exists, .forall => |x| bindsClosed(x.binds, inner) and closed(x.body, inner + countBindNames(x.binds)),
+        .choose => |x| closed(x.set, inner) and closed(x.body, inner + 1),
+        .set_filter => |x| closed(x.set, inner) and closed(x.pred, inner + 1),
+        .set_map => |x| bindsClosed(x.binds, inner) and closed(x.e, inner + countBindNames(x.binds)),
+        .func => |x| bindsClosed(x.binds, inner) and closed(x.body, inner + countBindNames(x.binds)),
+        .record, .record_set => |fs| for (fs) |f| {
+            if (!closed(f.e, inner)) break false;
+        } else true,
+        .func_set => |x| closed(x.dom, inner) and closed(x.rng, inner),
+        .apply => |x| closed(x.f, inner) and for (x.args) |e| {
+            if (!closed(e, inner)) break false;
+        } else true,
+        .dot => |x| closed(x.e, inner),
+        .except => |x| blk: {
+            if (!closed(x.f, inner)) break :blk false;
+            for (x.updates) |u| {
+                // @ inside an update value is bound by the EXCEPT itself
+                if (!closedAt(u.val, inner)) break :blk false;
+                for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (!closed(e, inner)) break :blk false;
+            }
+            break :blk true;
+        },
+        .action_sq, .action_angle, .fairness => false,
+    };
+}
+
+fn closedAt(n: *const Node, inner: u32) bool {
+    if (n.data == .at) return true;
+    return closed(n, inner);
+}
+
+fn bindsClosed(bs: []ast.Bind, inner: u32) bool {
+    for (bs) |b| if (!closed(b.set, inner)) return false;
+    return true;
+}
+
+fn countBindNames(bs: []ast.Bind) u32 {
+    var k: u32 = 0;
+    for (bs) |b| k += @intCast(b.names.len);
+    return k;
+}
+
+/// Computes every closed, state-independent subexpression once (top-down,
+/// largest first). Evaluation errors just leave the node alone.
+pub fn fold(p: *Program, n: *Node) void {
+    if (n.data == .unop and n.data.unop.op == .unchanged and n.aux == null) {
+        var l: std.ArrayList(u32) = .empty;
+        if (unchangedVars(p.a, n.data.unop.e, &l)) |_| {
+            if (p.a.create([]const u32)) |slot| {
+                slot.* = l.items;
+                n.aux = @ptrCast(slot);
+            } else |_| {}
+        } else |_| {}
+    }
+    switch (n.data) {
+        .num, .str, .boolean, .at, .action_sq, .action_angle, .fairness => {},
+        else => if (closed(n, 0) and !readsState(n) and !hasAt(n)) {
+            var c = Ctx{ .p = p, .a = p.a, .next = &.{} };
+            if (c.eval(n, null)) |v| {
+                const slot = p.a.create(Value) catch return;
+                slot.* = v;
+                n.kval = slot;
+                return;
+            } else |_| {}
+        },
+    }
+    forChildren(p, n);
+}
+
+fn hasAt(n: *const Node) bool {
+    return switch (n.data) {
+        .at => true,
+        .except => true, // conservative
+        else => false,
+    };
+}
+
+fn foldBinds(p: *Program, bs: []ast.Bind) void {
+    for (bs) |b| fold(p, b.set);
+}
+
+fn forChildren(p: *Program, n: *Node) void {
+    switch (n.data) {
+        .num, .str, .boolean, .boolean_set, .at, .ident => {},
+        .app => |x| for (x.args) |e| fold(p, e),
+        .prime => |e| fold(p, e),
+        .unop => |x| fold(p, x.e),
+        .binop => |x| {
+            fold(p, x.l);
+            fold(p, x.r);
+        },
+        .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| fold(p, e),
+        .if_ => |x| {
+            fold(p, x.c);
+            fold(p, x.t);
+            fold(p, x.e);
+        },
+        .case_ => |x| {
+            for (x.arms) |arm| {
+                fold(p, arm.cond);
+                fold(p, arm.val);
+            }
+            if (x.other) |o| fold(p, o);
+        },
+        .let => |x| {
+            for (x.defs) |d| {
+                if (d.fn_binds) |bs| foldBinds(p, bs);
+                fold(p, d.body);
+            }
+            fold(p, x.body);
+        },
+        .exists, .forall => |x| {
+            foldBinds(p, x.binds);
+            fold(p, x.body);
+        },
+        .choose => |x| {
+            fold(p, x.set);
+            fold(p, x.body);
+        },
+        .set_filter => |x| {
+            fold(p, x.set);
+            fold(p, x.pred);
+        },
+        .set_map => |x| {
+            foldBinds(p, x.binds);
+            fold(p, x.e);
+        },
+        .func => |x| {
+            foldBinds(p, x.binds);
+            fold(p, x.body);
+        },
+        .record, .record_set => |fs| for (fs) |f| fold(p, f.e),
+        .func_set => |x| {
+            fold(p, x.dom);
+            fold(p, x.rng);
+        },
+        .apply => |x| {
+            fold(p, x.f);
+            for (x.args) |e| fold(p, e);
+        },
+        .dot => |x| fold(p, x.e),
+        .except => |x| {
+            fold(p, x.f);
+            for (x.updates) |u| {
+                for (u.path) |pe| if (pe == .index) for (pe.index) |e| fold(p, e);
+                fold(p, u.val);
+            }
+        },
+        .action_sq, .action_angle => |x| fold(p, x.a),
+        .fairness => |x| fold(p, x.a),
+    }
+}
+
+fn bindsRead(bs: []ast.Bind) bool {
+    for (bs) |b| if (readsState(b.set)) return true;
+    return false;
+}
+
+fn refReadsState(r: ast.Ref) bool {
+    return switch (r) {
+        .variable => true,
+        .op => |d| defReadsState(d),
+        // output and the level depend on when/where they are evaluated: never fold them
+        .builtin => |b| switch (b) {
+            .print, .print_t, .assert, .tlc_get => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn defReadsState(d: *ast.Def) bool {
+    if (d.analysed) return !d.constant_level;
+    if (d.analysing) return false; // recursion: decided by the rest of the body
+    d.analysing = true;
+    var reads = readsState(d.body);
+    if (d.fn_binds) |bs| reads = reads or bindsRead(bs);
+    d.analysing = false;
+    d.analysed = true;
+    d.constant_level = !reads;
+    return reads;
+}
+
+// ---------------------------------------------------------------- evaluation
+
+pub const Binding = union(enum) {
+    val: Value,
+    op: struct { def: *ast.Def, env: Env },
+};
+pub const Frame = struct { b: Binding, next: Env };
+pub const Env = ?*Frame;
+
+fn lookup(env: Env, i: u32) *Frame {
+    var f = env.?;
+    var k = i;
+    while (k > 0) : (k -= 1) f = f.next.?;
+    return f;
+}
+
+pub const Ctx = struct {
+    p: *const Program,
+    a: std.mem.Allocator, // scratch: reset by the caller between states
+    cur: []const Value = &.{},
+    next: []?Value,
+    init_mode: bool = false,
+    primed: bool = false,
+    at: ?Value = null,
+    /// Assigned variables in order, for backtracking (each variable is
+    /// assigned at most once on a branch, so nvars entries suffice).
+    trail: []u32 = &.{},
+    trail_len: usize = 0,
+    /// same[i]: next[i] was assigned by UNCHANGED, so it is cur[i] and its
+    /// hash can be reused.
+    same: []bool = &.{},
+    err_msg: []const u8 = "",
+    err_line: u32 = 0,
+    /// TLCGet("level"): the BFS level of the state being expanded (initial states: 1)
+    level: u32 = 0,
+    /// coverage: label of the action being enumerated (see `actLabel`), 0 = none yet
+    cov_on: bool = false,
+    cov_label: u32 = 0,
+    cov_branch: bool = false,
+    cov_root: ?*ast.Def = null,
+    /// coverage: the arguments the labelled action operator was called with
+    cov_args: []const Value = &.{},
+
+    pub fn fail(c: *Ctx, n: *const Node, comptime fmt: []const u8, args: anytype) Error {
+        c.err_msg = std.fmt.allocPrint(c.a, fmt, args) catch "evaluation failed";
+        c.err_line = n.line;
+        return error.EvalFailed;
+    }
+
+    pub fn push(c: *Ctx, env: Env, b: Binding) !Env {
+        const f = try c.a.create(Frame);
+        f.* = .{ .b = b, .next = env };
+        return f;
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    pub fn evalBool(c: *Ctx, n: *Node, env: Env) Error!bool {
+        const v = try c.eval(n, env);
+        if (v != .boolean) return c.fail(n, "expected a Boolean", .{});
+        return v.boolean;
+    }
+
+    fn evalInt(c: *Ctx, n: *Node, env: Env) Error!i64 {
+        const v = try c.eval(n, env);
+        if (v != .int) return c.fail(n, "expected an integer", .{});
+        return v.int;
+    }
+
+    pub fn evalSet(c: *Ctx, n: *Node, env: Env) Error![]const Value {
+        const v = try c.eval(n, env);
+        if (v != .set) return c.fail(n, "expected a set", .{});
+        return v.set;
+    }
+
+    fn readVar(c: *Ctx, n: *Node, i: u32) Error!Value {
+        if (c.init_mode or c.primed) {
+            return c.next[i] orelse c.fail(n, "variable '{s}' read before it is assigned", .{c.p.var_names[i]});
+        }
+        return c.cur[i];
+    }
+
+    fn callOp(c: *Ctx, n: *Node, d: *ast.Def, closure_env: Env, args: []*Node, env: Env) Error!Value {
+        if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
+        if (args.len != d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
+        var e = closure_env;
+        for (args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+        if (d.fn_binds != null) return c.buildFunc(d.fn_binds.?, d.body, e);
+        return c.eval(d.body, e);
+    }
+
+    pub fn eval(c: *Ctx, n: *Node, env: Env) Error!Value {
+        if (n.kval) |kp| return @as(*const Value, @ptrCast(@alignCast(kp))).*;
+        switch (n.data) {
+            .num => |x| return .{ .int = x },
+            .str => |s| return .{ .str = s.id },
+            .boolean => |b| return .{ .boolean = b },
+            .boolean_set => return .{ .set = &bool_set },
+            .at => return c.at orelse c.fail(n, "@ outside EXCEPT", .{}),
+            .ident => |x| switch (x.ref) {
+                .variable => |i| return c.readVar(n, i),
+                .constant => |i| return c.p.consts[i],
+                .op => |d| return c.callOp(n, d, null, &.{}, env),
+                .local => |i| {
+                    const f = lookup(env, i);
+                    return switch (f.b) {
+                        .val => |v| v,
+                        .op => |o| c.callOp(n, o.def, o.env, &.{}, env),
+                    };
+                },
+                .builtin => return c.fail(n, "'{s}' is not a finite value", .{x.name}),
+                .unresolved => unreachable,
+            },
+            .app => |x| switch (x.ref) {
+                .op => |d| return c.callOp(n, d, null, x.args, env),
+                .local => |i| {
+                    const f = lookup(env, i);
+                    if (f.b != .op) return c.fail(n, "'{s}' is not an operator", .{x.name});
+                    return c.callOp(n, f.b.op.def, f.b.op.env, x.args, env);
+                },
+                .builtin => |b| return c.builtin(n, b, x.args, env),
+                else => return c.fail(n, "'{s}' is not an operator", .{x.name}),
+            },
+            .prime => |e| {
+                if (c.init_mode) return c.fail(n, "prime in an initial predicate", .{});
+                const saved = c.primed;
+                c.primed = true;
+                defer c.primed = saved;
+                return c.eval(e, env);
+            },
+            .unop => |x| return c.unop(n, x.op, x.e, env),
+            .binop => |x| return c.binop(n, x.op, x.l, x.r, env),
+            .conj => |xs| {
+                for (xs) |e| if (!try c.evalBool(e, env)) return .{ .boolean = false };
+                return .{ .boolean = true };
+            },
+            .disj => |xs| {
+                for (xs) |e| if (try c.evalBool(e, env)) return .{ .boolean = true };
+                return .{ .boolean = false };
+            },
+            .if_ => |x| return c.eval(if (try c.evalBool(x.c, env)) x.t else x.e, env),
+            .case_ => |x| {
+                for (x.arms) |arm| if (try c.evalBool(arm.cond, env)) return c.eval(arm.val, env);
+                if (x.other) |o| return c.eval(o, env);
+                return c.fail(n, "no CASE arm applies", .{});
+            },
+            .let => |x| return c.eval(x.body, try c.letEnv(x.defs, env)),
+            .exists, .forall => {
+                const is_e = n.data == .exists;
+                const x = if (is_e) n.data.exists else n.data.forall;
+                if (x.binds.len == 1 and x.binds[0].names.len == 1) {
+                    for (try c.evalSet(x.binds[0].set, env)) |v| {
+                        const b = try c.evalBool(x.body, try c.push(env, .{ .val = v }));
+                        if (is_e and b) return .{ .boolean = true };
+                        if (!is_e and !b) return .{ .boolean = false };
+                    }
+                    return .{ .boolean = !is_e };
+                }
+                var it = try BindIter.init(c, x.binds, env);
+                while (try it.next()) |e2| {
+                    const b = try c.evalBool(x.body, e2);
+                    if (is_e and b) return .{ .boolean = true };
+                    if (!is_e and !b) return .{ .boolean = false };
+                }
+                return .{ .boolean = !is_e };
+            },
+            .choose => |x| {
+                for (try c.evalSet(x.set, env)) |v| {
+                    if (try c.evalBool(x.body, try c.push(env, .{ .val = v }))) return v;
+                }
+                return c.fail(n, "CHOOSE found no value", .{});
+            },
+            .set_enum => |xs| {
+                const items = try c.a.alloc(Value, xs.len);
+                for (xs, items) |e, *v| v.* = try c.eval(e, env);
+                return .{ .set = V.normalize(items) };
+            },
+            .set_filter => |x| {
+                const s = try c.evalSet(x.set, env);
+                const out = try c.a.alloc(Value, s.len);
+                var k: usize = 0;
+                for (s) |v| if (try c.evalBool(x.pred, try c.push(env, .{ .val = v }))) {
+                    out[k] = v;
+                    k += 1;
+                };
+                return .{ .set = out[0..k] };
+            },
+            .set_map => |x| {
+                var out: std.ArrayList(Value) = .empty;
+                var it = try BindIter.init(c, x.binds, env);
+                while (try it.next()) |e2| try out.append(c.a, try c.eval(x.e, e2));
+                return .{ .set = V.normalize(out.items) };
+            },
+            .product => |xs| {
+                const sets = try c.a.alloc([]const Value, xs.len);
+                var total: usize = 1;
+                for (xs, sets) |e, *st| {
+                    st.* = try c.evalSet(e, env);
+                    total *= st.len;
+                }
+                if (total > 10_000_000) return c.fail(n, "cartesian product too large", .{});
+                const out = try c.a.alloc(Value, total);
+                const idx = try c.a.alloc(usize, xs.len);
+                @memset(idx, 0);
+                for (out) |*o| {
+                    const tup = try c.a.alloc(Value, xs.len);
+                    for (tup, sets, idx) |*tv, st, k| tv.* = st[k];
+                    o.* = .{ .seq = tup };
+                    var j = xs.len;
+                    while (j > 0) {
+                        j -= 1;
+                        idx[j] += 1;
+                        if (idx[j] < sets[j].len) break;
+                        idx[j] = 0;
+                    }
+                }
+                return .{ .set = V.normalize(out) };
+            },
+            .tuple => |xs| {
+                const items = try c.a.alloc(Value, xs.len);
+                for (xs, items) |e, *v| v.* = try c.eval(e, env);
+                return .{ .seq = items };
+            },
+            .record => |fs| {
+                const vs = try c.a.alloc(Value, fs.len);
+                for (fs, vs) |f, *v| v.* = try c.eval(f.e, env);
+                const id: u32 = @intCast(n.cache);
+                if (id != 0) {
+                    const f = try c.a.create(V.Func);
+                    f.* = .{ .keys = V.shapes.get(id).keys, .vals = vs, .shape = id };
+                    return .{ .func = f };
+                }
+                const ks = try c.a.alloc(Value, fs.len);
+                for (fs, ks) |f, *k| k.* = .{ .str = f.id };
+                return c.makeFunc(ks, vs);
+            },
+            .record_set => |fs| {
+                // all records with field i drawn from set i
+                const sets = try c.a.alloc([]const Value, fs.len);
+                for (fs, sets) |f, *s| s.* = try c.evalSet(f.e, env);
+                var out: std.ArrayList(Value) = .empty;
+                const idx = try c.a.alloc(usize, fs.len);
+                @memset(idx, 0);
+                for (sets) |s| if (s.len == 0) return Value.empty_set;
+                const id: u32 = @intCast(n.cache);
+                while (true) {
+                    const vs = try c.a.alloc(Value, fs.len);
+                    for (vs, 0..) |*v, i| v.* = sets[i][idx[i]];
+                    if (id != 0) {
+                        const f = try c.a.create(V.Func);
+                        f.* = .{ .keys = V.shapes.get(id).keys, .vals = vs, .shape = id };
+                        try out.append(c.a, .{ .func = f });
+                    } else {
+                        const ks = try c.a.alloc(Value, fs.len);
+                        for (fs, ks) |f, *k| k.* = .{ .str = f.id };
+                        try out.append(c.a, try c.makeFunc(ks, vs));
+                    }
+                    var j: usize = 0;
+                    while (j < fs.len) : (j += 1) {
+                        idx[j] += 1;
+                        if (idx[j] < sets[j].len) break;
+                        idx[j] = 0;
+                    }
+                    if (j == fs.len) break;
+                }
+                return .{ .set = V.normalize(out.items) };
+            },
+            .func => |x| return c.buildFunc(x.binds, x.body, env),
+            .func_set => |x| {
+                const dom = try c.evalSet(x.dom, env);
+                const rng = try c.evalSet(x.rng, env);
+                var total: usize = 1;
+                for (dom) |_| {
+                    total = std.math.mul(usize, total, rng.len) catch return c.fail(n, "function set too large", .{});
+                    if (total > 1_000_000) return c.fail(n, "function set too large to enumerate", .{});
+                }
+                var out: std.ArrayList(Value) = .empty;
+                const idx = try c.a.alloc(usize, dom.len);
+                @memset(idx, 0);
+                if (rng.len == 0 and dom.len > 0) return Value.empty_set;
+                const did = V.shapes.intern(dom);
+                const dkeys = if (did != 0) V.shapes.get(did).keys else dom;
+                while (true) {
+                    const vs = try c.a.alloc(Value, dom.len);
+                    for (vs, idx) |*v, k| v.* = rng[k];
+                    const f = try c.a.create(V.Func);
+                    f.* = .{ .keys = dkeys, .vals = vs, .shape = did };
+                    try out.append(c.a, .{ .func = f });
+                    var j: usize = 0;
+                    while (j < dom.len) : (j += 1) {
+                        idx[j] += 1;
+                        if (idx[j] < rng.len) break;
+                        idx[j] = 0;
+                    }
+                    if (j == dom.len) break;
+                }
+                return .{ .set = V.normalize(out.items) };
+            },
+            .apply => |x| {
+                // f[x] on a recursive function definition: evaluate the body
+                // at x directly instead of building the whole function.
+                if (x.f.data == .ident) {
+                    const fd: ?struct { d: *ast.Def, env: Env } = switch (x.f.data.ident.ref) {
+                        .op => |d| if (d.fn_binds != null) .{ .d = d, .env = null } else null,
+                        .local => |i| blk: {
+                            const f = lookup(env, i);
+                            break :blk if (f.b == .op and f.b.op.def.fn_binds != null) .{ .d = f.b.op.def, .env = f.b.op.env } else null;
+                        },
+                        else => null,
+                    };
+                    if (fd) |r| {
+                        var e = r.env;
+                        if (x.args.len == 1 and countNames(r.d.fn_binds.?) == 1) {
+                            e = try c.push(e, .{ .val = try c.eval(x.args[0], env) });
+                        } else {
+                            for (x.args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+                        }
+                        return c.eval(r.d.body, e);
+                    }
+                }
+                const f = try c.eval(x.f, env);
+                const key = try c.argKey(x.args, env);
+                return c.applyValue(n, f, key);
+            },
+            .dot => |x| {
+                const r = try c.eval(x.e, env);
+                if (r != .func) return c.fail(n, "field .{s} of a non-record", .{x.field});
+                const f = r.func;
+                if (f.shape != 0) {
+                    const ic = @atomicLoad(u64, &n.cache, .monotonic);
+                    if (ic >> 32 == f.shape) return f.vals[@as(u32, @truncate(ic))];
+                    const i = V.fieldIndex(f, .{ .str = x.id }) orelse return c.fail(n, "record has no field {s}", .{x.field});
+                    @atomicStore(u64, &n.cache, (@as(u64, f.shape) << 32) | i, .monotonic);
+                    return f.vals[i];
+                }
+                return V.apply(f, .{ .str = x.id }) orelse c.fail(n, "record has no field {s}", .{x.field});
+            },
+            .except => |x| {
+                var f = try c.eval(x.f, env);
+                for (x.updates) |u| f = try c.update(n, f, u.path, u.val, env);
+                return f;
+            },
+            .action_sq, .action_angle, .fairness => return c.fail(n, "temporal formula in an expression", .{}),
+        }
+    }
+
+    fn countNames(bs: []ast.Bind) usize {
+        var k: usize = 0;
+        for (bs) |b| k += b.names.len;
+        return k;
+    }
+
+    fn argKey(c: *Ctx, args: []*Node, env: Env) Error!Value {
+        if (args.len == 1) return c.eval(args[0], env);
+        const items = try c.a.alloc(Value, args.len);
+        for (args, items) |e, *v| v.* = try c.eval(e, env);
+        return .{ .seq = items };
+    }
+
+    fn applyValue(c: *Ctx, n: *Node, f: Value, key: Value) Error!Value {
+        switch (f) {
+            .func => |fp| return V.apply(fp, key) orelse c.fail(n, "argument outside the function's domain", .{}),
+            .seq => |xs| {
+                if (key != .int or key.int < 1 or key.int > xs.len) return c.fail(n, "sequence index out of range", .{});
+                return xs[@intCast(key.int - 1)];
+            },
+            else => return c.fail(n, "applying a non-function", .{}),
+        }
+    }
+
+    fn makeFunc(c: *Ctx, ks: []Value, vs: []Value) Error!Value {
+        // sort keys, carrying values along
+        var i: usize = 1;
+        while (i < ks.len) : (i += 1) {
+            var j = i;
+            while (j > 0 and V.cmp(ks[j - 1], ks[j]) == .gt) : (j -= 1) {
+                std.mem.swap(Value, &ks[j - 1], &ks[j]);
+                std.mem.swap(Value, &vs[j - 1], &vs[j]);
+            }
+        }
+        const f = try c.a.create(V.Func);
+        f.* = .{ .keys = ks, .vals = vs };
+        V.shaped(f);
+        return .{ .func = f };
+    }
+
+    fn buildFunc(c: *Ctx, bs: []ast.Bind, body: *Node, env: Env) Error!Value {
+        var ks: std.ArrayList(Value) = .empty;
+        var vs: std.ArrayList(Value) = .empty;
+        const multi = countNames(bs) > 1;
+        var it = try BindIter.init(c, bs, env);
+        while (try it.next()) |e2| {
+            try ks.append(c.a, if (multi) .{ .seq = try c.a.dupe(Value, it.cur) } else it.cur[0]);
+            try vs.append(c.a, try c.eval(body, e2));
+        }
+        return c.makeFunc(ks.items, vs.items);
+    }
+
+    fn update(c: *Ctx, n: *Node, f: Value, path: []ast.PathElem, val: *Node, env: Env) Error!Value {
+        if (path.len == 0) {
+            const saved = c.at;
+            c.at = f;
+            defer c.at = saved;
+            return c.eval(val, env);
+        }
+        const key: Value = switch (path[0]) {
+            .index => |args| try c.argKey(args, env),
+            .field => |fl| .{ .str = fl.id },
+        };
+        switch (f) {
+            .func => |fp| {
+                const i = V.indexOf(fp.keys, key) orelse return f; // outside the domain: unchanged
+                const vs = try c.a.dupe(Value, fp.vals);
+                vs[i] = try c.update(n, fp.vals[i], path[1..], val, env);
+                const g = try c.a.create(V.Func);
+                g.* = .{ .keys = fp.keys, .vals = vs, .shape = fp.shape };
+                return .{ .func = g };
+            },
+            .seq => |xs| {
+                if (key != .int or key.int < 1 or key.int > xs.len) return f;
+                const ys = try c.a.dupe(Value, xs);
+                const i: usize = @intCast(key.int - 1);
+                ys[i] = try c.update(n, xs[i], path[1..], val, env);
+                return .{ .seq = ys };
+            },
+            else => return c.fail(n, "EXCEPT on a non-function", .{}),
+        }
+    }
+
+    pub fn letEnv(c: *Ctx, defs: []*ast.Def, env: Env) Error!Env {
+        var e = env;
+        for (defs) |d| {
+            const f = try c.a.create(Frame);
+            f.* = .{ .b = .{ .op = .{ .def = d, .env = null } }, .next = e };
+            f.b.op.env = f; // the definition sees itself
+            e = f;
+        }
+        return e;
+    }
+
+    fn unop(c: *Ctx, n: *Node, op: ast.Unop, e: *Node, env: Env) Error!Value {
+        switch (op) {
+            .lnot => return .{ .boolean = !try c.evalBool(e, env) },
+            .neg => return .{ .int = -(try c.evalInt(e, env)) },
+            .domain => {
+                const f = try c.eval(e, env);
+                return switch (f) {
+                    .func => |fp| .{ .set = fp.keys },
+                    .seq => |xs| blk: {
+                        const ks = try c.a.alloc(Value, xs.len);
+                        for (ks, 0..) |*k, i| k.* = .{ .int = @intCast(i + 1) };
+                        break :blk .{ .set = ks };
+                    },
+                    else => c.fail(n, "DOMAIN of a non-function", .{}),
+                };
+            },
+            .subset => {
+                const s = try c.evalSet(e, env);
+                if (s.len > 20) return c.fail(n, "SUBSET of a set with {d} elements", .{s.len});
+                const total = @as(usize, 1) << @intCast(s.len);
+                const out = try c.a.alloc(Value, total);
+                for (out, 0..) |*o, mask| {
+                    const xs = try c.a.alloc(Value, @popCount(mask));
+                    var k: usize = 0;
+                    for (s, 0..) |v, i| if ((mask >> @intCast(i)) & 1 != 0) {
+                        xs[k] = v;
+                        k += 1;
+                    };
+                    o.* = .{ .set = xs };
+                }
+                return .{ .set = V.normalize(out) };
+            },
+            .union_ => {
+                var acc: []const Value = &.{};
+                for (try c.evalSet(e, env)) |s| {
+                    if (s != .set) return c.fail(n, "UNION of a non-set", .{});
+                    acc = try V.setUnion(c.a, acc, s.set);
+                }
+                return .{ .set = acc };
+            },
+            .unchanged => {
+                const before = try c.eval(e, env);
+                const saved = c.primed;
+                c.primed = true;
+                defer c.primed = saved;
+                return .{ .boolean = V.eql(before, try c.eval(e, env)) };
+            },
+            .box, .diamond, .enabled => return c.fail(n, "temporal operator in an expression", .{}),
+        }
+    }
+
+    fn binop(c: *Ctx, n: *Node, op: ast.Binop, l: *Node, r: *Node, env: Env) Error!Value {
+        switch (op) {
+            .implies => return .{ .boolean = !try c.evalBool(l, env) or try c.evalBool(r, env) },
+            .equiv => return .{ .boolean = try c.evalBool(l, env) == try c.evalBool(r, env) },
+            .eq => return .{ .boolean = V.eql(try c.eval(l, env), try c.eval(r, env)) },
+            .neq => return .{ .boolean = !V.eql(try c.eval(l, env), try c.eval(r, env)) },
+            .lt => return .{ .boolean = try c.evalInt(l, env) < try c.evalInt(r, env) },
+            .gt => return .{ .boolean = try c.evalInt(l, env) > try c.evalInt(r, env) },
+            .le => return .{ .boolean = try c.evalInt(l, env) <= try c.evalInt(r, env) },
+            .ge => return .{ .boolean = try c.evalInt(l, env) >= try c.evalInt(r, env) },
+            .in => return .{ .boolean = try c.isIn(try c.eval(l, env), r, env) },
+            .notin => return .{ .boolean = !try c.isIn(try c.eval(l, env), r, env) },
+            .cup => return .{ .set = try V.setUnion(c.a, try c.evalSet(l, env), try c.evalSet(r, env)) },
+            .cap => return .{ .set = try V.setInter(c.a, try c.evalSet(l, env), try c.evalSet(r, env)) },
+            .setminus => return .{ .set = try V.setMinus(c.a, try c.evalSet(l, env), try c.evalSet(r, env)) },
+            .subseteq => {
+                const x = try c.evalSet(l, env);
+                for (x) |v| if (!try c.isIn(v, r, env)) return .{ .boolean = false };
+                return .{ .boolean = true };
+            },
+            .dotdot => {
+                const lo = try c.evalInt(l, env);
+                const hi = try c.evalInt(r, env);
+                if (hi < lo) return Value.empty_set;
+                if (hi - lo > 10_000_000) return c.fail(n, "range too large", .{});
+                const xs = try c.a.alloc(Value, @intCast(hi - lo + 1));
+                for (xs, 0..) |*x, i| x.* = .{ .int = lo + @as(i64, @intCast(i)) };
+                return .{ .set = xs };
+            },
+            .plus => return .{ .int = try c.evalInt(l, env) + try c.evalInt(r, env) },
+            .minus => return .{ .int = try c.evalInt(l, env) - try c.evalInt(r, env) },
+            .times => return .{ .int = try c.evalInt(l, env) * try c.evalInt(r, env) },
+            .div => {
+                const d = try c.evalInt(r, env);
+                if (d == 0) return c.fail(n, "division by zero", .{});
+                return .{ .int = @divFloor(try c.evalInt(l, env), d) };
+            },
+            .mod => {
+                const d = try c.evalInt(r, env);
+                if (d <= 0) return c.fail(n, "% by a non-positive number", .{});
+                return .{ .int = @mod(try c.evalInt(l, env), d) };
+            },
+            .leadsto => return c.fail(n, "~> in an expression", .{}),
+            .fn_single => {
+                const ks = try c.a.alloc(Value, 1);
+                const vs = try c.a.alloc(Value, 1);
+                ks[0] = try c.eval(l, env);
+                vs[0] = try c.eval(r, env);
+                return c.makeFunc(ks, vs);
+            },
+            .fn_merge => {
+                const f = try c.eval(l, env);
+                const g = try c.eval(r, env);
+                var ks: std.ArrayList(Value) = .empty;
+                var vs: std.ArrayList(Value) = .empty;
+                inline for (.{ f, g }, 0..) |side, which| {
+                    switch (side) {
+                        .func => |fp| for (fp.keys, fp.vals) |k, v| {
+                            if (which == 0 or V.indexOf(try c.keysOf(f), k) == null) {
+                                try ks.append(c.a, k);
+                                try vs.append(c.a, v);
+                            }
+                        },
+                        .seq => |xs| for (xs, 0..) |v, i| {
+                            const k: Value = .{ .int = @intCast(i + 1) };
+                            if (which == 0 or V.indexOf(try c.keysOf(f), k) == null) {
+                                try ks.append(c.a, k);
+                                try vs.append(c.a, v);
+                            }
+                        },
+                        else => return c.fail(n, "@@ applied to a non-function", .{}),
+                    }
+                }
+                return c.makeFunc(ks.items, vs.items);
+            },
+        }
+    }
+
+    /// The domain of a function or sequence value, sorted.
+    fn keysOf(c: *Ctx, f: Value) Error![]const Value {
+        switch (f) {
+            .func => |fp| return fp.keys,
+            .seq => |xs| {
+                const ks = try c.a.alloc(Value, xs.len);
+                for (ks, 0..) |*k, i| k.* = .{ .int = @intCast(i + 1) };
+                return ks;
+            },
+            else => return &.{},
+        }
+    }
+
+    /// x \in S without building S when S is infinite or a big product.
+    pub fn isIn(c: *Ctx, x: Value, s: *Node, env: Env) Error!bool {
+        switch (s.data) {
+            .ident => |id| switch (id.ref) {
+                .builtin => |b| switch (b) {
+                    .nat => return x == .int and x.int >= 0,
+                    .int => return x == .int,
+                    else => {},
+                },
+                else => {},
+            },
+            .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
+                if (x != .seq) return false;
+                for (x.seq) |e| if (!try c.isIn(e, ap.args[0], env)) return false;
+                return true;
+            },
+            .boolean_set => return x == .boolean,
+            .product => |xs| {
+                if (x != .seq or x.seq.len != xs.len) return false;
+                for (x.seq, xs) |v, e| if (!try c.isIn(v, e, env)) return false;
+                return true;
+            },
+            .func_set => |fs| {
+                const dom = try c.evalSet(fs.dom, env);
+                switch (x) {
+                    .func => |f| {
+                        if (!V.eql(.{ .set = f.keys }, .{ .set = dom })) return false;
+                        for (f.vals) |v| if (!try c.isIn(v, fs.rng, env)) return false;
+                        return true;
+                    },
+                    .seq => |xs| {
+                        if (xs.len != dom.len) return false;
+                        for (dom, 0..) |d, i| if (d != .int or d.int != i + 1) return false;
+                        for (xs) |v| if (!try c.isIn(v, fs.rng, env)) return false;
+                        return true;
+                    },
+                    else => return false,
+                }
+            },
+            .record_set => |fs| {
+                if (x != .func or x.func.keys.len != fs.len) return false;
+                for (fs) |f| {
+                    const v = V.apply(x.func, .{ .str = f.id }) orelse return false;
+                    if (!try c.isIn(v, f.e, env)) return false;
+                }
+                return true;
+            },
+            .unop => |u| if (u.op == .subset) {
+                if (x != .set) return false;
+                for (x.set) |v| if (!try c.isIn(v, u.e, env)) return false;
+                return true;
+            },
+            .binop => |b| switch (b.op) {
+                .dotdot => {
+                    if (x != .int) return false;
+                    return x.int >= try c.evalInt(b.l, env) and x.int <= try c.evalInt(b.r, env);
+                },
+                .cup => return try c.isIn(x, b.l, env) or try c.isIn(x, b.r, env),
+                else => {},
+            },
+            else => {},
+        }
+        return V.member(try c.evalSet(s, env), x);
+    }
+
+    fn builtin(c: *Ctx, n: *Node, b: ast.Builtin, args: []*Node, env: Env) Error!Value {
+        switch (b) {
+            .cardinality => return .{ .int = @intCast((try c.evalSet(args[0], env)).len) },
+            .is_finite_set => {
+                _ = try c.evalSet(args[0], env);
+                return .{ .boolean = true };
+            },
+            .len => {
+                const s = try c.eval(args[0], env);
+                return switch (s) {
+                    .seq => |xs| .{ .int = @intCast(xs.len) },
+                    .func => |f| if (f.keys.len == 0) .{ .int = 0 } else c.fail(n, "Len of a non-sequence", .{}),
+                    else => c.fail(n, "Len of a non-sequence", .{}),
+                };
+            },
+            .append => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                const xs = try c.a.alloc(Value, s.len + 1);
+                @memcpy(xs[0..s.len], s);
+                xs[s.len] = try c.eval(args[1], env);
+                return .{ .seq = xs };
+            },
+            .head => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                if (s.len == 0) return c.fail(n, "Head of <<>>", .{});
+                return s[0];
+            },
+            .tail => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                if (s.len == 0) return c.fail(n, "Tail of <<>>", .{});
+                return .{ .seq = s[1..] };
+            },
+            .subseq => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                const lo = try c.evalInt(args[1], env);
+                const hi = try c.evalInt(args[2], env);
+                if (hi < lo) return .{ .seq = &.{} };
+                if (lo < 1 or hi > s.len) return c.fail(n, "SubSeq out of range", .{});
+                return .{ .seq = s[@intCast(lo - 1)..@intCast(hi)] };
+            },
+            .nat, .int, .seq_set => return c.fail(n, "infinite set used as a value", .{}),
+            .print => {
+                const out = try c.eval(args[0], env);
+                const v = try c.eval(args[1], env);
+                const s = try c.render(out, null);
+                const t = try c.render(v, null);
+                std.debug.print("{s}  {s}\n", .{ s, t });
+                return v;
+            },
+            .print_t => {
+                const s = try c.render(try c.eval(args[0], env), null);
+                std.debug.print("{s}\n", .{s});
+                return .{ .boolean = true };
+            },
+            .assert => {
+                if (try c.evalBool(args[0], env)) return .{ .boolean = true };
+                const m = try c.eval(args[1], env);
+                const s = try c.render(m, true);
+                return c.fail(n, "The first argument of Assert evaluated to FALSE; the second argument was: {s}", .{s});
+            },
+            .to_string => {
+                const v = try c.eval(args[0], env);
+                if (v == .str) return v;
+                const s = try c.render(v, null);
+                intern_lock.lock();
+                defer intern_lock.unlock();
+                const p: *Program = @constCast(c.p);
+                return .{ .str = try p.intern.id(p.a, try p.a.dupe(u8, s)) };
+            },
+            .tlc_get => {
+                const v = try c.eval(args[0], env);
+                if (v == .str) {
+                    intern_lock.lock();
+                    defer intern_lock.unlock();
+                    if (std.mem.eql(u8, c.p.intern.names.items[v.str], "level")) return .{ .int = c.level };
+                }
+                return c.fail(n, "TLCGet: only \"level\" is supported", .{});
+            },
+            .permutations => {
+                const s = try c.evalSet(args[0], env);
+                if (s.len > 9) return c.fail(n, "Permutations of a set with {d} elements", .{s.len});
+                var total: usize = 1;
+                for (2..s.len + 1) |i| total *= i;
+                const out = try c.a.alloc(Value, total);
+                const idx = try c.a.alloc(usize, s.len);
+                for (idx, 0..) |*x, i| x.* = i;
+                for (out) |*o| {
+                    const ks = try c.a.dupe(Value, s);
+                    const vs = try c.a.alloc(Value, s.len);
+                    for (vs, idx) |*v, i| v.* = s[i];
+                    o.* = try c.makeFunc(ks, vs);
+                    // next lexicographic permutation of idx
+                    if (s.len < 2) continue;
+                    var i = s.len - 1;
+                    while (i > 0 and idx[i - 1] >= idx[i]) i -= 1;
+                    if (i == 0) continue;
+                    var j = s.len - 1;
+                    while (idx[j] <= idx[i - 1]) j -= 1;
+                    std.mem.swap(usize, &idx[i - 1], &idx[j]);
+                    std.mem.reverse(usize, idx[i..]);
+                }
+                return .{ .set = V.normalize(out) };
+            },
+            .sort_seq => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                const d: *ast.Def = switch (args[1].data) {
+                    .ident => |x| if (x.ref == .op and x.ref.op.params.len == 2) x.ref.op else return c.fail(n, "SortSeq: the second argument must be a two-argument operator", .{}),
+                    else => return c.fail(n, "SortSeq: the second argument must be a two-argument operator", .{}),
+                };
+                // stable insertion sort; Op(a, b) = a may precede b
+                const xs = try c.a.dupe(Value, s);
+                var i: usize = 1;
+                while (i < xs.len) : (i += 1) {
+                    var j = i;
+                    while (j > 0) : (j -= 1) {
+                        var e = try c.push(null, .{ .val = xs[j - 1] });
+                        e = try c.push(e, .{ .val = xs[j] });
+                        const before = try c.evalBool(d.body, e); // xs[j-1] precedes xs[j]?
+                        if (before) break;
+                        std.mem.swap(Value, &xs[j - 1], &xs[j]);
+                    }
+                }
+                return .{ .seq = xs };
+            },
+        }
+    }
+
+    /// v as text for Print/ToString/Assert (strings raw when `raw`).
+    fn render(c: *Ctx, v: Value, raw: ?bool) Error![]const u8 {
+        intern_lock.lock();
+        defer intern_lock.unlock();
+        if (raw == true and v == .str) return c.p.intern.names.items[v.str];
+        var w: std.Io.Writer.Allocating = .init(c.a);
+        V.format(v, c.p.intern.names.items, &w.writer) catch return error.OutOfMemory;
+        return w.written();
+    }
+
+    fn seqOf(c: *Ctx, n: *Node, v: Value) Error![]const Value {
+        return switch (v) {
+            .seq => |xs| xs,
+            .func => |f| if (f.keys.len == 0) &.{} else c.fail(n, "expected a sequence", .{}),
+            .set => |xs| if (xs.len == 0) &.{} else c.fail(n, "expected a sequence", .{}),
+            else => c.fail(n, "expected a sequence", .{}),
+        };
+    }
+
+    // -------------------------------------------------------------- actions
+
+    pub const Sink = struct {
+        ctx: *anyopaque,
+        emit: *const fn (*anyopaque, *Ctx) anyerror!void,
+    };
+
+    const Cont = struct { n: *Node, env: Env, next: ?*const Cont };
+
+    inline fn assign(c: *Ctx, i: u32, v: Value, same: bool) void {
+        c.next[i] = v;
+        c.same[i] = same;
+        c.trail[c.trail_len] = i;
+        c.trail_len += 1;
+    }
+
+    inline fn undoTo(c: *Ctx, mark: usize) void {
+        while (c.trail_len > mark) {
+            c.trail_len -= 1;
+            c.next[c.trail[c.trail_len]] = null;
+        }
+    }
+
+    fn cont(c: *Ctx, rest: ?*const Cont, sink: Sink) anyerror!void {
+        if (rest) |r| return c.act(r.n, r.env, r.next, sink);
+        return sink.emit(sink.ctx, c);
+    }
+
+    /// The variable an action assigns with `x' = ...` (or `x = ...` in Init).
+    fn assignTarget(c: *Ctx, l: *Node) ?u32 {
+        const id = switch (l.data) {
+            .prime => |e| if (c.init_mode) return null else e,
+            .ident => if (c.init_mode) l else return null,
+            else => return null,
+        };
+        if (id.data != .ident) return null;
+        return switch (id.data.ident.ref) {
+            .variable => |i| if (c.next[i] == null) i else null,
+            else => null,
+        };
+    }
+
+    /// Coverage: the branches of a disjunction, each under its own action label.
+    fn actBranches(c: *Ctx, xs: []*Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
+        const saved = c.cov_branch;
+        c.cov_branch = true;
+        defer c.cov_branch = saved;
+        for (xs) |x| try c.actLabeled(x, env, rest, sink);
+    }
+
+    /// One branch of a disjunction or \E body: an inline action (no operator
+    /// to name it) is labelled by its line; operator calls label themselves.
+    fn actLabeled(c: *Ctx, x: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
+        if (c.cov_label == 0) switch (x.data) {
+            .disj, .exists, .if_, .case_, .let, .ident, .app => {},
+            else => {
+                c.cov_label = lineLabel(x.line);
+                defer c.cov_label = 0;
+                return c.act(x, env, rest, sink);
+            },
+        };
+        return c.act(x, env, rest, sink);
+    }
+
+    pub fn act(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
+        switch (n.data) {
+            .conj => |xs| {
+                // Leading plain guards are checked before any continuation is
+                // built: most actions are disabled by their first conjunct.
+                var first: usize = 0;
+                while (first + 1 < xs.len and plainGuard(xs[first])) : (first += 1) {
+                    if (!try c.evalBool(xs[first], env)) return;
+                }
+                var r = rest;
+                var i = xs.len;
+                while (i > first + 1) {
+                    i -= 1;
+                    const k = try c.a.create(Cont);
+                    k.* = .{ .n = xs[i], .env = env, .next = r };
+                    r = k;
+                }
+                return c.act(xs[first], env, r, sink);
+            },
+            .disj => |xs| {
+                if (c.cov_on) return c.actBranches(xs, env, rest, sink);
+                for (xs) |x| try c.act(x, env, rest, sink);
+            },
+            .exists => |x| {
+                if (c.cov_on) {
+                    const saved = c.cov_branch;
+                    c.cov_branch = true;
+                    defer c.cov_branch = saved;
+                    var it = try BindIter.init(c, x.binds, env);
+                    while (try it.next()) |e2| try c.actLabeled(x.body, e2, rest, sink);
+                    return;
+                }
+                if (x.binds.len == 1 and x.binds[0].names.len == 1) {
+                    for (try c.evalSet(x.binds[0].set, env)) |v| try c.act(x.body, try c.push(env, .{ .val = v }), rest, sink);
+                    return;
+                }
+                var it = try BindIter.init(c, x.binds, env);
+                while (try it.next()) |e2| try c.act(x.body, e2, rest, sink);
+            },
+            .if_ => |x| return c.act(if (try c.evalBool(x.c, env)) x.t else x.e, env, rest, sink),
+            .case_ => |x| {
+                for (x.arms) |arm| if (try c.evalBool(arm.cond, env)) return c.act(arm.val, env, rest, sink);
+                if (x.other) |o| return c.act(o, env, rest, sink);
+                return c.fail(n, "no CASE arm applies", .{});
+            },
+            .let => |x| return c.act(x.body, try c.letEnv(x.defs, env), rest, sink),
+            .ident, .app => {
+                // user-defined operators are expanded in place, as TLC does
+                const ref, const args: []*Node = switch (n.data) {
+                    .ident => |x| .{ x.ref, &.{} },
+                    .app => |x| .{ x.ref, x.args },
+                    else => unreachable,
+                };
+                const target: ?struct { d: *ast.Def, env: Env } = switch (ref) {
+                    .op => |d| .{ .d = d, .env = null },
+                    .local => |i| blk: {
+                        const f = lookup(env, i);
+                        break :blk if (f.b == .op) .{ .d = f.b.op.def, .env = f.b.op.env } else null;
+                    },
+                    else => null,
+                };
+                if (target) |t| if (t.d.fn_binds == null) {
+                    if (args.len != t.d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ t.d.name, t.d.params.len });
+                    var e = t.env;
+                    for (args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+                    if (c.cov_on and c.cov_label == 0 and c.cov_branch and t.d != c.cov_root) {
+                        // the operator a disjunct of Next calls names the action
+                        c.cov_label = defLabel(t.d);
+                        const saved_args = c.cov_args;
+                        const av = try c.a.alloc(Value, args.len);
+                        var fr = e;
+                        var ai = args.len;
+                        while (ai > 0) : (ai -= 1) {
+                            av[ai - 1] = fr.?.b.val;
+                            fr = fr.?.next;
+                        }
+                        c.cov_args = av;
+                        defer {
+                            c.cov_label = 0;
+                            c.cov_args = saved_args;
+                        }
+                        return c.act(t.d.body, e, rest, sink);
+                    }
+                    return c.act(t.d.body, e, rest, sink);
+                };
+                if (try c.evalBool(n, env)) return c.cont(rest, sink);
+            },
+            .binop => |x| {
+                // P => Q in an action is IF P THEN Q ELSE TRUE: Q is enumerated
+                // as an action (a disjunction in it branches), as everystate does.
+                if (x.op == .implies) {
+                    if (!try c.evalBool(x.l, env)) return c.cont(rest, sink);
+                    return c.act(x.r, env, rest, sink);
+                }
+                if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l)) |i| {
+                    const mark = c.trail_len;
+                    if (x.op == .eq) {
+                        c.assign(i, try c.eval(x.r, env), false);
+                        try c.cont(rest, sink);
+                    } else {
+                        for (try c.evalSet(x.r, env)) |v| {
+                            c.assign(i, v, false);
+                            try c.cont(rest, sink);
+                            c.undoTo(mark);
+                        }
+                    }
+                    c.undoTo(mark);
+                    return;
+                };
+                if (try c.evalBool(n, env)) return c.cont(rest, sink);
+            },
+            .unop => |x| {
+                if (x.op == .unchanged and !c.init_mode) {
+                    const vars: []const u32 = if (n.aux) |ap| @as(*const []const u32, @ptrCast(@alignCast(ap))).* else blk: {
+                        var l: std.ArrayList(u32) = .empty;
+                        try unchangedVars(c.a, x.e, &l);
+                        break :blk l.items;
+                    };
+                    const mark = c.trail_len;
+                    for (vars) |i| {
+                        if (c.next[i]) |v| {
+                            if (!V.eql(v, c.cur[i])) {
+                                c.undoTo(mark);
+                                return;
+                            }
+                        } else c.assign(i, c.cur[i], true);
+                    }
+                    try c.cont(rest, sink);
+                    c.undoTo(mark);
+                    return;
+                }
+                if (try c.evalBool(n, env)) return c.cont(rest, sink);
+            },
+            else => if (try c.evalBool(n, env)) return c.cont(rest, sink),
+        }
+    }
+};
+
+// ----------------------------------------------------------------- coverage
+
+/// Action labels: 1 + index of the operator in the module (Def.cov_id), or
+/// line_bit | line for an inline disjunct. Init is `init_label`.
+pub const line_bit: u32 = 0x8000_0000;
+pub const init_label: u32 = 0xFFFF_FFFF;
+
+fn lineLabel(line: u32) u32 {
+    return line_bit | line;
+}
+
+fn defLabel(d: *const ast.Def) u32 {
+    return if (d.cov_id != 0) d.cov_id else lineLabel(d.line);
+}
+
+/// The Def a Next that is an operator name expands from (it is not itself an action).
+pub fn coverageRoot(p: *const Program) ?*ast.Def {
+    return switch (p.next.data) {
+        .ident => |x| if (x.ref == .op) x.ref.op else null,
+        else => null,
+    };
+}
+
+pub fn labelName(p: *const Program, label: u32, a: std.mem.Allocator) []const u8 {
+    if (label == init_label) return "Init";
+    if (label == 0) return "Next";
+    if (label & line_bit != 0) return std.fmt.allocPrint(a, "line {d}", .{label & ~line_bit}) catch "?";
+    return p.m.defs[label - 1].name;
+}
+
+/// Every action Next is made of, by the same rule the enumeration labels them.
+pub fn coverageActions(p: *const Program, a: std.mem.Allocator) ![]u32 {
+    var out: std.ArrayList(u32) = .empty;
+    try collectActions(p, p.next, false, coverageRoot(p), &out, a, 0);
+    return out.items;
+}
+
+fn addLabel(out: *std.ArrayList(u32), a: std.mem.Allocator, l: u32) !void {
+    for (out.items) |x| if (x == l) return;
+    try out.append(a, l);
+}
+
+fn collectActions(p: *const Program, n: *const Node, branch: bool, root: ?*ast.Def, out: *std.ArrayList(u32), a: std.mem.Allocator, depth: u32) error{OutOfMemory}!void {
+    if (depth > 32) return;
+    switch (n.data) {
+        .disj => |xs| for (xs) |x| try collectBranch(p, x, root, out, a, depth + 1),
+        .exists => |x| try collectBranch(p, x.body, root, out, a, depth + 1),
+        .ident, .app => {
+            const d: *ast.Def = switch (n.data) {
+                .ident => |x| if (x.ref == .op) x.ref.op else return,
+                .app => |x| if (x.ref == .op) x.ref.op else return,
+                else => unreachable,
+            };
+            if (d.fn_binds != null) return;
+            if (branch and d != root) return addLabel(out, a, defLabel(d));
+            try collectActions(p, d.body, branch, root, out, a, depth + 1);
+        },
+        .if_ => |x| {
+            try collectActions(p, x.t, branch, root, out, a, depth + 1);
+            try collectActions(p, x.e, branch, root, out, a, depth + 1);
+        },
+        .let => |x| try collectActions(p, x.body, branch, root, out, a, depth + 1),
+        else => {},
+    }
+}
+
+fn collectBranch(p: *const Program, x: *const Node, root: ?*ast.Def, out: *std.ArrayList(u32), a: std.mem.Allocator, depth: u32) error{OutOfMemory}!void {
+    switch (x.data) {
+        .disj, .exists, .ident, .app, .if_, .let => try collectActions(p, x, true, root, out, a, depth),
+        .case_ => |cs| {
+            for (cs.arms) |arm| try collectBranch(p, arm.val, root, out, a, depth + 1);
+            if (cs.other) |o| try collectBranch(p, o, root, out, a, depth + 1);
+        },
+        else => try addLabel(out, a, lineLabel(x.line)),
+    }
+}
+
+/// The variables UNCHANGED e covers: e is a variable, a tuple of them, or a
+/// zero-arity definition of one of those.
+pub fn unchangedVars(a: std.mem.Allocator, e: *Node, out: *std.ArrayList(u32)) Error!void {
+    switch (e.data) {
+        .tuple => |xs| for (xs) |x| try unchangedVars(a, x, out),
+        .ident => |x| switch (x.ref) {
+            .variable => |i| try out.append(a, i),
+            .op => |d| if (d.params.len == 0) return unchangedVars(a, d.body, out) else return error.EvalFailed,
+            else => return error.EvalFailed,
+        },
+        else => return error.EvalFailed,
+    }
+}
+
+/// TRUE when act would only evaluate n as a Boolean guard: no branching, no
+/// assignment, no operator expansion.
+fn plainGuard(n: *const Node) bool {
+    return switch (n.data) {
+        .conj, .disj, .exists, .if_, .case_, .let => false,
+        .binop => |x| if (x.op == .eq or x.op == .in) (x.l.data != .prime and !(x.l.data == .ident and x.l.data.ident.ref == .variable)) else x.op != .implies,
+        .unop => |x| x.op != .unchanged,
+        .ident => |x| x.ref != .op and x.ref != .local,
+        .app => |x| x.ref != .op and x.ref != .local,
+        else => true,
+    };
+}
+
+/// Guards the interner while Print/ToString/TLCGet read or extend it at run time.
+const SpinLock = struct {
+    f: std.atomic.Value(bool) = .init(false),
+    fn lock(l: *SpinLock) void {
+        while (l.f.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+    fn unlock(l: *SpinLock) void {
+        l.f.store(false, .release);
+    }
+};
+var intern_lock: SpinLock = .{};
+
+const bool_set = [_]Value{ .{ .boolean = false }, .{ .boolean = true } };
+
+/// Enumerates every assignment of a bind list (\E x \in S, y \in T ...),
+/// yielding the environment with all names pushed in order.
+pub const BindIter = struct {
+    c: *Ctx,
+    env: Env,
+    sets: [][]const Value,
+    idx: []usize,
+    cur: []Value,
+    started: bool = false,
+    done: bool = false,
+
+    pub fn init(c: *Ctx, bs: []ast.Bind, env: Env) Error!BindIter {
+        var n: usize = 0;
+        for (bs) |b| n += b.names.len;
+        const sets = try c.a.alloc([]const Value, n);
+        var k: usize = 0;
+        for (bs) |b| {
+            const s = try c.evalSet(b.set, env);
+            for (b.names) |_| {
+                sets[k] = s;
+                k += 1;
+            }
+        }
+        const idx = try c.a.alloc(usize, n);
+        @memset(idx, 0);
+        var it = BindIter{ .c = c, .env = env, .sets = sets, .idx = idx, .cur = try c.a.alloc(Value, n) };
+        for (sets) |s| if (s.len == 0) {
+            it.done = true;
+        };
+        return it;
+    }
+
+    pub fn next(it: *BindIter) Error!?Env {
+        if (it.done) return null;
+        if (it.started) {
+            // advance the last name fastest
+            var j = it.idx.len;
+            while (j > 0) {
+                j -= 1;
+                it.idx[j] += 1;
+                if (it.idx[j] < it.sets[j].len) break;
+                it.idx[j] = 0;
+                if (j == 0) {
+                    it.done = true;
+                    return null;
+                }
+            }
+            if (it.idx.len == 0) {
+                it.done = true;
+                return null;
+            }
+        }
+        it.started = true;
+        var e = it.env;
+        for (it.sets, it.idx, it.cur) |s, i, *cv| {
+            cv.* = s[i];
+            e = try it.c.push(e, .{ .val = s[i] });
+        }
+        return e;
+    }
+};

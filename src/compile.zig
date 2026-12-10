@@ -1,0 +1,2156 @@
+//! TLA+ to Zig: `tlz --emit-zig DIR` writes DIR/spec.zig (and rt.zig), a
+//! program that checks the spec with typed values and no interpreter.
+//!
+//! Types are inferred by running the generator in inference mode until the
+//! variables' types stop changing (Init gives `net = {}`, Next gives
+//! `net' = net \cup {[kind |-> ...]}`, and so on); then it runs once more
+//! and writes code. Actions follow TLC's enumeration exactly as the
+//! interpreter does, but the continuation of every branch is generated in
+//! place, so which variables are already primed is known statically and
+//! `x' = e` compiles to either a binding or a comparison. Operators are
+//! expanded at each use with their arguments' types (monomorphised).
+
+const std = @import("std");
+const ast = @import("ast.zig");
+const E = @import("eval.zig");
+const V = @import("value.zig");
+const L = @import("liveness.zig");
+const Node = ast.Node;
+const Value = V.Value;
+
+pub const Err = error{ CompileFailed, OutOfMemory };
+
+// ------------------------------------------------------------------- types
+
+pub const Ty = union(enum) {
+    unknown,
+    boolean,
+    int,
+    str,
+    model,
+    set: *const Ty,
+    seq: *const Ty,
+    tuple: []const *const Ty,
+    rec: []const RF,
+    func: struct { k: *const Ty, v: *const Ty },
+};
+pub const RF = struct { id: u32, ty: *const Ty };
+const T = *const Ty;
+
+const t_unknown: T = &Ty{ .unknown = {} };
+const t_bool: T = &Ty{ .boolean = {} };
+const t_int: T = &Ty{ .int = {} };
+const t_str: T = &Ty{ .str = {} };
+const t_model: T = &Ty{ .model = {} };
+
+fn tyEql(a: T, b: T) bool {
+    if (a == b) return true;
+    if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+    return switch (a.*) {
+        .unknown, .boolean, .int, .str, .model => true,
+        .set => |x| tyEql(x, b.set),
+        .seq => |x| tyEql(x, b.seq),
+        .tuple => |xs| xs.len == b.tuple.len and for (xs, b.tuple) |x, y| {
+            if (!tyEql(x, y)) break false;
+        } else true,
+        .rec => |fs| fs.len == b.rec.len and for (fs, b.rec) |x, y| {
+            if (x.id != y.id or !tyEql(x.ty, y.ty)) break false;
+        } else true,
+        .func => |f| tyEql(f.k, b.func.k) and tyEql(f.v, b.func.v),
+    };
+}
+
+fn known(t: T) bool {
+    return switch (t.*) {
+        .unknown => false,
+        .boolean, .int, .str, .model => true,
+        .set, .seq => |x| known(x),
+        .tuple => |xs| for (xs) |x| {
+            if (!known(x)) break false;
+        } else true,
+        .rec => |fs| for (fs) |f| {
+            if (!known(f.ty)) break false;
+        } else true,
+        .func => |f| known(f.k) and known(f.v),
+    };
+}
+
+fn isScalar(t: T) bool {
+    return switch (t.*) {
+        .boolean, .int, .str, .model => true,
+        else => false,
+    };
+}
+
+const Ex = struct { code: []const u8, ty: T, sid: ?u32 = null }; // sid: a known string
+
+const Binding = union(enum) {
+    val: Ex,
+    op: struct { d: *ast.Def, env: Env },
+};
+const Frame = struct { b: Binding, next: Env };
+const Env = ?*Frame;
+
+const Path = struct {
+    nx: []?[]const u8, // code of x' when assigned on this path
+    same: []bool, // x' is the current x (UNCHANGED)
+};
+
+const Cont = struct { n: *Node, env: Env, next: ?*const Cont };
+
+const Cand = struct { name: []const u8, node: *Node, in_cfg: bool, excluded: bool = false };
+
+const RecFn = struct { d: *ast.Def, kt: T, caps: []const T, vt: T, name: []const u8 };
+
+// --------------------------------------------------------------- compiler
+
+pub const Compiler = struct {
+    a: std.mem.Allocator,
+    p: *E.Program,
+    vty: []T,
+    final: bool = false,
+    changed: bool = false,
+    init_mode: bool = false,
+    primed: bool = false,
+    at: ?Ex = null,
+    uniq: u32 = 0,
+    depth: u32 = 0,
+    recs: std.ArrayList(struct { ty: T, name: []const u8 }) = .empty,
+    /// constant subexpressions and constant-level definitions, computed
+    /// once at startup (they depend on the cfg's constants, read at run time)
+    hoisted: std.AutoHashMapUnmanaged(*const anyopaque, Ex) = .empty,
+    globals: std.ArrayList(u8) = .empty, // declarations
+    setup: std.ArrayList(u8) = .empty, // statements, in dependency order
+    no_hoist: ?*const Node = null,
+    hty: std.AutoHashMapUnmanaged(*const anyopaque, T) = .empty, // hoisted types, from inference
+    /// recursive function definitions f[x \in S] == ..., compiled to Zig
+    /// functions taking the values they capture as parameters
+    recfns: std.ArrayList(RecFn) = .empty,
+    fn_decls: std.ArrayList(u8) = .empty,
+    in_setup: bool = false,
+    /// record shapes (field ids) that also meet functions on strings: their
+    /// values are all typed as functions STRING -> V instead
+    demoted: std.ArrayList([]const u32) = .empty,
+    restart: bool = false,
+    /// every definition that may be an invariant (a state predicate), so one
+    /// binary serves every cfg of the spec; the cfg picks them at run time
+    cands: std.ArrayList(Cand) = .empty,
+    /// the cfg's ACTION_CONSTRAINTs, compiled as predicates over (s, t)
+    acands: std.ArrayList(Cand) = .empty,
+    cur_cand: ?usize = null,
+    /// PROPERTIES of the cfg: their state predicates, the fairness actions and
+    /// the subscript checks are compiled too (see genAll)
+    live: ?*const L.Live = null,
+    err_msg: []const u8 = "",
+    err_line: u32 = 0,
+
+    pub fn create(a: std.mem.Allocator, p: *E.Program) Err!Compiler {
+        const vty = try a.alloc(T, p.var_names.len);
+        @memset(vty, t_unknown);
+        return .{ .a = a, .p = p, .vty = vty };
+    }
+
+    fn fail(c: *Compiler, line: u32, comptime fmt: []const u8, args: anytype) Err {
+        c.err_msg = std.fmt.allocPrint(c.a, fmt, args) catch "out of memory";
+        c.err_line = line;
+        return error.CompileFailed;
+    }
+
+    fn pr(c: *Compiler, comptime fmt: []const u8, args: anytype) Err![]const u8 {
+        return std.fmt.allocPrint(c.a, fmt, args);
+    }
+
+    fn fresh(c: *Compiler, prefix: []const u8) Err![]const u8 {
+        c.uniq += 1;
+        return c.pr("{s}_{d}", .{ prefix, c.uniq });
+    }
+
+    fn mk(c: *Compiler, t: Ty) Err!T {
+        const p = try c.a.create(Ty);
+        p.* = t;
+        return p;
+    }
+
+    fn name(c: *Compiler, id: u32) []const u8 {
+        return c.p.intern.names.items[id];
+    }
+
+    /// Placeholder while inferring: the type is not known yet.
+    fn unknownEx(c: *Compiler, n: *const Node, comptime what: []const u8) Err!Ex {
+        if (c.final) return c.fail(n.line, "cannot infer the type of " ++ what, .{});
+        return .{ .code = "undefined", .ty = t_unknown };
+    }
+
+    // ------------------------------------------------------------ typing
+
+    fn join(c: *Compiler, line: u32, a: T, b: T) Err!T {
+        if (a.* == .unknown) return b;
+        if (b.* == .unknown) return a;
+        if (tyEql(a, b)) return a;
+        switch (a.*) {
+            .set => |x| if (b.* == .set) return c.mk(.{ .set = try c.join(line, x, b.set) }),
+            .seq => |x| switch (b.*) {
+                .seq => |y| return c.mk(.{ .seq = try c.join(line, x, y) }),
+                .tuple => |ys| {
+                    var e = x;
+                    for (ys) |y| e = try c.join(line, e, y);
+                    return c.mk(.{ .seq = e });
+                },
+                else => {},
+            },
+            .tuple => |xs| switch (b.*) {
+                .seq => return c.join(line, b, a),
+                .tuple => |ys| {
+                    if (xs.len == ys.len) {
+                        const out = try c.a.alloc(T, xs.len);
+                        for (out, xs, ys) |*o, x, y| o.* = try c.join(line, x, y);
+                        return c.mk(.{ .tuple = out });
+                    }
+                    // different lengths: a sequence
+                    var e: T = t_unknown;
+                    for (xs) |x| e = try c.join(line, e, x);
+                    for (ys) |y| e = try c.join(line, e, y);
+                    return c.mk(.{ .seq = e });
+                },
+                else => {},
+            },
+            .rec => |fs| if (b.* == .rec and b.rec.len == fs.len) {
+                const out = try c.a.alloc(RF, fs.len);
+                for (out, fs, b.rec) |*o, x, y| {
+                    if (x.id != y.id) break;
+                    o.* = .{ .id = x.id, .ty = try c.join(line, x.ty, y.ty) };
+                } else return c.recOrFunc(line, out);
+            },
+            .func => |f| if (b.* == .func) return c.mk(.{ .func = .{ .k = try c.join(line, f.k, b.func.k), .v = try c.join(line, f.v, b.func.v) } }),
+            else => {},
+        }
+        // a record meeting a function on strings: they are both functions
+        if (a.* == .rec and b.* == .func and (b.func.k.* == .str or b.func.k.* == .unknown)) return c.demote(line, a.rec, b);
+        if (b.* == .rec and a.* == .func and (a.func.k.* == .str or a.func.k.* == .unknown)) return c.demote(line, b.rec, a);
+        return c.fail(line, "type clash: {s} vs {s}", .{ try c.describe(a), try c.describe(b) });
+    }
+
+    fn isDemoted(c: *Compiler, fs: []const RF) bool {
+        outer: for (c.demoted.items) |ids| {
+            if (ids.len != fs.len) continue;
+            for (ids, fs) |id, f| if (id != f.id) continue :outer;
+            return true;
+        }
+        return false;
+    }
+
+    /// A record type, or a function on its field names when the shape is demoted.
+    fn recOrFunc(c: *Compiler, line: u32, fs: []const RF) Err!T {
+        if (!c.isDemoted(fs)) return c.mk(.{ .rec = fs });
+        var v: T = t_unknown;
+        for (fs) |f| v = try c.join(line, v, f.ty);
+        return c.mk(.{ .func = .{ .k = t_str, .v = v } });
+    }
+
+    fn demote(c: *Compiler, line: u32, fs: []const RF, f: T) Err!T {
+        if (!c.isDemoted(fs)) {
+            const ids = try c.a.alloc(u32, fs.len);
+            for (ids, fs) |*id, x| id.* = x.id;
+            try c.demoted.append(c.a, ids);
+            c.restart = true;
+        }
+        var v = f.func.v;
+        for (fs) |x| v = try c.join(line, v, x.ty);
+        return c.mk(.{ .func = .{ .k = try c.join(line, t_str, f.func.k), .v = v } });
+    }
+
+    fn joinOpt(c: *Compiler, line: u32, a: T, b: ?T) Err!T {
+        return if (b) |x| c.join(line, a, x) else a;
+    }
+
+    fn describe(c: *Compiler, t: T) Err![]const u8 {
+        return switch (t.*) {
+            .unknown => "?",
+            .boolean => "BOOLEAN",
+            .int => "Int",
+            .str => "STRING",
+            .model => "model value",
+            .set => |x| c.pr("set of {s}", .{try c.describe(x)}),
+            .seq => |x| c.pr("Seq({s})", .{try c.describe(x)}),
+            .tuple => |xs| c.pr("{d}-tuple", .{xs.len}),
+            .rec => |fs| blk: {
+                var s: std.ArrayList(u8) = .empty;
+                try s.appendSlice(c.a, "[");
+                for (fs, 0..) |f, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, c.name(f.id));
+                }
+                try s.appendSlice(c.a, "]");
+                break :blk s.items;
+            },
+            .func => |f| c.pr("[{s} -> {s}]", .{ try c.describe(f.k), try c.describe(f.v) }),
+        };
+    }
+
+    fn setVar(c: *Compiler, line: u32, i: u32, t: T) Err!void {
+        const j = try c.join(line, c.vty[i], t);
+        if (!tyEql(j, c.vty[i])) {
+            c.vty[i] = j;
+            c.changed = true;
+        }
+    }
+
+    /// The Zig type of t.
+    fn zt(c: *Compiler, t: T) Err![]const u8 {
+        return switch (t.*) {
+            .unknown => if (c.final) c.fail(0, "a value's type could not be inferred", .{}) else "rt.Unknown",
+            .boolean => "bool",
+            .int => "i64",
+            .str => "rt.Str",
+            .model => "rt.Model",
+            .set, .seq => |x| c.pr("[]const {s}", .{try c.zt(x)}),
+            .tuple => |xs| blk: {
+                var s: std.ArrayList(u8) = .empty;
+                try s.appendSlice(c.a, "@Tuple(&.{");
+                for (xs, 0..) |x, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, try c.zt(x));
+                }
+                try s.appendSlice(c.a, "})");
+                break :blk s.items;
+            },
+            .func => |f| c.pr("rt.Fn({s}, {s})", .{ try c.zt(f.k), try c.zt(f.v) }),
+            .rec => blk: {
+                for (c.recs.items) |r| if (tyEql(r.ty, t)) break :blk r.name;
+                const nm = try c.pr("R{d}", .{c.recs.items.len});
+                try c.recs.append(c.a, .{ .ty = t, .name = nm });
+                break :blk nm;
+            },
+        };
+    }
+
+    fn elemOf(t: T) T {
+        return switch (t.*) {
+            .set, .seq => |x| x,
+            else => t_unknown,
+        };
+    }
+
+    // ----------------------------------------------------- values as code
+
+    fn tyOfValue(c: *Compiler, v: Value) Err!T {
+        return switch (v) {
+            .boolean => t_bool,
+            .int => t_int,
+            .str => t_str,
+            .model => t_str, // strings and model values share ids and a type
+            .set => |xs| blk: {
+                var e: T = t_unknown;
+                for (xs) |x| e = try c.join(0, e, try c.tyOfValue(x));
+                break :blk c.mk(.{ .set = e });
+            },
+            .seq => |xs| blk: {
+                const ts = try c.a.alloc(T, xs.len);
+                for (ts, xs) |*t, x| t.* = try c.tyOfValue(x);
+                break :blk c.mk(.{ .tuple = ts });
+            },
+            .func => |f| blk: {
+                const is_rec = f.keys.len > 0 and for (f.keys) |k| {
+                    if (k != .str) break false;
+                } else true;
+                if (is_rec) {
+                    const fs = try c.a.alloc(RF, f.keys.len);
+                    for (fs, f.keys, f.vals) |*o, k, x| o.* = .{ .id = k.str, .ty = try c.tyOfValue(x) };
+                    break :blk c.recOrFunc(0, fs);
+                }
+                var k: T = t_unknown;
+                var x: T = t_unknown;
+                for (f.keys) |kk| k = try c.join(0, k, try c.tyOfValue(kk));
+                for (f.vals) |vv| x = try c.join(0, x, try c.tyOfValue(vv));
+                break :blk c.mk(.{ .func = .{ .k = k, .v = x } });
+            },
+        };
+    }
+
+    /// A cfg constant's type; an empty set is taken as a set of model values
+    /// (what cfg sets hold), so the code does not depend on the cfg.
+    fn constTy(c: *Compiler, v: Value) Err!T {
+        return c.defaultStr(try c.tyOfValue(v));
+    }
+
+    fn defaultStr(c: *Compiler, t: T) Err!T {
+        return switch (t.*) {
+            .unknown => t_str,
+            .set => |x| c.mk(.{ .set = try c.defaultStr(x) }),
+            .seq => |x| c.mk(.{ .seq = try c.defaultStr(x) }),
+            .func => |f| c.mk(.{ .func = .{ .k = try c.defaultStr(f.k), .v = try c.defaultStr(f.v) } }),
+            else => t,
+        };
+    }
+
+    /// v as a Zig expression of type t (t has no unknowns).
+    fn lit(c: *Compiler, v: Value, t: T) Err![]const u8 {
+        switch (t.*) {
+            .boolean => return if (v.boolean) "true" else "false",
+            .int => return c.pr("@as(i64, {d})", .{v.int}),
+            .str => return c.pr("@as(rt.Str, @enumFromInt({d}))", .{if (v == .model) v.model else v.str}),
+            .model => return c.pr("@as(rt.Model, @enumFromInt({d}))", .{v.model}),
+            .set, .seq => |e| {
+                const xs: []const Value = switch (v) {
+                    .set => |xs| xs,
+                    .seq => |xs| xs,
+                    .func => |f| if (f.keys.len == 0) &.{} else return c.fail(0, "constant is not a sequence", .{}),
+                    else => return c.fail(0, "constant is not a set", .{}),
+                };
+                var s: std.ArrayList(u8) = .empty;
+                const en = try c.zt(e);
+                try s.print(c.a, "@as([]const {s}, &[_]{s}{{", .{ en, en });
+                for (xs, 0..) |x, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, try c.lit(x, e));
+                }
+                try s.appendSlice(c.a, "})");
+                return s.items;
+            },
+            .tuple => |ts| {
+                var s: std.ArrayList(u8) = .empty;
+                try s.print(c.a, "@as({s}, .{{", .{try c.zt(t)});
+                for (v.seq, ts, 0..) |x, et, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, try c.lit(x, et));
+                }
+                try s.appendSlice(c.a, "})");
+                return s.items;
+            },
+            .rec => |fs| {
+                var s: std.ArrayList(u8) = .empty;
+                try s.print(c.a, "{s}{{", .{try c.zt(t)});
+                for (fs, 0..) |f, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    const x = V.apply(v.func, .{ .str = f.id }) orelse return c.fail(0, "record constant lacks a field", .{});
+                    try s.print(c.a, ".@\"{s}\" = {s}", .{ c.name(f.id), try c.lit(x, f.ty) });
+                }
+                try s.appendSlice(c.a, "}");
+                return s.items;
+            },
+            .func => |ft| {
+                const f = v.func;
+                var s: std.ArrayList(u8) = .empty;
+                const kn = try c.zt(ft.k);
+                const vn = try c.zt(ft.v);
+                try s.print(c.a, "{s}{{ .keys = &[_]{s}{{", .{ try c.zt(t), kn });
+                for (f.keys, 0..) |k, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, try c.lit(k, ft.k));
+                }
+                try s.print(c.a, "}}, .vals = &[_]{s}{{", .{vn});
+                for (f.vals, 0..) |x, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, try c.lit(x, ft.v));
+                }
+                try s.appendSlice(c.a, "} }");
+                return s.items;
+            },
+            .unknown => return c.fail(0, "constant of unknown type", .{}),
+        }
+    }
+
+    /// A precomputed value as code, when its type is fully known.
+    fn constEx(c: *Compiler, v: Value, expect: ?T) Err!?Ex {
+        var t = try c.tyOfValue(v);
+        if (expect) |e| t = c.join(0, t, e) catch t;
+        if (!known(t)) return null;
+        if (!c.final) return .{ .code = "", .ty = t };
+        return .{ .code = try c.lit(v, t), .ty = t };
+    }
+
+    /// Wraps code so Zig gives it type t (empty literals, if branches).
+    fn typed(c: *Compiler, code: []const u8, t: T) Err!Ex {
+        if (!c.final or !known(t)) return .{ .code = code, .ty = t };
+        return .{ .code = try c.pr("@as({s}, {s})", .{ try c.zt(t), code }), .ty = t };
+    }
+
+    /// A closed, state-independent value: a global set in setup(). `v` is
+    /// its value under the cfg used when compiling, which gives its type.
+    fn hoist(c: *Compiler, key: *const anyopaque, v: Value, expect: ?T, gen: anytype) Err!?Ex {
+        var t = try c.tyOfValue(v);
+        if (c.hty.get(key)) |h| t = c.join(0, t, h) catch h;
+        if (expect) |e| t = c.join(0, t, e) catch t;
+        if (!c.final) {
+            // the generated code's own type too: a function on strings built by
+            // [x \in S |-> ..] has a record-like value, and they must agree
+            const saved_p0 = c.primed;
+            const saved_i0 = c.init_mode;
+            c.primed = false;
+            c.init_mode = false;
+            defer {
+                c.primed = saved_p0;
+                c.init_mode = saved_i0;
+            }
+            if (gen.run(c, t)) |g| {
+                if (c.join(0, t, g.ty)) |j| t = j else |_| {}
+            } else |e| if (e == error.OutOfMemory) return e;
+            if (!known(t)) return null;
+            const old = c.hty.get(key);
+            if (old == null or !tyEql(old.?, t)) {
+                try c.hty.put(c.a, key, t);
+                c.changed = true;
+            }
+            return .{ .code = "", .ty = t, .sid = if (v == .str) v.str else null };
+        }
+        if (!known(t)) return null;
+        if (c.hoisted.get(key)) |x| if (tyEql(x.ty, t)) return x;
+        // generate its code in a closed context
+        const saved_p = c.primed;
+        const saved_i = c.init_mode;
+        const saved_at = c.at;
+        const saved_s = c.in_setup;
+        c.primed = false;
+        c.init_mode = false;
+        c.at = null;
+        c.in_setup = true;
+        defer {
+            c.primed = saved_p;
+            c.init_mode = saved_i;
+            c.at = saved_at;
+            c.in_setup = saved_s;
+        }
+        // not every closed value can be built by generated code (a function
+        // set, say): then it is baked in as a literal of this cfg's value
+        const code = gen.run(c, t) catch |e| switch (e) {
+            error.CompileFailed => Ex{ .code = try c.lit(v, t), .ty = t },
+            else => return e,
+        };
+        const nm = try c.fresh("g");
+        const tn = try c.zt(t);
+        try c.globals.print(c.a, "var {s}: {s} = undefined;\n", .{ nm, tn });
+        try c.setup.print(c.a, "    {s} = @as({s}, {s});\n", .{ nm, tn, code.code });
+        const x = Ex{ .code = nm, .ty = t, .sid = if (v == .str) v.str else null };
+        try c.hoisted.put(c.a, key, x);
+        return x;
+    }
+
+    fn push(c: *Compiler, env: Env, b: Binding) Err!Env {
+        const f = try c.a.create(Frame);
+        f.* = .{ .b = b, .next = env };
+        return f;
+    }
+
+    fn lookup(env: Env, i: u32) *Frame {
+        var f = env.?;
+        var k = i;
+        while (k > 0) : (k -= 1) f = f.next.?;
+        return f;
+    }
+
+    // -------------------------------------------------------- expressions
+
+    fn readVar(c: *Compiler, n: *const Node, i: u32, path: ?*const Path) Err!Ex {
+        const vname = c.p.var_names[i];
+        if (c.init_mode or c.primed) {
+            const pth = path orelse return c.fail(n.line, "primed variable '{s}' outside an action", .{vname});
+            const code = pth.nx[i] orelse return c.fail(n.line, "variable '{s}' read before it is assigned", .{vname});
+            return .{ .code = code, .ty = c.vty[i] };
+        }
+        if (c.init_mode) return c.fail(n.line, "variable '{s}' read in Init before it is assigned", .{vname});
+        return .{ .code = try c.pr("s.@\"{s}\"", .{vname}), .ty = c.vty[i] };
+    }
+
+    fn boolEx(c: *Compiler, n: *Node, env: Env, path: ?*const Path) Err![]const u8 {
+        const e = try c.expr(n, env, path, t_bool);
+        if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(n.line, "expected a Boolean, got {s}", .{try c.describe(e.ty)});
+        return e.code;
+    }
+
+    fn intEx(c: *Compiler, n: *Node, env: Env, path: ?*const Path) Err![]const u8 {
+        const e = try c.expr(n, env, path, t_int);
+        if (e.ty.* != .int and e.ty.* != .unknown) return c.fail(n.line, "expected an integer, got {s}", .{try c.describe(e.ty)});
+        return e.code;
+    }
+
+    fn callOp(c: *Compiler, n: *Node, d: *ast.Def, cenv: Env, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
+        if (d.cached) |ptr| if (d.params.len == 0) {
+            const v = @as(*const Value, @ptrCast(@alignCast(ptr))).*;
+            const G = struct {
+                d: *ast.Def,
+                fn run(g: @This(), cc: *Compiler, t: T) Err!Ex {
+                    if (g.d.fn_binds) |bs| return cc.buildFunc(g.d.body, bs, g.d.body, null, null, t);
+                    cc.no_hoist = g.d.body;
+                    return cc.expr(g.d.body, null, null, t);
+                }
+            };
+            if (try c.hoist(d, v, expect, G{ .d = d })) |x| return x;
+        };
+        if (args.len != d.params.len) return c.fail(n.line, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
+        if (c.depth > 64) return c.fail(n.line, "operator '{s}' is recursive (not supported when compiling)", .{d.name});
+        c.depth += 1;
+        defer c.depth -= 1;
+        if (d.fn_binds) |bs| {
+            if (args.len != 0) return c.fail(n.line, "function definition with parameters", .{});
+            return c.buildFunc(n, bs, d.body, cenv, path, expect);
+        }
+        if (args.len == 0) return c.expr(d.body, cenv, path, expect);
+        var decls: std.ArrayList(u8) = .empty;
+        var e = cenv;
+        for (args) |arg| {
+            const x = try c.expr(arg, env, path, null);
+            const nm = try c.fresh("a");
+            try decls.print(c.a, "const {s} = {s}; rt.touch({s}); ", .{ nm, x.code, nm });
+            e = try c.push(e, .{ .val = .{ .code = nm, .ty = x.ty } });
+        }
+        const body = try c.expr(d.body, e, path, expect);
+        const lbl = try c.fresh("b");
+        return c.typed(try c.pr("({s}: {{ {s}break :{s} {s}; }})", .{ lbl, decls.items, lbl, body.code }), body.ty);
+    }
+
+    const Opened = struct { open: []const u8, close: []const u8, env: Env };
+
+    /// Loops binding each name of a bind list, outermost first.
+    fn openBinds(c: *Compiler, bs: []ast.Bind, env0: Env, path: ?*const Path) Err!Opened {
+        var open: std.ArrayList(u8) = .empty;
+        var close: std.ArrayList(u8) = .empty;
+        var env = env0;
+        for (bs) |b| {
+            const is_range = b.set.kval == null and b.set.data == .binop and b.set.data.binop.op == .dotdot;
+            if (is_range) {
+                const lo = try c.intEx(b.set.data.binop.l, env0, path);
+                const hi = try c.intEx(b.set.data.binop.r, env0, path);
+                for (b.names) |_| {
+                    const x = try c.fresh("x");
+                    const h = try c.fresh("h");
+                    try open.print(c.a, "{{ const {s}: i64 = {s}; var {s}: i64 = {s}; while ({s} <= {s}) : ({s} += 1) {{ ", .{ h, hi, x, lo, x, h, x });
+                    try close.appendSlice(c.a, "} } ");
+                    env = try c.push(env, .{ .val = .{ .code = x, .ty = t_int } });
+                }
+            } else {
+                const s = try c.expr(b.set, env0, path, null);
+                if (s.ty.* != .set and s.ty.* != .unknown) return c.fail(b.set.line, "expected a set, got {s}", .{try c.describe(s.ty)});
+                const sn = try c.fresh("s");
+                try open.print(c.a, "{{ const {s} = {s}; ", .{ sn, s.code });
+                for (b.names) |_| {
+                    const x = try c.fresh("x");
+                    try open.print(c.a, "for ({s}) |{s}| {{ rt.touch({s}); ", .{ sn, x, x });
+                    try close.appendSlice(c.a, "} ");
+                    env = try c.push(env, .{ .val = .{ .code = x, .ty = elemOf(s.ty) } });
+                }
+                try close.appendSlice(c.a, "} ");
+            }
+        }
+        return .{ .open = open.items, .close = close.items, .env = env };
+    }
+
+    fn buildFunc(c: *Compiler, n: *Node, bs: []ast.Bind, body: *Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
+        if (bs.len != 1 or bs[0].names.len != 1) return c.fail(n.line, "functions of several arguments are not supported when compiling", .{});
+        const sx = blk: {
+            const st = bs[0].set;
+            if (st.kval == null and st.data == .binop and st.data.binop.op == .dotdot) {
+                const lo = try c.intEx(st.data.binop.l, env, path);
+                const hi = try c.intEx(st.data.binop.r, env, path);
+                break :blk Ex{ .code = try c.pr("(try rt.range(c.a, {s}, {s}))", .{ lo, hi }), .ty = try c.mk(.{ .set = t_int }) };
+            }
+            break :blk try c.expr(st, env, path, null);
+        };
+        const kt = elemOf(sx.ty);
+        const x = try c.fresh("x");
+        const env2 = try c.push(env, .{ .val = .{ .code = x, .ty = kt } });
+        const vexp: ?T = if (expect) |e| (if (e.* == .func) e.func.v else null) else null;
+        const b = try c.expr(body, env2, path, vexp);
+        const ft = try c.mk(.{ .func = .{ .k = kt, .v = b.ty } });
+        if (!c.final) return .{ .code = "", .ty = ft };
+        const kn = try c.zt(kt);
+        const vn = try c.zt(b.ty);
+        const lbl = try c.fresh("b");
+        const ks = try c.fresh("k");
+        const vs = try c.fresh("v");
+        return .{ .code = try c.pr("({s}: {{ const {s}: []const {s} = {s}; const {s} = try c.a.alloc({s}, {s}.len); for ({s}, {s}) |{s}, *v_{s}| {{ rt.touch({s}); v_{s}.* = {s}; }} break :{s} rt.Fn({s}, {s}){{ .keys = {s}, .vals = {s} }}; }})", .{
+            lbl, ks, kn, sx.code, vs, vn, ks, ks, vs, x, x, x, x, b.code, lbl, kn, vn, ks, vs,
+        }), .ty = ft };
+    }
+
+    pub fn expr(c: *Compiler, n: *Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
+        if (n.kval) |kp| if (c.no_hoist != n) {
+            const G = struct {
+                n: *Node,
+                fn run(g: @This(), cc: *Compiler, t: T) Err!Ex {
+                    cc.no_hoist = g.n;
+                    return cc.expr(g.n, null, null, t);
+                }
+            };
+            if (try c.hoist(n, @as(*const Value, @ptrCast(@alignCast(kp))).*, expect, G{ .n = n })) |x| return x;
+        };
+        if (c.no_hoist == n) c.no_hoist = null;
+        switch (n.data) {
+            .num => |x| return .{ .code = try c.pr("@as(i64, {d})", .{x}), .ty = t_int },
+            .str => |s| return .{ .code = try c.pr("@as(rt.Str, @enumFromInt({d}))", .{s.id}), .ty = t_str, .sid = s.id },
+            .boolean => |b| return .{ .code = if (b) "true" else "false", .ty = t_bool },
+            .boolean_set => return .{ .code = "@as([]const bool, &[_]bool{ false, true })", .ty = try c.mk(.{ .set = t_bool }) },
+            .at => return c.at orelse c.fail(n.line, "@ outside EXCEPT", .{}),
+            .ident => |x| switch (x.ref) {
+                .variable => |i| return c.readVar(n, i, path),
+                .constant => |i| {
+                    const t = try c.constTy(c.p.consts[i]);
+                    if (!known(t)) return c.fail(n.line, "cannot infer the type of constant '{s}'", .{x.name});
+                    return .{ .code = try c.pr("k{d}", .{i}), .ty = t };
+                },
+                .op => |d| return c.callOp(n, d, null, &.{}, env, path, expect),
+                .local => |i| {
+                    const f = lookup(env, i);
+                    return switch (f.b) {
+                        .val => |v| v,
+                        .op => |o| c.callOp(n, o.d, o.env, &.{}, env, path, expect),
+                    };
+                },
+                .builtin => return c.fail(n.line, "'{s}' is not a finite value", .{x.name}),
+                .unresolved => unreachable,
+            },
+            .app => |x| switch (x.ref) {
+                .op => |d| return c.callOp(n, d, null, x.args, env, path, expect),
+                .local => |i| {
+                    const f = lookup(env, i);
+                    if (f.b != .op) return c.fail(n.line, "'{s}' is not an operator", .{x.name});
+                    return c.callOp(n, f.b.op.d, f.b.op.env, x.args, env, path, expect);
+                },
+                .builtin => |b| return c.builtin(n, b, x.args, env, path, expect),
+                else => return c.fail(n.line, "'{s}' is not an operator", .{x.name}),
+            },
+            .prime => |e| {
+                if (c.init_mode) return c.fail(n.line, "prime in an initial predicate", .{});
+                const saved = c.primed;
+                c.primed = true;
+                defer c.primed = saved;
+                return c.expr(e, env, path, expect);
+            },
+            .unop => |x| return c.unop(n, x.op, x.e, env, path),
+            .binop => |x| return c.binop(n, x.op, x.l, x.r, env, path, expect),
+            .conj, .disj => |xs| {
+                var s: std.ArrayList(u8) = .empty;
+                try s.appendSlice(c.a, "(");
+                for (xs, 0..) |e, i| {
+                    if (i > 0) try s.appendSlice(c.a, if (n.data == .conj) " and " else " or ");
+                    try s.print(c.a, "({s})", .{try c.boolEx(e, env, path)});
+                }
+                try s.appendSlice(c.a, ")");
+                return .{ .code = s.items, .ty = t_bool };
+            },
+            .if_ => |x| {
+                const cond = try c.boolEx(x.c, env, path);
+                const t = try c.expr(x.t, env, path, expect);
+                const e = try c.expr(x.e, env, path, try c.joinOpt(n.line, t.ty, expect));
+                const ty = try c.join(n.line, t.ty, e.ty);
+                return c.typed(try c.pr("(if ({s}) {s} else {s})", .{ cond, t.code, e.code }), ty);
+            },
+            .case_ => |x| {
+                var s: std.ArrayList(u8) = .empty;
+                var ty: T = expect orelse t_unknown;
+                for (x.arms) |arm| {
+                    const cond = try c.boolEx(arm.cond, env, path);
+                    const v = try c.expr(arm.val, env, path, ty);
+                    ty = try c.join(n.line, ty, v.ty);
+                    try s.print(c.a, "if ({s}) {s} else ", .{ cond, v.code });
+                }
+                if (x.other) |o| {
+                    const v = try c.expr(o, env, path, ty);
+                    ty = try c.join(n.line, ty, v.ty);
+                    try s.appendSlice(c.a, v.code);
+                } else try s.print(c.a, "return c.fail({d}, \"no CASE arm applies\")", .{n.line});
+                return c.typed(try c.pr("({s})", .{s.items}), ty);
+            },
+            .let => |x| return c.expr(x.body, try c.letEnv(x.defs, env), path, expect),
+            .exists, .forall => {
+                const is_e = n.data == .exists;
+                const q = if (is_e) n.data.exists else n.data.forall;
+                const o = try c.openBinds(q.binds, env, path);
+                const body = try c.boolEx(q.body, o.env, path);
+                const lbl = try c.fresh("b");
+                return .{ .code = try c.pr("({s}: {{ {s}if ({s}({s})) break :{s} {s}; {s}break :{s} {s}; }})", .{
+                    lbl, o.open, if (is_e) "" else "!", body, lbl, if (is_e) "true" else "false", o.close, lbl, if (is_e) "false" else "true",
+                }), .ty = t_bool };
+            },
+            .choose => |x| {
+                var b = [_]ast.Bind{.{ .names = &.{x.name}, .set = x.set }};
+                const o = try c.openBinds(&b, env, path);
+                const body = try c.boolEx(x.body, o.env, path);
+                const v = o.env.?.b.val;
+                const lbl = try c.fresh("b");
+                return c.typed(try c.pr("({s}: {{ {s}if ({s}) break :{s} {s}; {s}return c.fail({d}, \"CHOOSE found no value\"); }})", .{
+                    lbl, o.open, body, lbl, v.code, o.close, n.line,
+                }), v.ty);
+            },
+            .set_enum => |xs| {
+                const et0: ?T = if (expect) |e| (if (e.* == .set) e.set else null) else null;
+                if (xs.len == 0) return c.typed("&.{}", try c.mk(.{ .set = et0 orelse t_unknown }));
+                var et: T = et0 orelse t_unknown;
+                const codes = try c.a.alloc([]const u8, xs.len);
+                for (xs, codes) |e, *code| {
+                    const v = try c.expr(e, env, path, et);
+                    et = try c.join(e.line, et, v.ty);
+                    code.* = v.code;
+                }
+                const st = try c.mk(.{ .set = et });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const en = try c.zt(et);
+                var s: std.ArrayList(u8) = .empty;
+                try s.print(c.a, "(try rt.setOf({s}, c.a, &[_]{s}{{ ", .{ en, en });
+                for (codes, 0..) |code, i| {
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, code);
+                }
+                try s.appendSlice(c.a, " }))");
+                return .{ .code = s.items, .ty = st };
+            },
+            .set_filter => |x| {
+                var b = [_]ast.Bind{.{ .names = &.{x.name}, .set = x.set }};
+                const o = try c.openBinds(&b, env, path);
+                const pred = try c.boolEx(x.pred, o.env, path);
+                const v = o.env.?.b.val;
+                const st = try c.mk(.{ .set = v.ty });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const en = try c.zt(v.ty);
+                const lbl = try c.fresh("b");
+                const out = try c.fresh("o");
+                return .{ .code = try c.pr("({s}: {{ var {s}: std.ArrayList({s}) = .empty; {s}if ({s}) try {s}.append(c.a, {s}); {s}break :{s} @as([]const {s}, {s}.items); }})", .{
+                    lbl, out, en, o.open, pred, out, v.code, o.close, lbl, en, out,
+                }), .ty = st };
+            },
+            .set_map => |x| {
+                const o = try c.openBinds(x.binds, env, path);
+                const et0: ?T = if (expect) |e| (if (e.* == .set) e.set else null) else null;
+                const v = try c.expr(x.e, o.env, path, et0);
+                const st = try c.mk(.{ .set = v.ty });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const en = try c.zt(v.ty);
+                const lbl = try c.fresh("b");
+                const out = try c.fresh("o");
+                return .{ .code = try c.pr("({s}: {{ var {s}: std.ArrayList({s}) = .empty; {s}try {s}.append(c.a, {s}); {s}break :{s} @as([]const {s}, rt.normalize({s}, {s}.items)); }})", .{
+                    lbl, out, en, o.open, out, v.code, o.close, lbl, en, en, out,
+                }), .ty = st };
+            },
+            .product => |xs| {
+                const ets = try c.a.alloc(T, xs.len);
+                var bs = try c.a.alloc(ast.Bind, xs.len);
+                for (xs, bs, 0..) |e, *b, i| b.* = .{ .names = &.{try c.pr("_p{d}", .{i})}, .set = e };
+                const o = try c.openBinds(bs, env, path);
+                // innermost name is frame 0
+                var codes = try c.a.alloc([]const u8, xs.len);
+                var f = o.env;
+                var i = xs.len;
+                while (i > 0) {
+                    i -= 1;
+                    codes[i] = f.?.b.val.code;
+                    ets[i] = f.?.b.val.ty;
+                    f = f.?.next;
+                }
+                const tt = try c.mk(.{ .tuple = ets });
+                const st = try c.mk(.{ .set = tt });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const tn = try c.zt(tt);
+                var tup: std.ArrayList(u8) = .empty;
+                for (codes, 0..) |code, k| {
+                    if (k > 0) try tup.appendSlice(c.a, ", ");
+                    try tup.appendSlice(c.a, code);
+                }
+                const lbl = try c.fresh("b");
+                const out = try c.fresh("o");
+                _ = &bs;
+                return .{ .code = try c.pr("({s}: {{ var {s}: std.ArrayList({s}) = .empty; {s}try {s}.append(c.a, .{{ {s} }}); {s}break :{s} @as([]const {s}, rt.normalize({s}, {s}.items)); }})", .{
+                    lbl, out, tn, o.open, out, tup.items, o.close, lbl, tn, tn, out,
+                }), .ty = st };
+            },
+            .tuple => |xs| {
+                const want_seq = if (expect) |e| e.* == .seq else false;
+                if (want_seq or (xs.len == 0 and expect != null and expect.?.* == .seq)) {
+                    var et: T = expect.?.seq;
+                    const codes = try c.a.alloc([]const u8, xs.len);
+                    for (xs, codes) |e, *code| {
+                        const v = try c.expr(e, env, path, et);
+                        et = try c.join(e.line, et, v.ty);
+                        code.* = v.code;
+                    }
+                    const st = try c.mk(.{ .seq = et });
+                    if (!c.final) return .{ .code = "", .ty = st };
+                    if (xs.len == 0) return c.typed("&.{}", st);
+                    const en = try c.zt(et);
+                    var s: std.ArrayList(u8) = .empty;
+                    try s.print(c.a, "(try c.a.dupe({s}, &[_]{s}{{ ", .{ en, en });
+                    for (codes, 0..) |code, i| {
+                        if (i > 0) try s.appendSlice(c.a, ", ");
+                        try s.appendSlice(c.a, code);
+                    }
+                    try s.appendSlice(c.a, " }))");
+                    return .{ .code = s.items, .ty = st };
+                }
+                const ets = try c.a.alloc(T, xs.len);
+                var s: std.ArrayList(u8) = .empty;
+                try s.appendSlice(c.a, ".{ ");
+                for (xs, ets, 0..) |e, *et, i| {
+                    const ex: ?T = if (expect) |t| (if (t.* == .tuple and t.tuple.len == xs.len) t.tuple[i] else null) else null;
+                    const v = try c.expr(e, env, path, ex);
+                    et.* = v.ty;
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.appendSlice(c.a, v.code);
+                }
+                try s.appendSlice(c.a, " }");
+                return c.typed(s.items, try c.mk(.{ .tuple = ets }));
+            },
+            .record => |fs| {
+                const rfs = try c.a.alloc(RF, fs.len);
+                var s: std.ArrayList(u8) = .empty;
+                for (fs, rfs, 0..) |f, *rf, i| {
+                    const ex: ?T = if (expect) |t| (if (t.* == .rec and t.rec.len == fs.len) t.rec[i].ty else if (t.* == .func) t.func.v else null) else null;
+                    const v = try c.expr(f.e, env, path, ex);
+                    rf.* = .{ .id = f.id, .ty = v.ty };
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.print(c.a, ".@\"{s}\" = {s}", .{ f.name, v.code });
+                }
+                const rt_ = try c.recOrFunc(n.line, rfs);
+                if (!c.final) return .{ .code = "", .ty = rt_ };
+                if (rt_.* == .func) return .{ .code = try c.funcOfFields(rt_, rfs, s.items), .ty = rt_ };
+                return .{ .code = try c.pr("{s}{{ {s} }}", .{ try c.zt(rt_), s.items }), .ty = rt_ };
+            },
+            .record_set => |fs| {
+                const bs = try c.a.alloc(ast.Bind, fs.len);
+                for (fs, bs) |f, *b| b.* = .{ .names = &.{f.name}, .set = f.e };
+                const o = try c.openBinds(bs, env, path);
+                const rfs = try c.a.alloc(RF, fs.len);
+                const codes = try c.a.alloc([]const u8, fs.len);
+                var f = o.env;
+                var i = fs.len;
+                while (i > 0) {
+                    i -= 1;
+                    codes[i] = f.?.b.val.code;
+                    rfs[i] = .{ .id = fs[i].id, .ty = f.?.b.val.ty };
+                    f = f.?.next;
+                }
+                const rty = try c.recOrFunc(n.line, rfs);
+                const st = try c.mk(.{ .set = rty });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const rn = try c.zt(rty);
+                var init_: std.ArrayList(u8) = .empty;
+                for (fs, codes, 0..) |fl, code, k| {
+                    if (k > 0) try init_.appendSlice(c.a, ", ");
+                    try init_.print(c.a, ".@\"{s}\" = {s}", .{ fl.name, code });
+                }
+                const elem = if (rty.* == .func) try c.funcOfFields(rty, rfs, init_.items) else try c.pr("{s}{{ {s} }}", .{ rn, init_.items });
+                const lbl = try c.fresh("b");
+                const out = try c.fresh("o");
+                return .{ .code = try c.pr("({s}: {{ var {s}: std.ArrayList({s}) = .empty; {s}try {s}.append(c.a, {s}); {s}break :{s} @as([]const {s}, rt.normalize({s}, {s}.items)); }})", .{
+                    lbl, out, rn, o.open, out, elem, o.close, lbl, rn, rn, out,
+                }), .ty = st };
+            },
+            .func => |x| return c.buildFunc(n, x.binds, x.body, env, path, expect),
+            .func_set => return c.fail(n.line, "a function set used as a value is not supported when compiling", .{}),
+            .apply => |x| {
+                if (x.args.len == 1) if (recTarget(x.f, env)) |rt_| return c.callRec(n, rt_.d, rt_.env, x.args[0], env, path);
+                const f = try c.expr(x.f, env, path, null);
+                if (f.ty.* == .rec and x.args.len == 1) {
+                    const kx = try c.expr(x.args[0], env, path, t_str);
+                    if (kx.sid orelse strLit(x.args[0])) |id| {
+                        for (f.ty.rec) |fl| if (fl.id == id) return .{ .code = try c.pr("{s}.@\"{s}\"", .{ f.code, c.name(id) }), .ty = fl.ty };
+                        return c.fail(n.line, "record has no field {s}", .{c.name(id)});
+                    }
+                }
+                if (x.args.len != 1) return c.fail(n.line, "f[a, b] is not supported when compiling", .{});
+                switch (f.ty.*) {
+                    .func => |ft| {
+                        const k = try c.expr(x.args[0], env, path, ft.k);
+                        if (!c.final) return .{ .code = "", .ty = ft.v };
+                        return .{ .code = try c.pr("(rt.apply({s}, {s}, {s}, {s}) orelse return c.fail({d}, \"argument outside the function's domain\"))", .{
+                            try c.zt(ft.k), try c.zt(ft.v), f.code, k.code, n.line,
+                        }), .ty = ft.v };
+                    },
+                    .tuple => |ts| {
+                        const a0 = x.args[0];
+                        const idx: i64 = if (a0.data == .num) a0.data.num else if (a0.kval) |kp| blk: {
+                            const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
+                            break :blk if (v == .int) v.int else return c.fail(n.line, "tuple index must be a constant", .{});
+                        } else return c.fail(n.line, "tuple index must be a constant", .{});
+                        if (idx < 1 or idx > ts.len) return c.fail(n.line, "tuple index out of range", .{});
+                        return .{ .code = try c.pr("{s}.@\"{d}\"", .{ f.code, idx - 1 }), .ty = ts[@intCast(idx - 1)] };
+                    },
+                    .seq => |et| {
+                        const k = try c.intEx(x.args[0], env, path);
+                        const lbl = try c.fresh("b");
+                        const sn = try c.fresh("q");
+                        const kn = try c.fresh("i");
+                        return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s} = {s}; if ({s} < 1 or {s} > {s}.len) return c.fail({d}, \"sequence index out of range\"); break :{s} {s}[@intCast({s} - 1)]; }})", .{
+                            lbl, sn, f.code, kn, k, kn, kn, sn, n.line, lbl, sn, kn,
+                        }), .ty = et };
+                    },
+                    .rec => |fs| {
+                        // a function on strings, typed as a record: needs one value type
+                        const k = try c.expr(x.args[0], env, path, t_str);
+                        var vt: T = t_unknown;
+                        for (fs) |fl| vt = try c.join(n.line, vt, fl.ty);
+                        if (!c.final) return .{ .code = "", .ty = vt };
+                        const kn = try c.fresh("k");
+                        const rn = try c.fresh("r");
+                        const lbl = try c.fresh("b");
+                        var arms: std.ArrayList(u8) = .empty;
+                        for (fs) |fl| try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d}))) break :{s} {s}.@\"{s}\"; ", .{ kn, fl.id, lbl, rn, c.name(fl.id) });
+                        return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s} = {s}; {s}return c.fail({d}, \"argument outside the function's domain\"); }})", .{
+                            lbl, rn, f.code, kn, k.code, arms.items, n.line,
+                        }), .ty = vt };
+                    },
+                    .unknown => return c.unknownEx(n, "a function application"),
+                    else => return c.fail(n.line, "applying a {s}", .{try c.describe(f.ty)}),
+                }
+            },
+            .dot => |x| {
+                const r = try c.expr(x.e, env, path, null);
+                switch (r.ty.*) {
+                    .rec => |fs| for (fs) |f| {
+                        if (f.id == x.id) return .{ .code = try c.pr("{s}.@\"{s}\"", .{ r.code, x.field }), .ty = f.ty };
+                    } else return c.fail(n.line, "record has no field {s}", .{x.field}),
+                    .func => |ft| {
+                        if (!c.final) return .{ .code = "", .ty = ft.v };
+                        return .{ .code = try c.pr("(rt.apply(rt.Str, {s}, {s}, @as(rt.Str, @enumFromInt({d}))) orelse return c.fail({d}, \"record has no field {s}\"))", .{
+                            try c.zt(ft.v), r.code, x.id, n.line, x.field,
+                        }), .ty = ft.v };
+                    },
+                    .unknown => return c.unknownEx(n, "a record field"),
+                    else => return c.fail(n.line, "field .{s} of a {s}", .{ x.field, try c.describe(r.ty) }),
+                }
+            },
+            .except => |x| {
+                var f = try c.expr(x.f, env, path, expect);
+                for (x.updates) |u| f = try c.update(n, f, u.path, u.val, env, path);
+                return f;
+            },
+            .action_sq, .action_angle, .fairness => return c.fail(n.line, "temporal formula in an expression", .{}),
+        }
+    }
+
+    /// The id of a constant string argument (r["field"]).
+    fn strLit(n: *const Node) ?u32 {
+        if (n.data == .str) return n.data.str.id;
+        if (n.kval) |kp| {
+            const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
+            if (v == .str) return v.str;
+        }
+        return null;
+    }
+
+    const RecTarget = struct { d: *ast.Def, env: Env };
+
+    /// f in f[e] when f is a function definition f[x \in S] == ...
+    fn recTarget(f: *const Node, env: Env) ?RecTarget {
+        if (f.data != .ident) return null;
+        switch (f.data.ident.ref) {
+            .op => |d| if (d.fn_binds != null and d.params.len == 0) return .{ .d = d, .env = null },
+            .local => |i| {
+                const fr = lookup(env, i);
+                if (fr.b == .op and fr.b.op.d.fn_binds != null and fr.b.op.d.params.len == 0) return .{ .d = fr.b.op.d, .env = fr.b.op.env };
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    const EnvCopy = struct {
+        map: std.AutoHashMapUnmanaged(*Frame, *Frame) = .empty,
+        caps: std.ArrayList(Ex) = .empty, // captured values, in parameter order
+    };
+
+    /// The chain with every captured value replaced by a parameter p<i>.
+    fn copyEnv(c: *Compiler, e: Env, ec: *EnvCopy) Err!Env {
+        const f = e orelse return null;
+        if (ec.map.get(f)) |x| return x;
+        const g = try c.a.create(Frame);
+        try ec.map.put(c.a, f, g);
+        g.next = try c.copyEnv(f.next, ec);
+        switch (f.b) {
+            .val => |v| {
+                g.b = .{ .val = .{ .code = try c.pr("p{d}", .{ec.caps.items.len}), .ty = v.ty } };
+                try ec.caps.append(c.a, v);
+            },
+            .op => |o| g.b = .{ .op = .{ .d = o.d, .env = try c.copyEnv(o.env, ec) } },
+        }
+        return g;
+    }
+
+    fn callRec(c: *Compiler, n: *Node, d: *ast.Def, denv: Env, arg: *Node, env: Env, path: ?*const Path) Err!Ex {
+        const bs = d.fn_binds.?;
+        if (bs.len != 1 or bs[0].names.len != 1) return c.fail(n.line, "functions of several arguments are not supported when compiling", .{});
+        const k = try c.expr(arg, env, path, null);
+        var ec = EnvCopy{};
+        const body_env0 = try c.copyEnv(denv, &ec);
+        const caps = try c.a.alloc(T, ec.caps.items.len);
+        for (caps, ec.caps.items) |*t, x| t.* = x.ty;
+        const idx = for (c.recfns.items, 0..) |r, i| {
+            if (r.d == d and tyEql(r.kt, k.ty) and r.caps.len == caps.len and for (r.caps, caps) |x, y| {
+                if (!tyEql(x, y)) break false;
+            } else true) break i;
+        } else blk: {
+            const i = c.recfns.items.len;
+            try c.recfns.append(c.a, .{ .d = d, .kt = k.ty, .caps = caps, .vt = t_unknown, .name = try c.pr("fr{d}", .{i}) });
+            // its body, until the result type is stable (recursive calls see the guess)
+            const saved_p = c.primed;
+            const saved_i = c.init_mode;
+            const saved_at = c.at;
+            const saved_s = c.in_setup;
+            c.primed = false;
+            c.init_mode = false;
+            c.at = null;
+            c.in_setup = false;
+            defer {
+                c.primed = saved_p;
+                c.init_mode = saved_i;
+                c.at = saved_at;
+                c.in_setup = saved_s;
+            }
+            const benv = try c.push(body_env0, .{ .val = .{ .code = "farg", .ty = k.ty } });
+            var body: Ex = undefined;
+            // the result type first, without writing code (recursive calls see the guess)
+            const was_final = c.final;
+            c.final = false;
+            var tries: usize = 0;
+            while (tries < 6) : (tries += 1) {
+                body = c.expr(d.body, benv, null, c.recfns.items[i].vt) catch |e| {
+                    c.final = was_final;
+                    return e;
+                };
+                const vt = try c.join(n.line, c.recfns.items[i].vt, body.ty);
+                if (tyEql(vt, c.recfns.items[i].vt) and known(vt)) break;
+                c.recfns.items[i].vt = vt;
+            }
+            c.final = was_final;
+            if (c.final) {
+                if (!known(c.recfns.items[i].vt)) return c.fail(n.line, "cannot infer the result type of '{s}'", .{d.name});
+                body = try c.expr(d.body, benv, null, c.recfns.items[i].vt);
+            }
+            if (c.final) {
+                var params: std.ArrayList(u8) = .empty;
+                var touches: std.ArrayList(u8) = .empty;
+                for (caps, 0..) |t, j| {
+                    try params.print(c.a, "p{d}: {s}, ", .{ j, try c.zt(t) });
+                    try touches.print(c.a, "rt.touch(p{d}); ", .{j});
+                }
+                try c.fn_decls.print(c.a, "fn {s}(c: *rt.Ctx, s: *const State, {s}farg: {s}) anyerror!{s} {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(farg);\n    {s}\n    return {s};\n}}\n\n", .{
+                    c.recfns.items[i].name, params.items, try c.zt(k.ty), try c.zt(c.recfns.items[i].vt), touches.items, body.code,
+                });
+            }
+            break :blk i;
+        };
+        const r = c.recfns.items[idx];
+        var args: std.ArrayList(u8) = .empty;
+        for (ec.caps.items) |x| try args.print(c.a, "{s}, ", .{x.code});
+        const sarg = if (c.in_setup or c.init_mode) "undefined" else "s";
+        return .{ .code = try c.pr("(try {s}(c, {s}, {s}{s}))", .{ r.name, sarg, args.items, k.code }), .ty = r.vt };
+    }
+
+    /// A demoted record value: keys are the field names (sorted ids), `inits`
+    /// the `.@"f" = code` list in field order.
+    fn funcOfFields(c: *Compiler, t: T, fs: []const RF, inits: []const u8) Err![]const u8 {
+        const vn = try c.zt(t.func.v);
+        var keys: std.ArrayList(u8) = .empty;
+        for (fs, 0..) |f, i| {
+            if (i > 0) try keys.appendSlice(c.a, ", ");
+            try keys.print(c.a, "@as(rt.Str, @enumFromInt({d}))", .{f.id});
+        }
+        // the values in order: reuse the struct literal through an anonymous struct
+        const tmp = try c.fresh("t");
+        var vals: std.ArrayList(u8) = .empty;
+        for (fs, 0..) |f, i| {
+            if (i > 0) try vals.appendSlice(c.a, ", ");
+            try vals.print(c.a, "@as({s}, {s}.@\"{s}\")", .{ vn, tmp, c.name(f.id) });
+        }
+        const lbl = try c.fresh("b");
+        return c.pr("({s}: {{ const {s} = .{{ {s} }}; break :{s} rt.Fn(rt.Str, {s}){{ .keys = &[_]rt.Str{{ {s} }}, .vals = try c.a.dupe({s}, &[_]{s}{{ {s} }}) }}; }})", .{
+            lbl, tmp, inits, lbl, vn, keys.items, vn, vn, vals.items,
+        });
+    }
+
+    fn letEnv(c: *Compiler, defs: []*ast.Def, env: Env) Err!Env {
+        var e = env;
+        for (defs) |d| {
+            const f = try c.a.create(Frame);
+            f.* = .{ .b = .{ .op = .{ .d = d, .env = null } }, .next = e };
+            f.b.op.env = f; // the definition sees itself
+            e = f;
+        }
+        return e;
+    }
+
+    fn update(c: *Compiler, n: *Node, base: Ex, path_: []ast.PathElem, val: *Node, env: Env, path: ?*const Path) Err!Ex {
+        if (path_.len == 0) {
+            const saved = c.at;
+            c.at = base;
+            defer c.at = saved;
+            const v = try c.expr(val, env, path, base.ty);
+            const ty = try c.join(n.line, base.ty, v.ty);
+            return .{ .code = v.code, .ty = ty };
+        }
+        const lbl = try c.fresh("b");
+        switch (path_[0]) {
+            .field => |fl| {
+                if (base.ty.* == .func) {
+                    const kn = try c.a.create(Node);
+                    kn.* = .{ .line = n.line, .data = .{ .str = .{ .text = fl.name, .id = fl.id } } };
+                    const args = try c.a.alloc(*Node, 1);
+                    args[0] = kn;
+                    const rest = try c.a.alloc(ast.PathElem, path_.len);
+                    rest[0] = .{ .index = args };
+                    @memcpy(rest[1..], path_[1..]);
+                    return c.update(n, base, rest, val, env, path);
+                }
+                const fs = switch (base.ty.*) {
+                    .rec => |fs| fs,
+                    .unknown => return c.unknownEx(n, "an EXCEPT base"),
+                    else => return c.fail(n.line, "EXCEPT !.{s} on a {s}", .{ fl.name, try c.describe(base.ty) }),
+                };
+                const fi = for (fs, 0..) |f, i| {
+                    if (f.id == fl.id) break i;
+                } else return c.fail(n.line, "record has no field {s}", .{fl.name});
+                const r = try c.fresh("r");
+                const inner = try c.update(n, .{ .code = try c.pr("{s}.@\"{s}\"", .{ r, fl.name }), .ty = fs[fi].ty }, path_[1..], val, env, path);
+                if (!c.final) return .{ .code = "", .ty = base.ty };
+                return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; {s}.@\"{s}\" = {s}; break :{s} {s}; }})", .{
+                    lbl, r, try c.zt(base.ty), base.code, r, fl.name, inner.code, lbl, r,
+                }), .ty = base.ty };
+            },
+            .index => |args| {
+                if (args.len != 1) return c.fail(n.line, "EXCEPT ![a, b] is not supported when compiling", .{});
+                if (base.ty.* == .rec) {
+                    const kx = try c.expr(args[0], env, path, t_str);
+                    if (kx.sid orelse strLit(args[0])) |id| {
+                        const rest = try c.a.alloc(ast.PathElem, path_.len);
+                        rest[0] = .{ .field = .{ .name = c.name(id), .id = id } };
+                        @memcpy(rest[1..], path_[1..]);
+                        return c.update(n, base, rest, val, env, path);
+                    }
+                    // a key known only at run time: one branch per field
+                    const fs = base.ty.rec;
+                    const r = try c.fresh("r");
+                    const kn = try c.fresh("k");
+                    var arms: std.ArrayList(u8) = .empty;
+                    for (fs) |fl| {
+                        const inner = try c.update(n, .{ .code = try c.pr("{s}.@\"{s}\"", .{ r, c.name(fl.id) }), .ty = fl.ty }, path_[1..], val, env, path);
+                        if (!tyEql(inner.ty, fl.ty) and known(inner.ty)) return c.fail(n.line, "EXCEPT with a run-time key on a record whose fields differ in type", .{});
+                        try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d}))) {{ {s}.@\"{s}\" = {s}; }} ", .{ kn, fl.id, r, c.name(fl.id), inner.code });
+                    }
+                    if (!c.final) return .{ .code = "", .ty = base.ty };
+                    return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; const {s}: rt.Str = {s}; {s}break :{s} {s}; }})", .{
+                        lbl, r, try c.zt(base.ty), base.code, kn, kx.code, arms.items, lbl, r,
+                    }), .ty = base.ty };
+                }
+                switch (base.ty.*) {
+                    .func => |ft| {
+                        const k = try c.expr(args[0], env, path, ft.k);
+                        const fv = try c.fresh("f");
+                        const iv = try c.fresh("i");
+                        const inner = try c.update(n, .{ .code = try c.pr("{s}.vals[{s}]", .{ fv, iv }), .ty = ft.v }, path_[1..], val, env, path);
+                        const ty = try c.mk(.{ .func = .{ .k = try c.join(n.line, ft.k, k.ty), .v = try c.join(n.line, ft.v, inner.ty) } });
+                        if (!c.final) return .{ .code = "", .ty = ty };
+                        const kn = try c.zt(ty.func.k);
+                        const vn = try c.zt(ty.func.v);
+                        return .{ .code = try c.pr("({s}: {{ const {s}: rt.Fn({s}, {s}) = {s}; const {s} = rt.indexOf({s}, {s}.keys, {s}) orelse break :{s} {s}; break :{s} try rt.fnSet({s}, {s}, c.a, {s}, {s}, {s}); }})", .{
+                            lbl, fv, kn, vn, base.code, iv, kn, fv, k.code, lbl, fv, lbl, kn, vn, fv, iv, inner.code,
+                        }), .ty = ty };
+                    },
+                    .seq => |et| {
+                        const k = try c.intEx(args[0], env, path);
+                        const qv = try c.fresh("q");
+                        const iv = try c.fresh("i");
+                        const inner = try c.update(n, .{ .code = try c.pr("{s}[{s}]", .{ qv, iv }), .ty = et }, path_[1..], val, env, path);
+                        if (!c.final) return .{ .code = "", .ty = base.ty };
+                        const en = try c.zt(et);
+                        return .{ .code = try c.pr("({s}: {{ const {s}: []const {s} = {s}; const k_{s}: i64 = {s}; if (k_{s} < 1 or k_{s} > {s}.len) break :{s} {s}; const {s}: usize = @intCast(k_{s} - 1); const o_{s} = try c.a.dupe({s}, {s}); o_{s}[{s}] = {s}; break :{s} @as([]const {s}, o_{s}); }})", .{
+                            lbl, qv, en, base.code, iv, k, iv, iv, qv, lbl, qv, iv, iv, iv, en, qv, iv, iv, inner.code, lbl, en, iv,
+                        }), .ty = base.ty };
+                    },
+                    .unknown => return c.unknownEx(n, "an EXCEPT base"),
+                    else => return c.fail(n.line, "EXCEPT ![..] on a {s}", .{try c.describe(base.ty)}),
+                }
+            },
+        }
+    }
+
+    fn unop(c: *Compiler, n: *Node, op: ast.Unop, e: *Node, env: Env, path: ?*const Path) Err!Ex {
+        switch (op) {
+            .lnot => return .{ .code = try c.pr("(!{s})", .{try c.boolEx(e, env, path)}), .ty = t_bool },
+            .neg => return .{ .code = try c.pr("(-{s})", .{try c.intEx(e, env, path)}), .ty = t_int },
+            .domain => {
+                const f = try c.expr(e, env, path, null);
+                return switch (f.ty.*) {
+                    .func => |ft| .{ .code = try c.pr("{s}.keys", .{f.code}), .ty = try c.mk(.{ .set = ft.k }) },
+                    .seq => .{ .code = try c.pr("(try rt.range(c.a, 1, @intCast({s}.len)))", .{f.code}), .ty = try c.mk(.{ .set = t_int }) },
+                    .unknown => c.unknownEx(n, "DOMAIN"),
+                    else => c.fail(n.line, "DOMAIN of a {s}", .{try c.describe(f.ty)}),
+                };
+            },
+            .subset => {
+                const s = try c.expr(e, env, path, null);
+                const et = elemOf(s.ty);
+                const ty = try c.mk(.{ .set = s.ty });
+                if (!c.final) return .{ .code = "", .ty = ty };
+                return .{ .code = try c.pr("(try rt.powerset({s}, c.a, {s}))", .{ try c.zt(et), s.code }), .ty = ty };
+            },
+            .unchanged => {
+                const before = try c.expr(e, env, path, null);
+                const saved = c.primed;
+                c.primed = true;
+                defer c.primed = saved;
+                const after = try c.expr(e, env, path, before.ty);
+                if (!c.final) return .{ .code = "", .ty = t_bool };
+                return .{ .code = try c.pr("rt.eql({s}, {s}, {s})", .{ try c.zt(before.ty), before.code, after.code }), .ty = t_bool };
+            },
+            .union_, .box, .diamond, .enabled => return c.fail(n.line, "operator not supported when compiling", .{}),
+        }
+    }
+
+    fn isEmptyLit(n: *const Node) bool {
+        if (n.data == .set_enum and n.data.set_enum.len == 0) return true;
+        if (n.kval) |kp| {
+            const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
+            return v == .set and v.set.len == 0;
+        }
+        return false;
+    }
+
+    fn binop(c: *Compiler, n: *Node, op: ast.Binop, l: *Node, r: *Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
+        switch (op) {
+            .implies => return .{ .code = try c.pr("(!{s} or {s})", .{ try c.boolEx(l, env, path), try c.boolEx(r, env, path) }), .ty = t_bool },
+            .equiv => return .{ .code = try c.pr("({s} == {s})", .{ try c.boolEx(l, env, path), try c.boolEx(r, env, path) }), .ty = t_bool },
+            .eq, .neq => {
+                const neg = if (op == .neq) "!" else "";
+                // S = {} as a length test
+                if (isEmptyLit(r) or isEmptyLit(l)) {
+                    const x = try c.expr(if (isEmptyLit(r)) l else r, env, path, null);
+                    return .{ .code = try c.pr("{s}({s}.len == 0)", .{ neg, x.code }), .ty = t_bool };
+                }
+                const a = try c.expr(l, env, path, null);
+                const b = try c.expr(r, env, path, a.ty);
+                const t = try c.join(n.line, a.ty, b.ty);
+                if (!c.final) return .{ .code = "", .ty = t_bool };
+                if (isScalar(t)) return .{ .code = try c.pr("{s}({s} == {s})", .{ neg, a.code, b.code }), .ty = t_bool };
+                return .{ .code = try c.pr("{s}rt.eql({s}, {s}, {s})", .{ neg, try c.zt(t), a.code, b.code }), .ty = t_bool };
+            },
+            .lt, .gt, .le, .ge => {
+                const sym = switch (op) {
+                    .lt => "<",
+                    .gt => ">",
+                    .le => "<=",
+                    else => ">=",
+                };
+                return .{ .code = try c.pr("({s} {s} {s})", .{ try c.intEx(l, env, path), sym, try c.intEx(r, env, path) }), .ty = t_bool };
+            },
+            .in, .notin => {
+                const x = try c.expr(l, env, path, null);
+                const code = try c.inSet(x, r, env, path);
+                return .{ .code = if (op == .in) code else try c.pr("(!{s})", .{code}), .ty = t_bool };
+            },
+            .cup, .cap, .setminus => {
+                const a = try c.expr(l, env, path, expect);
+                const b = try c.expr(r, env, path, try c.joinOpt(n.line, a.ty, expect));
+                const t = try c.join(n.line, a.ty, b.ty);
+                if (!c.final) return .{ .code = "", .ty = t };
+                const f = switch (op) {
+                    .cup => "cup",
+                    .cap => "cap",
+                    else => "minus",
+                };
+                return .{ .code = try c.pr("(try rt.{s}({s}, c.a, {s}, {s}))", .{ f, try c.zt(elemOf(t)), a.code, b.code }), .ty = t };
+            },
+            .subseteq => {
+                const a = try c.expr(l, env, path, null);
+                const xn = try c.fresh("x");
+                const inner = try c.inSet(.{ .code = xn, .ty = elemOf(a.ty) }, r, env, path);
+                const lbl = try c.fresh("b");
+                return .{ .code = try c.pr("({s}: {{ for ({s}) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, a.code, xn, xn, inner, lbl, lbl }), .ty = t_bool };
+            },
+            .dotdot => return .{ .code = try c.pr("(try rt.range(c.a, {s}, {s}))", .{ try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = try c.mk(.{ .set = t_int }) },
+            .plus, .minus, .times => {
+                const sym = switch (op) {
+                    .plus => "+",
+                    .minus => "-",
+                    else => "*",
+                };
+                return .{ .code = try c.pr("({s} {s} {s})", .{ try c.intEx(l, env, path), sym, try c.intEx(r, env, path) }), .ty = t_int };
+            },
+            .div => return .{ .code = try c.pr("@divFloor({s}, {s})", .{ try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = t_int },
+            .mod => return .{ .code = try c.pr("@mod({s}, {s})", .{ try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = t_int },
+            .leadsto => return c.fail(n.line, "~> in an expression", .{}),
+            .fn_single, .fn_merge => return c.fail(n.line, "the TLC operators :> and @@ are not supported by the compiler", .{}),
+        }
+    }
+
+    /// x \in S as a Boolean, without building S when its shape allows.
+    fn inSet(c: *Compiler, x: Ex, s: *Node, env: Env, path: ?*const Path) Err![]const u8 {
+        const xn = try c.fresh("m");
+        const inner = try c.inCode(.{ .code = xn, .ty = x.ty }, s, env, path);
+        const lbl = try c.fresh("b");
+        return c.pr("({s}: {{ const {s} = {s}; rt.touch({s}); break :{s} {s}; }})", .{ lbl, xn, x.code, xn, lbl, inner });
+    }
+
+    fn inCode(c: *Compiler, x: Ex, s: *Node, env: Env, path: ?*const Path) Err![]const u8 {
+        switch (s.data) {
+            .ident => |id| if (id.ref == .builtin) switch (id.ref.builtin) {
+                .nat => return c.pr("({s} >= 0)", .{x.code}),
+                .int => return "true",
+                else => {},
+            },
+            .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
+                const e = try c.fresh("e");
+                const inner = try c.inCode(.{ .code = e, .ty = elemOf(x.ty) }, ap.args[0], env, path);
+                const lbl = try c.fresh("b");
+                return c.pr("({s}: {{ for ({s}) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, x.code, e, e, inner, lbl, lbl });
+            },
+            .boolean_set => return "true",
+            .product => |xs| {
+                if (x.ty.* != .tuple or x.ty.tuple.len != xs.len) {
+                    if (x.ty.* == .unknown) return "true";
+                    return "false";
+                }
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(c.a, "(true");
+                for (xs, x.ty.tuple, 0..) |e, et, i| {
+                    try out.print(c.a, " and {s}", .{try c.inCode(.{ .code = try c.pr("{s}.@\"{d}\"", .{ x.code, i }), .ty = et }, e, env, path)});
+                }
+                try out.appendSlice(c.a, ")");
+                return out.items;
+            },
+            .func_set => |fs| {
+                if (x.ty.* != .func) {
+                    if (x.ty.* == .unknown) return "true";
+                    return c.fail(s.line, "\\in [D -> R] of a {s}", .{try c.describe(x.ty)});
+                }
+                const dom = try c.expr(fs.dom, env, path, try c.mk(.{ .set = x.ty.func.k }));
+                const e = try c.fresh("e");
+                const inner = try c.inCode(.{ .code = e, .ty = x.ty.func.v }, fs.rng, env, path);
+                const lbl = try c.fresh("b");
+                if (!c.final) return "";
+                return c.pr("({s}: {{ if (!rt.eql([]const {s}, {s}.keys, {s})) break :{s} false; for ({s}.vals) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{
+                    lbl, try c.zt(x.ty.func.k), x.code, dom.code, lbl, x.code, e, e, inner, lbl, lbl,
+                });
+            },
+            .record_set => |fs| {
+                if (x.ty.* == .func) {
+                    var out: std.ArrayList(u8) = .empty;
+                    try out.print(c.a, "({s}.keys.len == {d}", .{ x.code, fs.len });
+                    for (fs, 0..) |f, i| {
+                        try out.print(c.a, " and @intFromEnum({s}.keys[{d}]) == {d} and {s}", .{ x.code, i, f.id, try c.inCode(.{ .code = try c.pr("{s}.vals[{d}]", .{ x.code, i }), .ty = x.ty.func.v }, f.e, env, path) });
+                    }
+                    try out.appendSlice(c.a, ")");
+                    return out.items;
+                }
+                const rfs = switch (x.ty.*) {
+                    .rec => |r| r,
+                    .unknown => return "true",
+                    else => return "false",
+                };
+                if (rfs.len != fs.len) return "false";
+                var out: std.ArrayList(u8) = .empty;
+                try out.appendSlice(c.a, "(true");
+                for (fs, rfs) |f, rf| {
+                    if (f.id != rf.id) return "false";
+                    try out.print(c.a, " and {s}", .{try c.inCode(.{ .code = try c.pr("{s}.@\"{s}\"", .{ x.code, f.name }), .ty = rf.ty }, f.e, env, path)});
+                }
+                try out.appendSlice(c.a, ")");
+                return out.items;
+            },
+            .unop => |u| if (u.op == .subset) {
+                const e = try c.fresh("e");
+                const inner = try c.inCode(.{ .code = e, .ty = elemOf(x.ty) }, u.e, env, path);
+                const lbl = try c.fresh("b");
+                return c.pr("({s}: {{ for ({s}) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, x.code, e, e, inner, lbl, lbl });
+            },
+            .binop => |b| switch (b.op) {
+                .dotdot => return c.pr("({s} >= {s} and {s} <= {s})", .{ x.code, try c.intEx(b.l, env, path), x.code, try c.intEx(b.r, env, path) }),
+                .cup => return c.pr("({s} or {s})", .{ try c.inCode(x, b.l, env, path), try c.inCode(x, b.r, env, path) }),
+                else => {},
+            },
+            else => {},
+        }
+        const st = try c.expr(s, env, path, try c.mk(.{ .set = x.ty }));
+        const et = try c.join(s.line, x.ty, elemOf(st.ty));
+        if (!c.final) return "";
+        return c.pr("rt.member({s}, {s}, {s})", .{ try c.zt(et), st.code, x.code });
+    }
+
+    fn builtin(c: *Compiler, n: *Node, b: ast.Builtin, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
+        switch (b) {
+            .cardinality, .len => {
+                const s = try c.expr(args[0], env, path, null);
+                return .{ .code = try c.pr("@as(i64, @intCast({s}.len))", .{s.code}), .ty = t_int };
+            },
+            .is_finite_set => return .{ .code = "true", .ty = t_bool },
+            .print, .print_t, .assert, .to_string, .tlc_get, .permutations, .sort_seq => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .append => {
+                const sq = try c.expr(args[0], env, path, expect);
+                const x = try c.expr(args[1], env, path, if (sq.ty.* == .seq) sq.ty.seq else null);
+                const et = try c.join(n.line, switch (sq.ty.*) {
+                    .seq => |e| e,
+                    .tuple => |ts| blk: {
+                        var e: T = t_unknown;
+                        for (ts) |t| e = try c.join(n.line, e, t);
+                        break :blk e;
+                    },
+                    else => t_unknown,
+                }, x.ty);
+                const st = try c.mk(.{ .seq = et });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const en = try c.zt(et);
+                return .{ .code = try c.pr("(try rt.append({s}, c.a, @as([]const {s}, {s}), {s}))", .{ en, en, sq.code, x.code }), .ty = st };
+            },
+            .head, .tail => {
+                const sq = try c.expr(args[0], env, path, null);
+                const et = elemOf(sq.ty);
+                const lbl = try c.fresh("b");
+                const qn = try c.fresh("q");
+                const what = if (b == .head) "Head" else "Tail";
+                const res = if (b == .head) try c.pr("{s}[0]", .{qn}) else try c.pr("{s}[1..]", .{qn});
+                return .{ .code = try c.pr("({s}: {{ const {s} = {s}; if ({s}.len == 0) return c.fail({d}, \"{s} of <<>>\"); break :{s} {s}; }})", .{
+                    lbl, qn, sq.code, qn, n.line, what, lbl, res,
+                }), .ty = if (b == .head) et else sq.ty };
+            },
+            .subseq, .nat, .int, .seq_set => return c.fail(n.line, "builtin not supported when compiling", .{}),
+        }
+    }
+
+    // ------------------------------------------------------------ actions
+
+    fn copyPath(c: *Compiler, p: *const Path) Err!Path {
+        return .{ .nx = try c.a.dupe(?[]const u8, p.nx), .same = try c.a.dupe(bool, p.same) };
+    }
+
+    fn cont(c: *Compiler, rest: ?*const Cont, path: *Path) Err![]const u8 {
+        if (rest) |r| return c.act(r.n, r.env, r.next, path);
+        // a complete successor
+        var s: std.ArrayList(u8) = .empty;
+        var mask: u64 = 0;
+        try s.appendSlice(c.a, "try w.emit(.{ ");
+        for (path.nx, 0..) |nx, i| {
+            const code = nx orelse return c.pr("if (c.on) return c.fail(0, \"successor state does not assign variable '{s}'\"); ", .{c.p.var_names[i]});
+            if (path.same[i]) mask |= @as(u64, 1) << @intCast(i);
+            try s.print(c.a, ".@\"{s}\" = {s}, ", .{ c.p.var_names[i], code });
+        }
+        try s.print(c.a, "}}, {d}); ", .{mask});
+        return s.items;
+    }
+
+    fn assignTarget(c: *Compiler, l: *Node, path: *const Path) ?u32 {
+        const id = switch (l.data) {
+            .prime => |e| if (c.init_mode) return null else e,
+            .ident => if (c.init_mode) l else return null,
+            else => return null,
+        };
+        if (id.data != .ident) return null;
+        return switch (id.data.ident.ref) {
+            .variable => |i| if (path.nx[i] == null) i else null,
+            else => null,
+        };
+    }
+
+    fn guard(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
+        const cond = try c.boolEx(n, env, path);
+        const body = try c.cont(rest, path);
+        return c.pr("if ({s}) {{ {s}}} ", .{ cond, body });
+    }
+
+    fn act(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
+        switch (n.data) {
+            .conj => |xs| {
+                var r = rest;
+                var i = xs.len;
+                while (i > 1) {
+                    i -= 1;
+                    const k = try c.a.create(Cont);
+                    k.* = .{ .n = xs[i], .env = env, .next = r };
+                    r = k;
+                }
+                return c.act(xs[0], env, r, path);
+            },
+            .disj => |xs| {
+                var s: std.ArrayList(u8) = .empty;
+                for (xs) |x| {
+                    var p2 = try c.copyPath(path);
+                    try s.print(c.a, "{{ {s}}} ", .{try c.act(x, env, rest, &p2)});
+                }
+                return s.items;
+            },
+            .exists => |x| {
+                const o = try c.openBinds(x.binds, env, path);
+                var p2 = try c.copyPath(path);
+                return c.pr("{s}{s}{s}", .{ o.open, try c.act(x.body, o.env, rest, &p2), o.close });
+            },
+            .if_ => |x| {
+                const cond = try c.boolEx(x.c, env, path);
+                var p1 = try c.copyPath(path);
+                var p2 = try c.copyPath(path);
+                return c.pr("if ({s}) {{ {s}}} else {{ {s}}} ", .{ cond, try c.act(x.t, env, rest, &p1), try c.act(x.e, env, rest, &p2) });
+            },
+            .case_ => |x| {
+                var s: std.ArrayList(u8) = .empty;
+                for (x.arms) |arm| {
+                    var p2 = try c.copyPath(path);
+                    try s.print(c.a, "if ({s}) {{ {s}}} else ", .{ try c.boolEx(arm.cond, env, path), try c.act(arm.val, env, rest, &p2) });
+                }
+                if (x.other) |o| {
+                    var p2 = try c.copyPath(path);
+                    try s.print(c.a, "{{ {s}}} ", .{try c.act(o, env, rest, &p2)});
+                } else try s.print(c.a, "{{ if (c.on) return c.fail({d}, \"no CASE arm applies\"); }} ", .{n.line});
+                return s.items;
+            },
+            .let => |x| return c.act(x.body, try c.letEnv(x.defs, env), rest, path),
+            .ident, .app => {
+                const ref, const args: []*Node = switch (n.data) {
+                    .ident => |x| .{ x.ref, &.{} },
+                    .app => |x| .{ x.ref, x.args },
+                    else => unreachable,
+                };
+                const target: ?struct { d: *ast.Def, env: Env } = switch (ref) {
+                    .op => |d| .{ .d = d, .env = null },
+                    .local => |i| blk: {
+                        const f = lookup(env, i);
+                        break :blk if (f.b == .op) .{ .d = f.b.op.d, .env = f.b.op.env } else null;
+                    },
+                    else => null,
+                };
+                if (target) |t| if (t.d.fn_binds == null) {
+                    if (args.len != t.d.params.len) return c.fail(n.line, "'{s}' takes {d} arguments", .{ t.d.name, t.d.params.len });
+                    if (c.depth > 64) return c.fail(n.line, "action '{s}' is recursive", .{t.d.name});
+                    c.depth += 1;
+                    defer c.depth -= 1;
+                    var decls: std.ArrayList(u8) = .empty;
+                    var e = t.env;
+                    for (args) |arg| {
+                        const x = try c.expr(arg, env, path, null);
+                        const nm = try c.fresh("a");
+                        try decls.print(c.a, "const {s} = {s}; rt.touch({s}); ", .{ nm, x.code, nm });
+                        e = try c.push(e, .{ .val = .{ .code = nm, .ty = x.ty } });
+                    }
+                    return c.pr("{{ {s}{s}}} ", .{ decls.items, try c.act(t.d.body, e, rest, path) });
+                };
+                return c.guard(n, env, rest, path);
+            },
+            .binop => |x| {
+                // P => Q in an action is IF P THEN Q ELSE TRUE (Q may branch), as TLC
+                if (x.op == .implies) {
+                    const cond = try c.boolEx(x.l, env, path);
+                    var p1 = try c.copyPath(path);
+                    var p2 = try c.copyPath(path);
+                    return c.pr("if ({s}) {{ {s}}} else {{ {s}}} ", .{ cond, try c.act(x.r, env, rest, &p1), try c.cont(rest, &p2) });
+                }
+                if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l, path)) |i| {
+                    if (x.op == .eq) {
+                        const v = try c.expr(x.r, env, path, c.vty[i]);
+                        try c.setVar(n.line, i, v.ty);
+                        const nm = try c.fresh("n");
+                        var p2 = try c.copyPath(path);
+                        p2.nx[i] = nm;
+                        p2.same[i] = false;
+                        const body = try c.cont(rest, &p2);
+                        if (!c.final) return "";
+                        return c.pr("{{ const {s}: {s} = {s}; rt.touch({s}); {s}}} ", .{ nm, try c.zt(c.vty[i]), v.code, nm, body });
+                    } else {
+                        const sv = try c.expr(x.r, env, path, try c.mk(.{ .set = c.vty[i] }));
+                        try c.setVar(n.line, i, elemOf(sv.ty));
+                        const nm = try c.fresh("n");
+                        var p2 = try c.copyPath(path);
+                        p2.nx[i] = nm;
+                        p2.same[i] = false;
+                        const body = try c.cont(rest, &p2);
+                        if (!c.final) return "";
+                        return c.pr("for (@as([]const {s}, {s})) |{s}| {{ rt.touch({s}); {s}}} ", .{ try c.zt(c.vty[i]), sv.code, nm, nm, body });
+                    }
+                };
+                return c.guard(n, env, rest, path);
+            },
+            .unop => |x| {
+                if (x.op == .unchanged and !c.init_mode) {
+                    var l: std.ArrayList(u32) = .empty;
+                    E.unchangedVars(c.a, x.e, &l) catch return c.fail(n.line, "UNCHANGED of a non-variable", .{});
+                    var p2 = try c.copyPath(path);
+                    var conds: std.ArrayList(u8) = .empty;
+                    for (l.items) |i| {
+                        const cur = try c.pr("s.@\"{s}\"", .{c.p.var_names[i]});
+                        if (p2.nx[i]) |nx| {
+                            if (c.final) try conds.print(c.a, "{s}rt.eql({s}, {s}, {s})", .{ if (conds.items.len > 0) " and " else "", try c.zt(c.vty[i]), nx, cur });
+                        } else {
+                            p2.nx[i] = cur;
+                            p2.same[i] = true;
+                        }
+                    }
+                    const body = try c.cont(rest, &p2);
+                    if (conds.items.len == 0) return body;
+                    return c.pr("if ({s}) {{ {s}}} ", .{ conds.items, body });
+                }
+                return c.guard(n, env, rest, path);
+            },
+            else => return c.guard(n, env, rest, path),
+        }
+    }
+
+    // ------------------------------------------------------------ program
+
+    fn freshPath(c: *Compiler) Err!Path {
+        const n = c.p.var_names.len;
+        const p = Path{ .nx = try c.a.alloc(?[]const u8, n), .same = try c.a.alloc(bool, n) };
+        @memset(p.nx, null);
+        @memset(p.same, false);
+        return p;
+    }
+
+    const Parts = struct {
+        init: []const u8,
+        next: []const u8,
+        invs: []const []const u8,
+        acs: []const []const u8,
+        /// liveness: the state predicates, the fairness actions (statements that
+        /// call w.emit) and, for those whose subscript is not every variable,
+        /// the Boolean "the subscript changed" over (s, t)
+        preds: []const []const u8 = &.{},
+        fair: []const []const u8 = &.{},
+        subs: []const []const u8 = &.{},
+    };
+
+    /// An interpreter environment (values bound by \A over constant sets) as
+    /// the compiler's, with each value as a literal.
+    fn liveEnv(c: *Compiler, e: E.Env) Err!Env {
+        const f = e orelse return null;
+        const rest = try c.liveEnv(f.next);
+        switch (f.b) {
+            .val => |v| {
+                const x = (try c.constEx(v, null)) orelse return c.fail(0, "a value bound in a temporal formula has no inferable type", .{});
+                return c.push(rest, .{ .val = x });
+            },
+            .op => return c.fail(0, "an operator bound in a temporal formula is not supported when compiling", .{}),
+        }
+    }
+
+    /// The Boolean "v' # v" over (s, t) for the subscript of a fairness action.
+    fn subChanged(c: *Compiler, f: L.Fair, env: Env) Err![]const u8 {
+        var l: std.ArrayList(u32) = .empty;
+        if (E.unchangedVars(c.a, f.sub, &l)) |_| {
+            if (l.items.len == 0) return "false";
+            var s: std.ArrayList(u8) = .empty;
+            for (l.items, 0..) |i, k| {
+                if (k > 0) try s.appendSlice(c.a, " or ");
+                try s.print(c.a, "!rt.eql({s}, s.@\"{s}\", t.@\"{s}\")", .{ try c.zt(c.vty[i]), c.p.var_names[i], c.p.var_names[i] });
+            }
+            return s.items;
+        } else |_| {}
+        const pn = try c.a.create(Node);
+        pn.* = .{ .line = f.sub.line, .data = .{ .prime = f.sub } };
+        const nn = try c.a.create(Node);
+        nn.* = .{ .line = f.sub.line, .data = .{ .binop = .{ .op = .neq, .l = f.sub, .r = pn } } };
+        var pth = try c.freshPath();
+        for (pth.nx, c.p.var_names) |*nx, vn| nx.* = try c.pr("t.@\"{s}\"", .{vn});
+        return (try c.expr(nn, env, &pth, t_bool)).code;
+    }
+
+    fn genLive(c: *Compiler, lv: *const L.Live, out: *Parts) Err!void {
+        if (lv.acts.len > 0) return c.fail(0, "[][A]_v properties are not supported by the compiler yet", .{});
+        const preds = try c.a.alloc([]const u8, lv.preds.len);
+        for (lv.preds, preds) |pd, *code| {
+            const e = try c.expr(pd.node, try c.liveEnv(pd.env), null, t_bool);
+            if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(pd.node.line, "a temporal formula's state predicate is not a Boolean", .{});
+            code.* = e.code;
+        }
+        const fair = try c.a.alloc([]const u8, lv.fair.len);
+        const subs = try c.a.alloc([]const u8, lv.fair.len);
+        for (lv.fair, fair, subs) |f, *code, *sub| {
+            const env = try c.liveEnv(f.env);
+            var pth = try c.freshPath();
+            code.* = try c.act(f.a, env, null, &pth);
+            sub.* = if (f.all_vars) "" else try c.subChanged(f, env);
+        }
+        out.preds = preds;
+        out.fair = fair;
+        out.subs = subs;
+    }
+
+    fn genAll(c: *Compiler) Err!Parts {
+        c.uniq = 0;
+        c.recfns.clearRetainingCapacity();
+        c.fn_decls.clearRetainingCapacity();
+        c.init_mode = true;
+        var p0 = try c.freshPath();
+        const init = try c.act(c.p.init, null, null, &p0);
+        c.init_mode = false;
+        var p1 = try c.freshPath();
+        const next = try c.act(c.p.next, null, null, &p1);
+        const invs = try c.a.alloc([]const u8, c.cands.items.len);
+        for (c.cands.items, invs, 0..) |cd, *code, i| {
+            if (cd.excluded) continue;
+            c.cur_cand = i;
+            const e = try c.expr(cd.node, null, null, t_bool);
+            if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(cd.node.line, "invariant {s} is not a Boolean", .{cd.name});
+            code.* = e.code;
+        }
+        c.cur_cand = null;
+        // action constraints: x' is t.x, x is s.x
+        const acs = try c.a.alloc([]const u8, c.acands.items.len);
+        for (c.acands.items, acs) |cd, *code| {
+            var pth = try c.freshPath();
+            for (pth.nx, c.p.var_names) |*nx, vn| nx.* = try c.pr("t.@\"{s}\"", .{vn});
+            const e = try c.expr(cd.node, null, &pth, t_bool);
+            if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(cd.node.line, "action constraint {s} is not a Boolean", .{cd.name});
+            code.* = e.code;
+        }
+        var parts = Parts{ .init = init, .next = next, .invs = invs, .acs = acs };
+        if (c.live) |lv| try c.genLive(lv, &parts);
+        return parts;
+    }
+};
+
+/// TRUE when n (and what it calls) has no prime or temporal operator.
+fn statePred(n: *const Node, seen: *std.AutoHashMapUnmanaged(*const ast.Def, void), a: std.mem.Allocator) bool {
+    switch (n.data) {
+        .prime, .action_sq, .action_angle, .fairness => return false,
+        .unop => |u| return switch (u.op) {
+            .box, .diamond, .enabled, .unchanged => false,
+            else => statePred(u.e, seen, a),
+        },
+        .binop => |b| return b.op != .leadsto and statePred(b.l, seen, a) and statePred(b.r, seen, a),
+        .ident => |x| return refOk(x.ref, seen, a),
+        .app => |x| {
+            if (!refOk(x.ref, seen, a)) return false;
+            for (x.args) |e| if (!statePred(e, seen, a)) return false;
+            return true;
+        },
+        .conj, .disj, .set_enum, .tuple, .product => |xs| {
+            for (xs) |e| if (!statePred(e, seen, a)) return false;
+            return true;
+        },
+        .if_ => |x| return statePred(x.c, seen, a) and statePred(x.t, seen, a) and statePred(x.e, seen, a),
+        .case_ => |x| {
+            for (x.arms) |arm| if (!statePred(arm.cond, seen, a) or !statePred(arm.val, seen, a)) return false;
+            return if (x.other) |o| statePred(o, seen, a) else true;
+        },
+        .let => |x| {
+            for (x.defs) |d| if (!statePred(d.body, seen, a)) return false;
+            return statePred(x.body, seen, a);
+        },
+        .exists, .forall => |x| {
+            for (x.binds) |b| if (!statePred(b.set, seen, a)) return false;
+            return statePred(x.body, seen, a);
+        },
+        .choose => |x| return statePred(x.set, seen, a) and statePred(x.body, seen, a),
+        .set_filter => |x| return statePred(x.set, seen, a) and statePred(x.pred, seen, a),
+        .set_map => |x| {
+            for (x.binds) |b| if (!statePred(b.set, seen, a)) return false;
+            return statePred(x.e, seen, a);
+        },
+        .record, .record_set => |fs| {
+            for (fs) |f| if (!statePred(f.e, seen, a)) return false;
+            return true;
+        },
+        .func => |x| {
+            for (x.binds) |b| if (!statePred(b.set, seen, a)) return false;
+            return statePred(x.body, seen, a);
+        },
+        .func_set => |x| return statePred(x.dom, seen, a) and statePred(x.rng, seen, a),
+        .apply => |x| {
+            if (!statePred(x.f, seen, a)) return false;
+            for (x.args) |e| if (!statePred(e, seen, a)) return false;
+            return true;
+        },
+        .dot => |x| return statePred(x.e, seen, a),
+        .except => |x| {
+            if (!statePred(x.f, seen, a)) return false;
+            for (x.updates) |u| if (!statePred(u.val, seen, a)) return false;
+            return true;
+        },
+        else => return true,
+    }
+}
+
+fn refOk(r: ast.Ref, seen: *std.AutoHashMapUnmanaged(*const ast.Def, void), a: std.mem.Allocator) bool {
+    if (r != .op) return true;
+    const d = r.op;
+    if (seen.contains(d)) return true;
+    seen.put(a, d, {}) catch return false;
+    if (d.fn_binds) |bs| for (bs) |b| if (!statePred(b.set, seen, a)) return false;
+    return statePred(d.body, seen, a);
+}
+
+/// Candidates: the cfg's invariants, and every zero-arity definition that
+/// reads the state and is a state predicate.
+fn findCands(c: *Compiler) Err!void {
+    for (c.p.m.defs) |d| {
+        if (d.params.len != 0 or d.fn_binds != null) continue;
+        const in_cfg = for (c.p.invariant_names) |nm| {
+            if (std.mem.eql(u8, nm, d.name)) break true;
+        } else for (c.p.constraint_names) |nm| {
+            if (std.mem.eql(u8, nm, d.name)) break true;
+        } else false;
+        if (!in_cfg) {
+            if (!E.readsState(d.body)) continue;
+            var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+            if (!statePred(d.body, &seen, c.a)) continue;
+        }
+        // a definition may appear twice (later wins, as findDef)
+        if (c.p.m.findDef(d.name) != d) continue;
+        const n = try c.a.create(Node);
+        n.* = .{ .line = d.line, .data = .{ .ident = .{ .name = d.name, .ref = .{ .op = d } } } };
+        try c.cands.append(c.a, .{ .name = d.name, .node = n, .in_cfg = in_cfg });
+    }
+    for (c.p.invariant_names) |nm| {
+        const found = for (c.cands.items) |cd| {
+            if (std.mem.eql(u8, cd.name, nm)) break true;
+        } else false;
+        if (!found) return c.fail(0, "invariant {s} is not a definition", .{nm});
+    }
+    for (c.p.constraint_names) |nm| {
+        const found = for (c.cands.items) |cd| {
+            if (std.mem.eql(u8, cd.name, nm)) break true;
+        } else false;
+        if (!found) return c.fail(0, "constraint {s} is not a definition", .{nm});
+    }
+    for (c.p.action_constraint_names) |nm| {
+        const d = c.p.m.findDef(nm) orelse return c.fail(0, "action constraint {s} is not a definition", .{nm});
+        if (d.params.len != 0 or d.fn_binds != null) return c.fail(d.line, "action constraint {s} takes arguments", .{nm});
+        const n = try c.a.create(Node);
+        n.* = .{ .line = d.line, .data = .{ .ident = .{ .name = d.name, .ref = .{ .op = d } } } };
+        try c.acands.append(c.a, .{ .name = d.name, .node = n, .in_cfg = true });
+    }
+}
+
+fn resetGen(c: *Compiler) void {
+    @memset(c.vty, t_unknown);
+    c.recs.clearRetainingCapacity();
+    c.hoisted.clearRetainingCapacity();
+    c.globals.clearRetainingCapacity();
+    c.setup.clearRetainingCapacity();
+    c.final = false;
+    c.primed = false;
+    c.init_mode = false;
+    c.at = null;
+    c.in_setup = false;
+    c.no_hoist = null;
+    c.depth = 0;
+    c.cur_cand = null;
+}
+
+/// Runs genAll; a failing candidate that the cfg does not name is dropped
+/// (and null returned, so the caller starts over).
+fn genOrDrop(c: *Compiler) Err!?Compiler.Parts {
+    return c.genAll() catch |e| {
+        if (e == error.CompileFailed) if (c.cur_cand) |i| if (!c.cands.items[i].in_cfg) {
+            c.cands.items[i].excluded = true;
+            resetGen(c);
+            return null;
+        };
+        return e;
+    };
+}
+
+fn quoted(a: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.append(a, '"');
+    for (s) |ch| switch (ch) {
+        '"', '\\' => {
+            try out.append(a, '\\');
+            try out.append(a, ch);
+        },
+        '\n' => try out.appendSlice(a, "\\n"),
+        else => try out.append(a, ch),
+    };
+    try out.append(a, '"');
+    return out.items;
+}
+
+fn putVar(out: *std.ArrayList(u8), a: std.mem.Allocator, x0: u64) !void {
+    var x = x0;
+    while (x >= 0x80) {
+        try out.append(a, @as(u8, @truncate(x)) | 0x80);
+        x >>= 7;
+    }
+    try out.append(a, @truncate(x));
+}
+
+/// v in rt's encoding for type t.
+fn encodeValue(c: *Compiler, out: *std.ArrayList(u8), v: Value, t: T) Err!void {
+    const a = c.a;
+    switch (t.*) {
+        .boolean => try out.append(a, @intFromBool(v.boolean)),
+        .int => try putVar(out, a, @bitCast((v.int << 1) ^ (v.int >> 63))),
+        .str => try putVar(out, a, if (v == .model) v.model else v.str),
+        .model => try putVar(out, a, v.model),
+        .set, .seq => |e| {
+            const xs: []const Value = switch (v) {
+                .set => |xs| xs,
+                .seq => |xs| xs,
+                else => &.{},
+            };
+            try putVar(out, a, xs.len);
+            for (xs) |x| try encodeValue(c, out, x, e);
+        },
+        .tuple => |ts| for (v.seq, ts) |x, et| try encodeValue(c, out, x, et),
+        .rec => |fs| for (fs) |f| try encodeValue(c, out, V.apply(v.func, .{ .str = f.id }).?, f.ty),
+        .func => |ft| {
+            try putVar(out, a, v.func.keys.len);
+            for (v.func.keys) |k| try encodeValue(c, out, k, ft.k);
+            try putVar(out, a, v.func.vals.len);
+            for (v.func.vals) |x| try encodeValue(c, out, x, ft.v);
+        },
+        .unknown => return c.fail(0, "constant of unknown type", .{}),
+    }
+}
+
+fn collectModels(a: std.mem.Allocator, v: Value, out: *std.ArrayList(u32)) !void {
+    switch (v) {
+        .model => |id| try out.append(a, id),
+        .set, .seq => |xs| for (xs) |x| try collectModels(a, x, out),
+        .func => |f| {
+            for (f.keys) |x| try collectModels(a, x, out);
+            for (f.vals) |x| try collectModels(a, x, out);
+        },
+        else => {},
+    }
+}
+
+/// consts.bin: the interned names, then each constant (for loadConsts).
+pub fn constsBlob(c: *Compiler, check_deadlock: bool) Err![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const names = c.p.intern.names.items;
+    try putVar(&out, c.a, names.len);
+    for (names) |nm| {
+        try putVar(&out, c.a, nm.len);
+        try out.appendSlice(c.a, nm);
+    }
+    // which names are model values (printed without quotes)
+    var models: std.ArrayList(u32) = .empty;
+    for (c.p.consts) |v| try collectModels(c.a, v, &models);
+    try putVar(&out, c.a, models.items.len);
+    for (models.items) |id| try putVar(&out, c.a, id);
+    for (c.p.consts) |v| {
+        const t = try c.constTy(v);
+        try encodeValue(c, &out, v, t);
+    }
+    try out.append(c.a, @intFromBool(check_deadlock));
+    try putVar(&out, c.a, c.p.invariant_names.len);
+    for (c.p.invariant_names) |nm| {
+        const i = for (c.cands.items, 0..) |cd, i| {
+            if (std.mem.eql(u8, cd.name, nm)) break i;
+        } else unreachable;
+        try putVar(&out, c.a, i);
+    }
+    try putVar(&out, c.a, c.p.constraint_names.len);
+    for (c.p.constraint_names) |nm| {
+        const i = for (c.cands.items, 0..) |cd, i| {
+            if (std.mem.eql(u8, cd.name, nm)) break i;
+        } else unreachable;
+        try putVar(&out, c.a, i);
+    }
+    try putVar(&out, c.a, c.acands.items.len);
+    for (0..c.acands.items.len) |i| try putVar(&out, c.a, i);
+    return out.items;
+}
+
+/// The liveness part of the generated program (constants and functions that
+/// rt.zig's search uses when has_live).
+fn emitLive(c: *Compiler, out: *std.ArrayList(u8), parts: Compiler.Parts) Err!void {
+    const a = c.a;
+    const lv = c.live orelse {
+        try out.appendSlice(a, "pub const has_live = false;\npub const npreds = 0;\npub const nfair = 0;\npub const fair_strong = [0]bool{};\npub const fair_all = [0]bool{};\npub const props = [0]rt.Prop{};\n\n");
+        return;
+    };
+    try out.print(a, "pub const has_live = true;\npub const npreds = {d};\npub const nfair = {d};\n", .{ lv.preds.len, lv.fair.len });
+    try out.print(a, "pub const fair_strong = [{d}]bool{{ ", .{lv.fair.len});
+    for (lv.fair) |f| try out.print(a, "{}, ", .{f.strong});
+    try out.print(a, "}};\npub const fair_all = [{d}]bool{{ ", .{lv.fair.len});
+    for (lv.fair) |f| try out.print(a, "{}, ", .{f.all_vars});
+    try out.print(a, "}};\npub const props = [{d}]rt.Prop{{\n", .{lv.props.len});
+    for (lv.props) |pr| try out.print(a, "    .{{ .name = {s}, .kind = .{s}, .p = {d}, .q = {d}, .act = {d} }},\n", .{ try quoted(a, pr.name), @tagName(pr.kind), pr.p, pr.q, pr.act });
+    try out.appendSlice(a, "};\n\n");
+    for (parts.preds, 0..) |code, i| {
+        try out.print(a, "fn pred{d}(c: *rt.Ctx, s: *const State) anyerror!bool {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    return {s};\n}}\n\n", .{ i, code });
+    }
+    try out.appendSlice(a, "pub fn predBits(c: *rt.Ctx, s: *const State, bits: []u64) anyerror!void {\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(bits);\n");
+    for (parts.preds, 0..) |_, i| try out.print(a, "    if (try pred{d}(c, s)) bits[{d}] |= @as(u64, 1) << {d};\n", .{ i, i / 64, i % 64 });
+    try out.appendSlice(a, "}\n\n");
+    try out.appendSlice(a, "pub fn fair(c: *rt.Ctx, s: *const State, w: anytype, k: usize) anyerror!void {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    switch (k) {\n");
+    for (parts.fair, 0..) |code, i| try out.print(a, "        {d} => {{ {s} }},\n", .{ i, code });
+    try out.appendSlice(a, "        else => unreachable,\n    }\n}\n\n");
+    try out.appendSlice(a, "pub fn subChanged(c: *rt.Ctx, s: *const State, t: *const State, k: usize) anyerror!bool {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n    switch (k) {\n");
+    for (parts.subs, 0..) |code, i| if (code.len > 0) try out.print(a, "        {d} => return {s},\n", .{ i, code });
+    try out.appendSlice(a, "        else => unreachable,\n    }\n}\n\n");
+}
+
+/// The whole generated program, or error.CompileFailed with c.err_msg set.
+pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path: []const u8) Err![]const u8 {
+    const a = c.a;
+    _ = check_deadlock;
+    try findCands(c);
+    const parts = outer: while (true) {
+        // infer the variables' types
+        var iter: usize = 0;
+        while (true) : (iter += 1) {
+            c.changed = false;
+            c.restart = false;
+            if (try genOrDrop(c) == null) continue;
+            if (c.restart) {
+                // a record shape became a function type: infer again from scratch
+                @memset(c.vty, t_unknown);
+                continue;
+            }
+            if (!c.changed) break;
+            if (iter > 60) return c.fail(0, "type inference does not converge", .{});
+        }
+        for (c.vty, c.p.var_names) |t, nm| if (!known(t))
+            return c.fail(0, "cannot infer the type of variable '{s}' (it is {s})", .{ nm, try c.describe(t) });
+        c.final = true;
+        if (try genOrDrop(c)) |p| break :outer p;
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    _ = cfg_path;
+    try out.print(a, "//! Generated by tlz --emit-zig from {s}. Do not edit.\n", .{std.fs.path.basename(spec_path)});
+    try out.appendSlice(a,
+        \\const std = @import("std");
+        \\const rt = @import("rt.zig");
+        \\
+        \\pub fn main(pi: std.process.Init) !u8 {
+        \\    return rt.main(@This(), pi);
+        \\}
+        \\
+    );
+    try out.appendSlice(a, "pub var check_deadlock = false; // from the cfg, at startup\n");
+    try out.appendSlice(a, "pub var names: []const []const u8 = &.{};\n\npub const State = struct {\n");
+    for (c.vty, c.p.var_names) |t, nm| try out.print(a, "    @\"{s}\": {s},\n", .{ nm, try c.zt(t) });
+    try out.appendSlice(a, "};\n\n// the cfg's constants, read at startup\n");
+    var load: std.ArrayList(u8) = .empty;
+    for (c.p.consts, 0..) |v, i| {
+        const t = try c.constTy(v);
+        try out.print(a, "var k{d}: {s} = undefined; // {s}\n", .{ i, try c.zt(t), c.p.m.constants[i] });
+        try load.print(a, "    k{d} = try r.read({s}, al);\n", .{ i, try c.zt(t) });
+    }
+    try out.appendSlice(a, "\n// constant subexpressions, computed once in setup()\n");
+    try out.appendSlice(a, c.globals.items);
+    try out.print(a, "\npub fn loadConsts(r: *rt.Reader, al: std.mem.Allocator) !void {{\n    rt.touch(r);\n    rt.touch(al);\n{s}}}\n", .{load.items});
+    try out.print(a, "\npub fn setup(c: *rt.Ctx) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n{s}}}\n", .{c.setup.items});
+    try out.print(a, "\npub fn init(c: *rt.Ctx, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.init});
+    try out.print(a, "pub fn next(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.next});
+    // every candidate invariant; the cfg's, in its order, are active
+    try out.appendSlice(a, "pub const inv_names = [_][]const u8{ ");
+    for (c.cands.items) |cd| try out.print(a, "{s}, ", .{try quoted(a, cd.name)});
+    try out.appendSlice(a, "};\npub var active: []const u32 = &.{};\n\n");
+    try out.appendSlice(a, "fn holds(c: *rt.Ctx, s: *const State, i: u32) anyerror!bool {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    switch (i) {\n");
+    for (c.cands.items, parts.invs, 0..) |cd, code, i| {
+        if (cd.excluded) continue;
+        try out.print(a, "        {d} => return {s},\n", .{ i, code });
+    }
+    try out.appendSlice(a, "        else => return error.NotAnInvariant,\n    }\n}\n\n");
+    try out.appendSlice(a, "pub fn invariant(c: *rt.Ctx, s: *const State) anyerror!?[]const u8 {\n    rt.touch(c);\n    rt.touch(s);\n    for (active) |i| if (!try holds(c, s, i)) return inv_names[i];\n");
+    // PROPERTIES that are plain invariants ([]P) are checked on every state, as invariants
+    if (c.live) |lv| for (lv.invs) |pi| {
+        const pr = lv.props[pi];
+        try out.print(a, "    if (!try pred{d}(c, s)) return {s};\n", .{ pr.p, try quoted(a, pr.name) });
+    };
+    try out.appendSlice(a, "    return null;\n}\n\n");
+    try emitLive(c, &out, parts);
+    // CONSTRAINT (state predicates among the candidates) and ACTION_CONSTRAINT (over s and t = s')
+    try out.appendSlice(a, "pub var cactive: []const u32 = &.{};\npub var aactive: []const u32 = &.{};\n\n");
+    try out.appendSlice(a, "pub fn constraintOk(c: *rt.Ctx, s: *const State) anyerror!bool {\n    for (cactive) |i| if (!try holds(c, s, i)) return false;\n    return true;\n}\n\n");
+    try out.appendSlice(a, "fn aholds(c: *rt.Ctx, s: *const State, t: *const State, i: u32) anyerror!bool {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n    switch (i) {\n");
+    for (parts.acs, 0..) |code, i| try out.print(a, "        {d} => return {s},\n", .{ i, code });
+    try out.appendSlice(a, "        else => return error.NotAnActionConstraint,\n    }\n}\n\n");
+    try out.appendSlice(a, "pub fn actionOk(c: *rt.Ctx, s: *const State, t: *const State) anyerror!bool {\n    for (aactive) |i| if (!try aholds(c, s, t, i)) return false;\n    return true;\n}\n\n");
+    try out.appendSlice(a, c.fn_decls.items);
+    // record types (zt may have added more while printing the above)
+    var i: usize = 0;
+    while (i < c.recs.items.len) : (i += 1) {
+        const r = c.recs.items[i];
+        try out.print(a, "const {s} = struct {{ ", .{r.name});
+        for (r.ty.rec) |f| try out.print(a, "@\"{s}\": {s}, ", .{ c.name(f.id), try c.zt(f.ty) });
+        try out.appendSlice(a, "};\n");
+    }
+    return out.items;
+}

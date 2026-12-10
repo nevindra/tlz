@@ -1,0 +1,35 @@
+# spec cfg log flags...   (compared: exit code, first output line, and with -json the status plus the counts)
+Q Q good
+Q Q array.json
+Q Q partial
+Q Q named_action
+Q Q ignored_keys
+Q Q first_action
+Q Q good -behavior
+Q Q bad_init
+Q Q bad_step
+Q Q wrong_action
+Q Q bad_params
+Q Q fn_domain
+Q Q null
+Q Q invariant
+R R inv_path
+S S partial_inv
+Q Q unknown_action
+Q Q unknown_var
+Q Q malformed
+Q Q comment
+Q Q empty
+S S no_obs
+Q Q hidden
+Q Q hidden -hidden 1
+Q Q hidden -hidden 2
+Q Q stutter
+Q Q stutter -stutter
+Q Q wide -limit 2
+Q Q wide
+Q2 Q2 constraint
+Q2 Q2 constraint -noconstraints
+Q Q named_action -behavior
+Q Q partial -hidden 1
+Q Q bad_step -hidden 1

@@ -1,0 +1,11 @@
+# build output
+.zig-cache/
+zig-out/
+zig-out-dev/
+**/.cache/
+
+# private: benchmarks and specs from a non-public project
+bench/
+tests/conform/EquityLedger.*
+tests/conform/logs/ledger_*
+tests/conform/cases.local.txt

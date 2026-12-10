@@ -1,0 +1,7 @@
+{"state":{"count":0}}
+{"action":"Send","params":["m1"]}
+{"action":"Handle"}
+{"action":"Send","params":["m1"]}
+{"action":"Handle"}
+{"action":"Send","params":["m1"]}
+{"action":"Handle"}

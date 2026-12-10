@@ -1,0 +1,5 @@
+{"state":{"count":0}}
+{"state":{"queue":["m1"]}}
+{"state":{"count":1}}
+{"state":{"fn":{"m1":1,"...":0}}}
+{"state":{"flag":true}}

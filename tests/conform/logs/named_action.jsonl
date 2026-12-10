@@ -1,0 +1,4 @@
+{"state":{"queue":[],"count":0,"flag":false}}
+{"action":"Send","params":{"m":"m2"},"state":{"queue":["m2"]}}
+{"action":"Toggle","state":{"flag":true,"rec":{"a":1,"b":"x"}}}
+{"action":"Handle","state":{"queue":[],"count":1,"fn":{"m1":0,"m2":1}}}

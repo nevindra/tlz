@@ -1,0 +1,824 @@
+//! Breadth-first search, level by level, on all cores.
+//!
+//! A state is stored as its serialized values; the 64-bit hash of those bytes
+//! is its fingerprint (like TLC). Workers expand states into a per-worker
+//! scratch arena that is reset after each state, and append new states to
+//! their own output buffer, which becomes part of the next frontier.
+
+const std = @import("std");
+const V = @import("value.zig");
+const ast = @import("ast.zig");
+const E = @import("eval.zig");
+const L = @import("liveness.zig");
+const G = @import("graph.zig");
+const Value = V.Value;
+
+pub const Options = struct {
+    threads: usize,
+    check_deadlock: bool,
+    io: std.Io,
+    stats: bool = false,
+    /// give up (outcome .budget) once a level ends after this many seconds
+    budget_s: ?f64 = null,
+    /// temporal properties to check (builds the state graph while searching)
+    live: ?*const L.Live = null,
+    /// count, per action, the successors generated and the new states found
+    coverage: bool = false,
+};
+
+fn nowNs(io: std.Io) i96 {
+    return std.Io.Timestamp.now(io, .awake).nanoseconds;
+}
+
+pub const Outcome = enum { ok, invariant, deadlock, eval_error, budget, property };
+
+/// Coverage of one action label (see eval.labelName).
+pub const CovRow = struct { label: u32, generated: u64, distinct: u64 };
+
+pub const Result = struct {
+    outcome: Outcome = .ok,
+    generated: u64 = 0,
+    distinct: u64 = 0,
+    depth: u64 = 0,
+    queue_left: u64 = 0,
+    bad_state: ?[]const Value = null,
+    bad_fp: u64 = 0,
+    /// States from an initial state to the bad one (invariant/deadlock), if it could be rebuilt.
+    trace: ?[]const []const Value = null,
+    bad_invariant: []const u8 = "",
+    err_msg: []const u8 = "",
+    err_line: u32 = 0,
+    /// .property: what kind of violation, and where a lasso loops back to
+    prop_kind: L.Kind = .leadsto,
+    /// index into `trace` of the state the cycle returns to (a lasso)
+    back_to: ?usize = null,
+    /// the behaviour ends in a state that stutters forever
+    stutter: bool = false,
+    /// invariant violated by a state outside the model (CONSTRAINT): it was not
+    /// stored, so its trace is the parent's plus this state
+    bad_out: bool = false,
+    bad_parent: u64 = 0,
+    /// per action label, with Options.coverage
+    cov: []const CovRow = &.{},
+    /// the action label of each step of `trace` (index 0, the initial state, is 0)
+    trace_labels: ?[]const u32 = null,
+};
+
+// ------------------------------------------------------------ visited set
+
+pub fn normFp(fp: u64) u64 {
+    return if (fp == 0) 1 else fp;
+}
+
+/// Open-addressing table of fingerprints plus a parallel array of parent
+/// fingerprints (0 for initial states). The parent is written right after the
+/// CAS that claims the slot and only read once the search threads are joined;
+/// keeping it apart keeps the hot probing loop as dense as without parents.
+const Visited = struct {
+    slots: []u64,
+    parents: []u64,
+    count: std.atomic.Value(usize) = .init(0),
+
+    fn init(n: usize) !Visited {
+        const s = try std.heap.page_allocator.alloc(u64, n);
+        const p = try std.heap.page_allocator.alloc(u64, n);
+        @memset(s, 0);
+        return .{ .slots = s, .parents = p };
+    }
+
+    /// TRUE if fp was not there before. `parent` is normalised (or 0).
+    fn insert(v: *Visited, fp0: u64, parent: u64) bool {
+        const fp = normFp(fp0);
+        const mask = v.slots.len - 1;
+        var i: usize = @intCast(fp & mask);
+        while (true) {
+            const cur = @atomicLoad(u64, &v.slots[i], .monotonic);
+            if (cur == fp) return false;
+            if (cur == 0) {
+                if (@cmpxchgStrong(u64, &v.slots[i], 0, fp, .monotonic, .monotonic)) |actual| {
+                    if (actual == fp) return false;
+                } else {
+                    v.parents[i] = parent;
+                    _ = v.count.fetchAdd(1, .monotonic);
+                    return true;
+                }
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// The parent fingerprint of a stored state (0: initial), null if absent.
+    fn parentOf(v: *const Visited, fp0: u64) ?u64 {
+        const fp = normFp(fp0);
+        const mask = v.slots.len - 1;
+        var i: usize = @intCast(fp & mask);
+        while (true) {
+            const cur = v.slots[i];
+            if (cur == fp) return v.parents[i];
+            if (cur == 0) return null;
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn slotOf(v: *const Visited, fp0: u64) ?usize {
+        const fp = normFp(fp0);
+        const mask = v.slots.len - 1;
+        var i: usize = @intCast(fp & mask);
+        while (true) {
+            const cur = v.slots[i];
+            if (cur == fp) return i;
+            if (cur == 0) return null;
+            i = (i + 1) & mask;
+        }
+    }
+
+    /// Doubles the table when more than half of it could be used by the next
+    /// level. Single-threaded, between levels.
+    fn reserve(v: *Visited, extra: usize) !void {
+        while ((v.count.load(.monotonic) + extra) * 2 > v.slots.len) {
+            const old = v.slots;
+            const old_p = v.parents;
+            v.* = try init(old.len * 2);
+            for (old, old_p) |fp, par| if (fp != 0) {
+                _ = v.insert(fp, par);
+            };
+            std.heap.page_allocator.free(old);
+            std.heap.page_allocator.free(old_p);
+        }
+    }
+
+    /// Fingerprints from an initial state to `fp`, oldest first.
+    fn path(v: *const Visited, a: std.mem.Allocator, fp: u64) ![]u64 {
+        var rev: std.ArrayList(u64) = .empty;
+        var cur = normFp(fp);
+        while (true) {
+            try rev.append(a, cur);
+            const par = v.parentOf(cur) orelse return error.BrokenTrace;
+            if (par == 0) break;
+            cur = par;
+            if (rev.items.len > v.slots.len) return error.BrokenTrace;
+        }
+        std.mem.reverse(u64, rev.items);
+        return rev.items;
+    }
+};
+
+// ----------------------------------------------------------------- replay
+
+/// Sink for replaying one step: keeps the first generated state whose
+/// fingerprint is `target`. Fingerprints are computed exactly as in Worker.emit.
+const Replay = struct {
+    target: u64,
+    cur_h: []const u64,
+    keep: std.mem.Allocator,
+    found: ?[]Value = null,
+    label: u32 = 0,
+
+    fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
+        const r: *Replay = @ptrCast(@alignCast(ctx));
+        if (r.found != null) return;
+        var fp: u64 = fp_seed;
+        for (c.next, 0..) |nv, i| {
+            const v = nv orelse return error.EvalFailed;
+            const h = if (!c.init_mode and c.same[i]) r.cur_h[i] else V.hash(var_seed, v);
+            fp = V.mix(fp, h);
+        }
+        if (normFp(fp) != r.target) return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.heap.page_allocator);
+        for (c.next) |nv| try V.serialize(&buf, std.heap.page_allocator, nv.?);
+        var rd = V.Reader{ .b = buf.items };
+        const out = try r.keep.alloc(Value, c.next.len);
+        for (out) |*v| v.* = try rd.read(r.keep);
+        r.found = out;
+        r.label = c.cov_label;
+    }
+};
+
+/// Rebuilds the states whose (normalised) fingerprints are `fps`: fps[0] must be
+/// an initial state and every next one a successor of the previous. Used by the
+/// counterexample trace; reusable for any path of fingerprints.
+pub fn replay(p: *const E.Program, fps: []const u64, a: std.mem.Allocator) ![]const []const Value {
+    return replayL(p, fps, a, null);
+}
+
+/// replay, also naming the action of each step (labels[k] for state k).
+pub fn replayL(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32) ![]const []const Value {
+    const pa = std.heap.page_allocator;
+    const nvars = p.m.variables.len;
+    const states = try a.alloc([]const Value, fps.len);
+    const labs = try a.alloc(u32, fps.len);
+    @memset(labs, 0);
+    const root = E.coverageRoot(p);
+    var arena = std.heap.ArenaAllocator.init(pa);
+    defer arena.deinit();
+    const trail = try pa.alloc(u32, nvars + 1);
+    defer pa.free(trail);
+    const same = try pa.alloc(bool, nvars);
+    defer pa.free(same);
+    const cur_h = try pa.alloc(u64, nvars);
+    defer pa.free(cur_h);
+    for (fps, 0..) |fp, k| {
+        _ = arena.reset(.retain_capacity);
+        const sa = arena.allocator();
+        const next = try sa.alloc(?Value, nvars);
+        @memset(next, null);
+        var sink = Replay{ .target = normFp(fp), .cur_h = cur_h, .keep = a };
+        if (k == 0) {
+            var c = E.Ctx{ .p = p, .a = sa, .next = next, .init_mode = true, .trail = trail, .same = same };
+            try c.act(p.init, null, null, .{ .ctx = &sink, .emit = Replay.emit });
+        } else {
+            const cur = states[k - 1];
+            for (cur, cur_h) |v, *h| h.* = V.hash(var_seed, v);
+            var c = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .cov_on = true, .cov_root = root };
+            try c.act(p.next, null, null, .{ .ctx = &sink, .emit = Replay.emit });
+        }
+        states[k] = sink.found orelse return error.BrokenTrace;
+        labs[k] = sink.label;
+    }
+    if (labels) |l| l.* = labs;
+    return states;
+}
+
+// ---------------------------------------------------------------- workers
+
+const Shared = struct {
+    p: *const E.Program,
+    visited: *Visited,
+    frontier: []const []const u8,
+    cursor: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    opts: Options,
+    nvars: usize,
+    // first failure wins
+    fail_lock: std.atomic.Value(bool) = .init(false),
+    result: *Result,
+    live: ?*const L.Live = null,
+    act_lock: std.atomic.Value(bool) = .init(false),
+    act_viol: ?ActViol = null,
+    /// level of the states being expanded (TLCGet("level"); initial states: 1)
+    level: u32 = 0,
+    constrained: bool = false,
+    cov_on: bool = false,
+    cov_root: ?*ast.Def = null,
+};
+
+const ActViol = struct { from: u64, to: u64, act: u32 };
+
+const fp_seed: u64 = 0x5eed_7a1a;
+const var_seed: u64 = 0x7a1a_5eed;
+
+/// v' = v for a subscript that is not all the variables.
+fn subUnchanged(c: *E.Ctx, sub: *ast.Node, env: E.Env) !bool {
+    const before = try c.eval(sub, env);
+    const saved = c.primed;
+    c.primed = true;
+    defer c.primed = saved;
+    return V.eql(before, try c.eval(sub, env));
+}
+
+/// Sink for one fairness action enumerated from the state being expanded:
+/// <<A>>_v steps mark their edge and make A enabled.
+const FairSink = struct {
+    w: *Worker,
+    f: *const L.Fair,
+    bit: u64,
+    enabled: *u64,
+
+    fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
+        const fs: *FairSink = @ptrCast(@alignCast(ctx));
+        const w = fs.w;
+        var fp: u64 = fp_seed;
+        for (c.next, 0..) |nv, i| {
+            const v = nv orelse {
+                c.err_msg = std.fmt.allocPrint(c.a, "fairness action does not assign variable '{s}'", .{c.p.var_names[i]}) catch "";
+                return error.EvalFailed;
+            };
+            const h = if (c.same[i]) w.cur_h[i] else V.hash(var_seed, v);
+            fp = V.mix(fp, h);
+        }
+        fp = normFp(fp);
+        if (fs.f.all_vars) {
+            if (fp == w.cur_fp) return;
+        } else if (try subUnchanged(c, fs.f.sub, fs.f.env)) return;
+        fs.enabled.* |= fs.bit;
+        // binary search among the sorted Next successors
+        var lo: usize = 0;
+        var hi: usize = w.succ.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const x = w.succ.items[mid];
+            if (x == fp) {
+                w.masks.items[mid] |= fs.bit;
+                return;
+            }
+            if (x < fp) lo = mid + 1 else hi = mid;
+        }
+    }
+};
+
+const Worker = struct {
+    sh: *Shared,
+    cur_h: []u64 = &.{}, // per-variable hashes of the state being expanded
+    cur_fp: u64 = 0, // its fingerprint (0 while generating initial states)
+    trail: []u32 = &.{},
+    same: []bool = &.{},
+    arena: std.heap.ArenaAllocator,
+    out: std.ArrayList(u8) = .empty, // next-level states: u32 length + bytes
+    offsets: std.ArrayList(usize) = .empty,
+    tmp: std.ArrayList(u8) = .empty,
+    generated: u64 = 0,
+    successors: u64 = 0, // for the current state (deadlock check)
+    err: ?anyerror = null,
+    // liveness graph: per state [fp, enabled, preds.., n, (succ fp, mask)*n]
+    rec: std.ArrayList(u64) = .empty,
+    succ: std.ArrayList(u64) = .empty,
+    masks: std.ArrayList(u64) = .empty,
+    pbits: []u64 = &.{},
+    cov: std.AutoHashMapUnmanaged(u32, [2]u64) = .empty,
+    cur_label: u32 = 0,
+
+    fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
+        const w: *Worker = @ptrCast(@alignCast(ctx));
+        w.generated += 1;
+        w.successors += 1;
+        const vals = try c.a.alloc(Value, c.next.len);
+        var fp: u64 = fp_seed;
+        for (c.next, vals, 0..) |nv, *v, i| {
+            v.* = nv orelse {
+                c.err_msg = std.fmt.allocPrint(c.a, "successor state does not assign variable '{s}'", .{c.p.var_names[i]}) catch "";
+                return error.EvalFailed;
+            };
+            const h = if (!c.init_mode and c.same[i]) w.cur_h[i] else V.hash(var_seed, v.*);
+            fp = V.mix(fp, h);
+        }
+        if (w.sh.live) |lv| if (!c.init_mode) {
+            try w.succ.append(std.heap.page_allocator, normFp(fp));
+            if (lv.acts.len > 0) try w.checkActs(c, lv, fp);
+        };
+        if (w.sh.cov_on) try w.covAdd(if (c.init_mode) E.init_label else c.cov_label, 0);
+        if (w.sh.constrained) return w.emitConstrained(c, vals, fp);
+        try w.admit(vals, fp, c.a);
+    }
+
+    fn covAdd(w: *Worker, label: u32, which: usize) !void {
+        w.cur_label = label;
+        const g = try w.cov.getOrPut(std.heap.page_allocator, label);
+        if (!g.found_existing) g.value_ptr.* = .{ 0, 0 };
+        g.value_ptr[which] += 1;
+    }
+
+    /// CONSTRAINT / ACTION_CONSTRAINT (TLC): a successor outside the model is
+    /// not stored and so never expanded; invariants are still checked on it.
+    /// Counted as generated either way.
+    fn emitConstrained(w: *Worker, c: *E.Ctx, vals: []const Value, fp: u64) !void {
+        const sh = w.sh;
+        var in_model = true;
+        if (!c.init_mode) for (sh.p.action_constraints) |n| {
+            const ok = c.evalBool(n, null) catch |e| {
+                w.failEval(c);
+                return e;
+            };
+            if (!ok) {
+                in_model = false;
+                break;
+            }
+        };
+        if (in_model and sh.p.constraints.len > 0) {
+            var ic = E.Ctx{ .p = sh.p, .a = c.a, .cur = vals, .next = &.{}, .level = sh.level + 1 };
+            for (sh.p.constraints) |n| {
+                const ok = ic.evalBool(n, null) catch |e| {
+                    w.failEval(&ic);
+                    return e;
+                };
+                if (!ok) {
+                    in_model = false;
+                    break;
+                }
+            }
+        }
+        if (in_model) return w.admit(vals, fp, c.a);
+        _ = try w.checkInv(vals, fp, c.a, true);
+    }
+
+    /// [][A]_v properties: every step must satisfy A or leave v alone.
+    fn checkActs(w: *Worker, c: *E.Ctx, lv: *const L.Live, fp: u64) !void {
+        for (lv.acts, 0..) |ap, k| {
+            if (ap.all_vars) {
+                if (normFp(fp) == w.cur_fp) continue;
+            } else if (try subUnchanged(c, ap.sub, ap.env)) continue;
+            if (try c.evalBool(ap.a, ap.env)) continue;
+            if (!w.sh.act_lock.swap(true, .acq_rel)) w.sh.act_viol = .{ .from = w.cur_fp, .to = normFp(fp), .act = @intCast(k) };
+        }
+    }
+
+    /// Keeps a complete state if its fingerprint is new.
+    fn admit(w: *Worker, vals: []const Value, fp: u64, scratch: std.mem.Allocator) !void {
+        if (!w.sh.visited.insert(fp, w.cur_fp)) return;
+        if (w.sh.cov_on) try w.covAdd(w.cur_label, 1);
+        w.tmp.clearRetainingCapacity();
+        for (vals) |v| try V.serialize(&w.tmp, std.heap.page_allocator, v);
+        if (try w.checkInv(vals, fp, scratch, false)) return;
+        try w.offsets.append(std.heap.page_allocator, w.out.items.len);
+        try w.out.appendSlice(std.heap.page_allocator, w.tmp.items);
+    }
+
+    /// The invariants (and the state predicates of PROPERTIES that are
+    /// invariants) on a state; TRUE, with the failure recorded, if one is violated.
+    fn checkInv(w: *Worker, vals: []const Value, fp: u64, scratch: std.mem.Allocator, out: bool) !bool {
+        var ic = E.Ctx{ .p = w.sh.p, .a = scratch, .cur = vals, .next = &.{}, .level = w.sh.level + 1 };
+        for (w.sh.p.invariants, w.sh.p.invariant_names) |inv, name| {
+            const ok = ic.evalBool(inv, null) catch |e| {
+                w.failEval(&ic);
+                return e;
+            };
+            if (!ok) {
+                w.fail(.invariant, vals, name, fp, out);
+                return true;
+            }
+        }
+        if (w.sh.live) |lv| for (lv.invs) |pi| {
+            const pr = lv.props[pi];
+            const pd = lv.preds[pr.p];
+            const ok = ic.evalBool(pd.node, pd.env) catch |e| {
+                w.failEval(&ic);
+                return e;
+            };
+            if (!ok) {
+                w.fail(.invariant, vals, pr.name, fp, out);
+                return true;
+            }
+        };
+        return false;
+    }
+
+    fn fail(w: *Worker, what: Outcome, vals: []const Value, name: []const u8, fp: u64, outside: bool) void {
+        if (w.sh.fail_lock.swap(true, .acq_rel)) return;
+        const r = w.sh.result;
+        r.bad_out = outside;
+        r.bad_parent = w.cur_fp;
+        r.outcome = what;
+        r.bad_invariant = name;
+        r.bad_fp = normFp(fp);
+        // copy the state out of the scratch arena
+        var buf: std.ArrayList(u8) = .empty;
+        for (vals) |v| V.serialize(&buf, std.heap.page_allocator, v) catch {};
+        var rd = V.Reader{ .b = buf.items };
+        const out = std.heap.page_allocator.alloc(Value, vals.len) catch return;
+        for (out) |*v| v.* = rd.read(std.heap.page_allocator) catch return;
+        r.bad_state = out;
+        w.sh.stop.store(true, .release);
+    }
+
+    fn failEval(w: *Worker, c: *const E.Ctx) void {
+        if (w.sh.fail_lock.swap(true, .acq_rel)) return;
+        const r = w.sh.result;
+        r.outcome = .eval_error;
+        r.err_msg = std.heap.page_allocator.dupe(u8, c.err_msg) catch "";
+        r.err_line = c.err_line;
+        w.sh.stop.store(true, .release);
+    }
+
+    fn expand(w: *Worker, bytes: []const u8) !void {
+        w.succ.clearRetainingCapacity();
+        _ = w.arena.reset(.retain_capacity);
+        const a = w.arena.allocator();
+        const sh = w.sh;
+        const cur = try a.alloc(Value, sh.nvars);
+        var rd = V.Reader{ .b = bytes };
+        for (cur) |*v| v.* = try rd.read(a);
+        var cfp: u64 = fp_seed;
+        for (cur, w.cur_h) |v, *h| {
+            h.* = V.hash(var_seed, v);
+            cfp = V.mix(cfp, h.*);
+        }
+        w.cur_fp = normFp(cfp);
+        const next = try a.alloc(?Value, sh.nvars);
+        @memset(next, null);
+        var c = E.Ctx{ .p = sh.p, .a = a, .cur = cur, .next = next, .trail = w.trail, .same = w.same, .level = sh.level, .cov_on = sh.cov_on, .cov_root = sh.cov_root };
+        w.successors = 0;
+        c.act(sh.p.next, null, null, .{ .ctx = w, .emit = emit }) catch |e| {
+            w.failEval(&c);
+            return e;
+        };
+        if (sh.opts.check_deadlock and w.successors == 0) w.fail(.deadlock, cur, "", w.cur_fp, false);
+        if (sh.live) |lv| w.record(&c, cur, lv) catch |e| {
+            w.failEval(&c);
+            return e;
+        };
+    }
+
+    /// Liveness: for the state just expanded, its successors, the fairness
+    /// actions that step along each edge or are enabled, and its predicates.
+    fn record(w: *Worker, c: *E.Ctx, cur: []const Value, lv: *const L.Live) !void {
+        const pg = std.heap.page_allocator;
+        const items = w.succ.items;
+        std.mem.sort(u64, items, {}, std.sort.asc(u64));
+        var n: usize = 0;
+        for (items) |x| {
+            if (x == w.cur_fp) continue;
+            if (n > 0 and items[n - 1] == x) continue;
+            items[n] = x;
+            n += 1;
+        }
+        w.succ.items.len = n;
+        try w.masks.resize(pg, n);
+        @memset(w.masks.items, 0);
+        var enabled: u64 = 0;
+        for (lv.fair, 0..) |f, k| {
+            @memset(c.next, null);
+            c.trail_len = 0;
+            var fs = FairSink{ .w = w, .f = &f, .bit = @as(u64, 1) << @intCast(k), .enabled = &enabled };
+            try c.act(f.a, f.env, null, .{ .ctx = &fs, .emit = FairSink.emit });
+        }
+        @memset(w.pbits, 0);
+        var ic = E.Ctx{ .p = w.sh.p, .a = c.a, .cur = cur, .next = &.{} };
+        for (lv.preds, 0..) |pr, i| {
+            if (try ic.evalBool(pr.node, pr.env)) w.pbits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        }
+        try w.rec.append(pg, w.cur_fp);
+        try w.rec.append(pg, enabled);
+        try w.rec.appendSlice(pg, w.pbits);
+        try w.rec.append(pg, n);
+        for (w.succ.items, w.masks.items) |sfp, m| {
+            try w.rec.append(pg, sfp);
+            try w.rec.append(pg, m);
+        }
+    }
+
+    fn run(w: *Worker) void {
+        const sh = w.sh;
+        const chunk = 256;
+        while (!sh.stop.load(.acquire)) {
+            const start = sh.cursor.fetchAdd(chunk, .monotonic);
+            if (start >= sh.frontier.len) break;
+            const end = @min(start + chunk, sh.frontier.len);
+            for (sh.frontier[start..end]) |s| {
+                w.expand(s) catch |e| {
+                    w.err = e;
+                    sh.stop.store(true, .release);
+                    return;
+                };
+                if (sh.stop.load(.acquire)) return;
+            }
+        }
+    }
+};
+
+pub fn run(p: *const E.Program, opts: Options) !Result {
+    var res = Result{};
+    const t_start = nowNs(opts.io);
+    var visited = try Visited.init(1 << 20);
+    const nvars = p.m.variables.len;
+    const pa = std.heap.page_allocator;
+
+    const workers = try pa.alloc(Worker, opts.threads);
+    defer pa.free(workers);
+    var sh = Shared{ .p = p, .visited = &visited, .frontier = &.{}, .opts = opts, .nvars = nvars, .result = &res, .live = opts.live };
+    sh.constrained = p.constraints.len > 0 or p.action_constraints.len > 0;
+    sh.cov_on = opts.coverage;
+    sh.cov_root = E.coverageRoot(p);
+    const npw: usize = if (opts.live) |lv| (lv.preds.len + 63) / 64 else 0;
+    for (workers) |*w| w.* = .{
+        .sh = &sh,
+        .arena = .init(pa),
+        .cur_h = try pa.alloc(u64, nvars),
+        .trail = try pa.alloc(u32, nvars + 1),
+        .same = try pa.alloc(bool, nvars),
+        .pbits = try pa.alloc(u64, npw),
+    };
+
+    // Initial states, on one worker.
+    {
+        const w = &workers[0];
+        const a = w.arena.allocator();
+        const next = try a.alloc(?Value, nvars);
+        @memset(next, null);
+        var c = E.Ctx{ .p = p, .a = a, .next = next, .init_mode = true, .trail = w.trail, .same = w.same, .level = 1 };
+        c.act(p.init, null, null, .{ .ctx = w, .emit = Worker.emit }) catch |e| {
+            if (e == error.EvalFailed) {
+                res.outcome = .eval_error;
+                res.err_msg = c.err_msg;
+                res.err_line = c.err_line;
+                return res;
+            }
+            return e;
+        };
+        res.generated += w.generated;
+        w.generated = 0;
+    }
+
+    var frontier: std.ArrayList([]const u8) = .empty;
+    var prev_bufs: std.ArrayList(std.ArrayList(u8)) = .empty;
+    // Early liveness: when the stored states have doubled since the last time,
+    // look for a violation among the states expanded so far (see liveCheck).
+    var next_live_check: usize = 20000;
+    while (true) {
+        // Collect the states the last step produced.
+        frontier.clearRetainingCapacity();
+        for (prev_bufs.items) |*b| b.deinit(pa);
+        prev_bufs.clearRetainingCapacity();
+        for (workers) |*w| {
+            for (w.offsets.items, 0..) |off, i| {
+                const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
+                try frontier.append(pa, w.out.items[off..end]);
+            }
+            try prev_bufs.append(pa, w.out);
+            w.out = .empty;
+            w.offsets.clearRetainingCapacity();
+        }
+        res.distinct += frontier.items.len;
+        if (frontier.items.len > 0) res.depth += 1;
+        if (res.outcome != .ok or frontier.items.len == 0) {
+            res.queue_left = frontier.items.len;
+            break;
+        }
+        if (opts.budget_s) |b| if (@as(f64, @floatFromInt(nowNs(opts.io) - t_start)) / 1e9 > b) {
+            res.outcome = .budget;
+            res.queue_left = frontier.items.len;
+            break;
+        };
+
+        const t_res0 = nowNs(opts.io);
+        try visited.reserve(frontier.items.len * 16);
+        const t_res1 = nowNs(opts.io);
+        var fbytes: usize = 0;
+        for (prev_bufs.items) |b| fbytes += b.items.len;
+        const gen_before = res.generated;
+        sh.frontier = frontier.items;
+        sh.level = @intCast(res.depth);
+        sh.cursor.store(0, .monotonic);
+        if (opts.threads == 1) {
+            workers[0].run();
+        } else {
+            const ts = try pa.alloc(std.Thread, opts.threads);
+            defer pa.free(ts);
+            for (ts, workers) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+            for (ts) |t| t.join();
+        }
+        for (workers) |*w| {
+            res.generated += w.generated;
+            w.generated = 0;
+            if (w.err) |e| {
+                if (res.outcome == .ok) return e;
+            }
+        }
+        if (opts.stats) {
+            const t_end = nowNs(opts.io);
+            std.debug.print("level {d:>3}: frontier {d:>10} ({d:>6} MiB, {d:>4} B/state)  generated {d:>11}  expand {d:>7.2} s  resize {d:>6.2} s  visited {d:>10}/{d} slots ({d} MiB)\n", .{
+                res.depth,                                          frontier.items.len,
+                fbytes >> 20,                                       if (frontier.items.len > 0) fbytes / frontier.items.len else 0,
+                res.generated - gen_before,                         @as(f64, @floatFromInt(t_end - t_res1)) / 1e9,
+                @as(f64, @floatFromInt(t_res1 - t_res0)) / 1e9,     visited.count.load(.monotonic),
+                visited.slots.len,                                  (visited.slots.len * 16) >> 20,
+            });
+        }
+        if (res.outcome != .ok) {
+            // count what this level added before stopping
+            for (workers) |*w| res.distinct += w.offsets.items.len;
+            break;
+        }
+        if (opts.live) |lv| {
+            // a [][A]_v violation seen while expanding is a real one: stop now
+            // (liveCheck reports it)
+            const stored = visited.count.load(.monotonic);
+            const early = sh.act_viol != null or stored >= next_live_check;
+            if (early) {
+                next_live_check = stored * 2;
+                const hit = liveCheck(p, lv, &visited, &sh, workers, npw, &res, true) catch |e| switch (e) {
+                    error.OutOfMemory => return e,
+                    else => false, // the final check will report real trouble
+                };
+                if (hit) {
+                    for (workers) |*w| res.distinct += w.offsets.items.len;
+                    break;
+                }
+            }
+        }
+    }
+    if (res.outcome == .budget) {
+        // the caller may carry on (compile and run): give the memory back
+        pa.free(visited.slots);
+        pa.free(visited.parents);
+        for (prev_bufs.items) |*b| b.deinit(pa);
+        return res;
+    }
+    if (opts.coverage) {
+        var rows: std.ArrayList(CovRow) = .empty;
+        for (workers) |*w| {
+            var it = w.cov.iterator();
+            while (it.next()) |kv| {
+                const row = for (rows.items) |*x| {
+                    if (x.label == kv.key_ptr.*) break x;
+                } else blk: {
+                    try rows.append(pa, .{ .label = kv.key_ptr.*, .generated = 0, .distinct = 0 });
+                    break :blk &rows.items[rows.items.len - 1];
+                };
+                row.generated += kv.value_ptr[0];
+                row.distinct += kv.value_ptr[1];
+            }
+        }
+        res.cov = rows.items;
+    }
+    if (res.outcome == .invariant or res.outcome == .deadlock) {
+        // Rebuild the counterexample: parent fingerprints back to an initial
+        // state, then replay forwards.
+        var labs: []u32 = &.{};
+        if (res.bad_out) {
+            // outside the model: not stored; the trace is the parent's, then this state
+            if (res.bad_parent == 0) {
+                const one = pa.alloc([]const Value, 1) catch null;
+                if (one) |o| {
+                    o[0] = res.bad_state.?;
+                    res.trace = o;
+                }
+            } else if (visited.path(pa, res.bad_parent)) |fps| {
+                const all = try pa.alloc(u64, fps.len + 1);
+                @memcpy(all[0..fps.len], fps);
+                all[fps.len] = normFp(res.bad_fp);
+                res.trace = replayL(p, all, pa, &labs) catch null;
+                if (res.trace != null) res.trace_labels = labs;
+            } else |_| {}
+        } else if (visited.path(pa, res.bad_fp)) |fps| {
+            res.trace = replayL(p, fps, pa, &labs) catch null;
+            if (res.trace != null) res.trace_labels = labs;
+        } else |_| {}
+    }
+    if (opts.live) |lv| if (res.outcome == .ok) {
+        _ = liveCheck(p, lv, &visited, &sh, workers, npw, &res, false) catch |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => {
+                res.outcome = .eval_error;
+                res.err_msg = @errorName(e);
+            },
+        };
+    };
+    return res;
+}
+
+// --------------------------------------------------------------- liveness
+
+/// Builds the state graph from the workers' records and checks the properties.
+/// With `partial` (in the middle of the search), only the states expanded so
+/// far are used, nothing is freed, and TRUE means a violation was found and
+/// put in `res`; with a full graph the result is always TRUE or the property holds.
+fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Shared, workers: []Worker, npw: usize, res: *Result, partial: bool) !bool {
+    const pa = std.heap.page_allocator;
+    // [][A]_v violations were seen while searching
+    if (sh.act_viol) |av| {
+        const fps = try visited.path(pa, av.from);
+        const all = try pa.alloc(u64, fps.len + 1);
+        @memcpy(all[0..fps.len], fps);
+        all[fps.len] = av.to;
+        res.trace = try replay(p, all, pa);
+        res.outcome = .property;
+        res.prop_kind = .action_box;
+        res.bad_invariant = for (lv.props) |pr| {
+            if (pr.kind == .action_box and pr.act == av.act) break pr.name;
+        } else "";
+        return true;
+    }
+    const n: usize = visited.count.load(.monotonic);
+    const bufs = try pa.alloc([]const u64, workers.len);
+    defer pa.free(bufs);
+    for (bufs, workers) |*x, *w| x.* = w.rec.items;
+    var built = G.build(visited.slots, visited.parents, n, bufs, npw) catch |e| {
+        if (partial and e == error.BrokenGraph) return false;
+        return e;
+    };
+    defer if (partial) built.free();
+    const g = &built.g;
+    if (!partial) for (workers) |*w| {
+        w.rec.deinit(pa);
+        w.rec = .empty;
+    };
+
+    const strong = try pa.alloc(bool, lv.fair.len);
+    defer pa.free(strong);
+    for (lv.fair, strong) |f, *x| x.* = f.strong;
+    const verdict = try G.analyze(g, strong, lv.props, if (partial) built.expanded else null);
+    switch (verdict) {
+        .ok => return false,
+        .bad => |b| {
+            const fps = try visited.path(pa, g.fps[b.node]);
+            res.trace = try replay(p, fps, pa);
+            res.outcome = .property;
+            res.prop_kind = lv.props[b.prop].kind;
+            res.bad_invariant = lv.props[b.prop].name;
+        },
+        .lasso => |x| {
+            const base = try visited.path(pa, g.fps[x.l.via[0]]);
+            var all: std.ArrayList(u64) = .empty;
+            try all.appendSlice(pa, base);
+            for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
+            for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
+            res.trace = try replay(p, all.items, pa);
+            res.outcome = .property;
+            res.prop_kind = lv.props[x.prop].kind;
+            res.bad_invariant = lv.props[x.prop].name;
+            res.stutter = x.l.stutter;
+            if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
+        },
+    }
+    return true;
+}

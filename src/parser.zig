@@ -1,0 +1,590 @@
+//! Recursive-descent / Pratt parser for the TLA+ subset in use.
+//!
+//! Junction lists: a bulleted /\ or \/ at column c makes every token at
+//! column <= c end the current item (except the next bullet of the same kind
+//! at exactly column c, which starts the next item). This is done with a
+//! column limit that peek() honours by reporting such tokens as `eof`.
+
+const std = @import("std");
+const lx = @import("lexer.zig");
+const ast = @import("ast.zig");
+const Node = ast.Node;
+const Tag = lx.Tag;
+
+pub const Error = error{ ParseError, OutOfMemory };
+
+pub const Parser = struct {
+    a: std.mem.Allocator,
+    toks: []const lx.Token,
+    pos: usize = 0,
+    limit: u32 = 0,
+    err_msg: []const u8 = "",
+    err_tok: lx.Token = undefined,
+
+    const eof_tok = lx.Token{ .tag = .eof, .text = "", .line = 0, .col = 0 };
+
+    fn raw(p: *Parser) lx.Token {
+        return p.toks[p.pos];
+    }
+
+    fn rawAt(p: *Parser, off: usize) lx.Token {
+        const i = @min(p.pos + off, p.toks.len - 1);
+        return p.toks[i];
+    }
+
+    fn peek(p: *Parser) lx.Token {
+        const t = p.toks[p.pos];
+        if (t.col <= p.limit) return eof_tok;
+        return t;
+    }
+
+    fn peekTag(p: *Parser) Tag {
+        return p.peek().tag;
+    }
+
+    fn advance(p: *Parser) lx.Token {
+        const t = p.toks[p.pos];
+        if (p.pos < p.toks.len - 1) p.pos += 1;
+        return t;
+    }
+
+    fn fail(p: *Parser, msg: []const u8) Error {
+        p.err_msg = msg;
+        p.err_tok = p.toks[p.pos];
+        return error.ParseError;
+    }
+
+    fn expect(p: *Parser, tag: Tag, msg: []const u8) Error!lx.Token {
+        if (p.peekTag() != tag) return p.fail(msg);
+        return p.advance();
+    }
+
+    fn accept(p: *Parser, tag: Tag) bool {
+        if (p.peekTag() == tag) {
+            _ = p.advance();
+            return true;
+        }
+        return false;
+    }
+
+    fn node(p: *Parser, line: u32, data: Node.Data) Error!*Node {
+        const n = try p.a.create(Node);
+        n.* = .{ .line = line, .data = data };
+        return n;
+    }
+
+    // ------------------------------------------------------------------ module
+
+    pub fn parseModule(p: *Parser) Error!ast.Module {
+        _ = try p.expect(.sep, "expected ---- MODULE");
+        _ = try p.expect(.kw_module, "expected MODULE");
+        const name = (try p.expect(.ident, "expected module name")).text;
+        _ = try p.expect(.sep, "expected ---- after module name");
+
+        var extends: std.ArrayList([]const u8) = .empty;
+        var consts: std.ArrayList([]const u8) = .empty;
+        var vars: std.ArrayList([]const u8) = .empty;
+        var defs: std.ArrayList(*ast.Def) = .empty;
+        var assumes: std.ArrayList(ast.Assume) = .empty;
+
+        while (true) {
+            const t = p.raw();
+            switch (t.tag) {
+                .eof, .end_module => break,
+                .sep => _ = p.advance(),
+                .kw_extends => {
+                    _ = p.advance();
+                    try p.identList(&extends);
+                },
+                .kw_constant => {
+                    _ = p.advance();
+                    try p.identList(&consts);
+                },
+                .kw_variable => {
+                    _ = p.advance();
+                    try p.identList(&vars);
+                },
+                .kw_assume => {
+                    _ = p.advance();
+                    var aname: ?[]const u8 = null;
+                    if (p.raw().tag == .ident and p.rawAt(1).tag == .def_eq) {
+                        aname = p.raw().text;
+                        _ = p.advance();
+                        _ = p.advance();
+                    }
+                    const first = p.raw();
+                    const e = try p.parseExpr(0);
+                    const last = p.toks[p.pos - 1];
+                    try assumes.append(p.a, .{ .node = e, .name = aname, .l1 = first.line, .c1 = first.col, .l2 = last.line, .c2 = last.col + @as(u32, @intCast(last.text.len)) - 1 });
+                },
+                .ident => try defs.append(p.a, try p.parseDef()),
+                else => return p.fail("expected a definition"),
+            }
+        }
+        return .{
+            .name = name,
+            .assumes = try assumes.toOwnedSlice(p.a),
+            .extends = try extends.toOwnedSlice(p.a),
+            .constants = try consts.toOwnedSlice(p.a),
+            .variables = try vars.toOwnedSlice(p.a),
+            .defs = try defs.toOwnedSlice(p.a),
+        };
+    }
+
+    fn identList(p: *Parser, out: *std.ArrayList([]const u8)) Error!void {
+        while (true) {
+            const t = try p.expect(.ident, "expected identifier");
+            try out.append(p.a, t.text);
+            if (!p.accept(.comma)) break;
+        }
+    }
+
+    fn parseDef(p: *Parser) Error!*ast.Def {
+        const name_tok = try p.expect(.ident, "expected definition name");
+        var params: std.ArrayList([]const u8) = .empty;
+        if (p.accept(.lparen)) {
+            while (true) {
+                try params.append(p.a, (try p.expect(.ident, "expected parameter")).text);
+                if (!p.accept(.comma)) break;
+            }
+            _ = try p.expect(.rparen, "expected )");
+        }
+        var fn_binds: ?[]ast.Bind = null;
+        if (params.items.len == 0 and p.accept(.lbrack)) {
+            fn_binds = try p.parseBinds();
+            _ = try p.expect(.rbrack, "expected ]");
+        }
+        _ = try p.expect(.def_eq, "expected ==");
+        const body = try p.parseExpr(0);
+        const d = try p.a.create(ast.Def);
+        d.* = .{ .name = name_tok.text, .params = try params.toOwnedSlice(p.a), .body = body, .line = name_tok.line, .fn_binds = fn_binds };
+        return d;
+    }
+
+    // ------------------------------------------------------------- expressions
+
+    const Infix = struct { bp: u8, right: bool = false, op: union(enum) { bin: ast.Binop, land, lor, cross } };
+
+    fn infixOf(tag: Tag) ?Infix {
+        return switch (tag) {
+            .implies => .{ .bp = 1, .right = true, .op = .{ .bin = .implies } },
+            .equiv => .{ .bp = 2, .op = .{ .bin = .equiv } },
+            .leadsto => .{ .bp = 2, .op = .{ .bin = .leadsto } },
+            .land => .{ .bp = 3, .op = .land },
+            .lor => .{ .bp = 3, .op = .lor },
+            .eq => .{ .bp = 5, .op = .{ .bin = .eq } },
+            .neq => .{ .bp = 5, .op = .{ .bin = .neq } },
+            .lt => .{ .bp = 5, .op = .{ .bin = .lt } },
+            .gt => .{ .bp = 5, .op = .{ .bin = .gt } },
+            .le => .{ .bp = 5, .op = .{ .bin = .le } },
+            .ge => .{ .bp = 5, .op = .{ .bin = .ge } },
+            .in => .{ .bp = 5, .op = .{ .bin = .in } },
+            .notin => .{ .bp = 5, .op = .{ .bin = .notin } },
+            .subseteq => .{ .bp = 5, .op = .{ .bin = .subseteq } },
+            .cup => .{ .bp = 8, .op = .{ .bin = .cup } },
+            .cap => .{ .bp = 8, .op = .{ .bin = .cap } },
+            .setminus => .{ .bp = 8, .op = .{ .bin = .setminus } },
+            .dotdot => .{ .bp = 9, .op = .{ .bin = .dotdot } },
+            .at_at => .{ .bp = 6, .op = .{ .bin = .fn_merge } },
+            .colon_gt => .{ .bp = 7, .op = .{ .bin = .fn_single } },
+            .plus => .{ .bp = 10, .op = .{ .bin = .plus } },
+            .minus => .{ .bp = 10, .op = .{ .bin = .minus } },
+            .times => .{ .bp = 10, .op = .cross },
+            .star => .{ .bp = 13, .op = .{ .bin = .times } },
+            .div => .{ .bp = 13, .op = .{ .bin = .div } },
+            .percent => .{ .bp = 13, .op = .{ .bin = .mod } },
+            else => null,
+        };
+    }
+
+    pub fn parseExpr(p: *Parser, min_bp: u8) Error!*Node {
+        var lhs = try p.parsePrefix();
+        while (true) {
+            const t = p.peek();
+            switch (t.tag) {
+                .prime => {
+                    _ = p.advance();
+                    lhs = try p.node(t.line, .{ .prime = lhs });
+                    continue;
+                },
+                .lbrack => {
+                    // function application binds tightest
+                    _ = p.advance();
+                    var args: std.ArrayList(*Node) = .empty;
+                    while (true) {
+                        try args.append(p.a, try p.parseExpr(0));
+                        if (!p.accept(.comma)) break;
+                    }
+                    _ = try p.expect(.rbrack, "expected ]");
+                    lhs = try p.node(t.line, .{ .apply = .{ .f = lhs, .args = try args.toOwnedSlice(p.a) } });
+                    continue;
+                },
+                .dot => {
+                    _ = p.advance();
+                    const f = try p.expect(.ident, "expected field name");
+                    lhs = try p.node(t.line, .{ .dot = .{ .e = lhs, .field = f.text } });
+                    continue;
+                },
+                else => {},
+            }
+            const inf = infixOf(t.tag) orelse break;
+            if (inf.bp < min_bp) break;
+            _ = p.advance();
+            const rhs = try p.parseExpr(if (inf.right) inf.bp else inf.bp + 1);
+            switch (inf.op) {
+                .bin => |b| lhs = try p.node(t.line, .{ .binop = .{ .op = b, .l = lhs, .r = rhs } }),
+                .cross => {
+                    var items: std.ArrayList(*Node) = .empty;
+                    if (lhs.data == .product and !lhs.paren) try items.appendSlice(p.a, lhs.data.product) else try items.append(p.a, lhs);
+                    try items.append(p.a, rhs);
+                    lhs = try p.node(t.line, .{ .product = try items.toOwnedSlice(p.a) });
+                },
+                .land, .lor => {
+                    // flatten chains into one list
+                    const is_and = inf.op == .land;
+                    var items: std.ArrayList(*Node) = .empty;
+                    const same = if (is_and) lhs.data == .conj else lhs.data == .disj;
+                    if (same) try items.appendSlice(p.a, if (is_and) lhs.data.conj else lhs.data.disj) else try items.append(p.a, lhs);
+                    try items.append(p.a, rhs);
+                    const list = try items.toOwnedSlice(p.a);
+                    lhs = try p.node(t.line, if (is_and) .{ .conj = list } else .{ .disj = list });
+                },
+            }
+        }
+        return lhs;
+    }
+
+    fn junctionList(p: *Parser, tag: Tag) Error!*Node {
+        const first = p.peek();
+        const col = first.col;
+        const saved = p.limit;
+        defer p.limit = saved;
+        var items: std.ArrayList(*Node) = .empty;
+        while (true) {
+            const t = p.raw();
+            if (t.tag != tag or t.col != col) break;
+            _ = p.advance();
+            p.limit = col;
+            try items.append(p.a, try p.parseExpr(0));
+            p.limit = saved;
+        }
+        const list = try items.toOwnedSlice(p.a);
+        if (list.len == 1) return list[0];
+        return p.node(first.line, if (tag == .land) .{ .conj = list } else .{ .disj = list });
+    }
+
+    fn parseBinds(p: *Parser) Error![]ast.Bind {
+        var binds: std.ArrayList(ast.Bind) = .empty;
+        while (true) {
+            var names: std.ArrayList([]const u8) = .empty;
+            while (true) {
+                try names.append(p.a, (try p.expect(.ident, "expected bound variable")).text);
+                if (!p.accept(.comma)) break;
+            }
+            _ = try p.expect(.in, "expected \\in");
+            const set = try p.parseExpr(6); // stop before , and :
+            try binds.append(p.a, .{ .names = try names.toOwnedSlice(p.a), .set = set });
+            if (!p.accept(.comma)) break;
+        }
+        return binds.toOwnedSlice(p.a);
+    }
+
+    fn parseArgs(p: *Parser) Error![]*Node {
+        var args: std.ArrayList(*Node) = .empty;
+        _ = try p.expect(.lparen, "expected (");
+        if (!p.accept(.rparen)) {
+            while (true) {
+                try args.append(p.a, try p.parseExpr(0));
+                if (!p.accept(.comma)) break;
+            }
+            _ = try p.expect(.rparen, "expected )");
+        }
+        return args.toOwnedSlice(p.a);
+    }
+
+    fn parsePrefix(p: *Parser) Error!*Node {
+        const t = p.peek();
+        switch (t.tag) {
+            .land, .lor => return p.junctionList(t.tag),
+            .number => {
+                _ = p.advance();
+                const v = std.fmt.parseInt(i64, t.text, 10) catch return p.fail("bad number");
+                return p.node(t.line, .{ .num = v });
+            },
+            .string => {
+                _ = p.advance();
+                return p.node(t.line, .{ .str = .{ .text = t.text[1 .. t.text.len - 1] } });
+            },
+            .kw_true, .kw_false => {
+                _ = p.advance();
+                return p.node(t.line, .{ .boolean = t.tag == .kw_true });
+            },
+            .kw_boolean => {
+                _ = p.advance();
+                return p.node(t.line, .boolean_set);
+            },
+            .at => {
+                _ = p.advance();
+                return p.node(t.line, .at);
+            },
+            .ident => {
+                _ = p.advance();
+                const is_wf = std.mem.startsWith(u8, t.text, "WF_");
+                const is_sf = std.mem.startsWith(u8, t.text, "SF_");
+                if (is_wf or is_sf) {
+                    // WF_vars(A): the subscript is the rest of the identifier
+                    const sub = try p.node(t.line, .{ .ident = .{ .name = t.text[3..] } });
+                    const args = try p.parseArgs();
+                    if (args.len != 1) return p.fail("WF_/SF_ takes one action");
+                    return p.node(t.line, .{ .fairness = .{ .strong = is_sf, .sub = sub, .a = args[0] } });
+                }
+                if (p.peekTag() == .lparen) {
+                    const args = try p.parseArgs();
+                    return p.node(t.line, .{ .app = .{ .name = t.text, .args = args } });
+                }
+                return p.node(t.line, .{ .ident = .{ .name = t.text } });
+            },
+            .lparen => {
+                _ = p.advance();
+                const saved = p.limit;
+                p.limit = 0; // parentheses reset junction alignment
+                const e = try p.parseExpr(0);
+                p.limit = saved;
+                _ = try p.expect(.rparen, "expected )");
+                e.paren = true;
+                return e;
+            },
+            .lnot => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .lnot, .e = try p.parseExpr(4) } });
+            },
+            .minus => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .neg, .e = try p.parseExpr(12) } });
+            },
+            .kw_unchanged => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .unchanged, .e = try p.parseExpr(15) } });
+            },
+            .box => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .box, .e = try p.parseExpr(4) } });
+            },
+            .diamond => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .diamond, .e = try p.parseExpr(4) } });
+            },
+            .kw_enabled => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .enabled, .e = try p.parseExpr(4) } });
+            },
+            .kw_subset => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .subset, .e = try p.parseExpr(8) } });
+            },
+            .kw_union => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .union_, .e = try p.parseExpr(8) } });
+            },
+            .kw_domain => {
+                _ = p.advance();
+                return p.node(t.line, .{ .unop = .{ .op = .domain, .e = try p.parseExpr(9) } });
+            },
+            .kw_if => {
+                _ = p.advance();
+                const c = try p.parseExpr(0);
+                _ = try p.expect(.kw_then, "expected THEN");
+                const th = try p.parseExpr(0);
+                _ = try p.expect(.kw_else, "expected ELSE");
+                const el = try p.parseExpr(0);
+                return p.node(t.line, .{ .if_ = .{ .c = c, .t = th, .e = el } });
+            },
+            .kw_case => {
+                _ = p.advance();
+                var arms: std.ArrayList(ast.Arm) = .empty;
+                var other: ?*Node = null;
+                while (true) {
+                    if (p.accept(.kw_other)) {
+                        _ = try p.expect(.arrow, "expected ->");
+                        other = try p.parseExpr(0);
+                        break;
+                    }
+                    const c = try p.parseExpr(0);
+                    _ = try p.expect(.arrow, "expected ->");
+                    const v = try p.parseExpr(0);
+                    try arms.append(p.a, .{ .cond = c, .val = v });
+                    if (!p.accept(.box)) break;
+                }
+                return p.node(t.line, .{ .case_ = .{ .arms = try arms.toOwnedSlice(p.a), .other = other } });
+            },
+            .kw_let => {
+                _ = p.advance();
+                var defs: std.ArrayList(*ast.Def) = .empty;
+                while (p.peekTag() == .ident) try defs.append(p.a, try p.parseDef());
+                _ = try p.expect(.kw_in, "expected IN");
+                const body = try p.parseExpr(0);
+                return p.node(t.line, .{ .let = .{ .defs = try defs.toOwnedSlice(p.a), .body = body } });
+            },
+            .kw_choose => {
+                _ = p.advance();
+                const name = (try p.expect(.ident, "expected bound variable")).text;
+                _ = try p.expect(.in, "expected \\in (unbounded CHOOSE is not supported)");
+                const set = try p.parseExpr(6);
+                _ = try p.expect(.colon, "expected :");
+                const body = try p.parseExpr(0);
+                return p.node(t.line, .{ .choose = .{ .name = name, .set = set, .body = body } });
+            },
+            .exists, .forall => {
+                _ = p.advance();
+                const binds = try p.parseBinds();
+                _ = try p.expect(.colon, "expected :");
+                const body = try p.parseExpr(0);
+                return p.node(t.line, if (t.tag == .exists) .{ .exists = .{ .binds = binds, .body = body } } else .{ .forall = .{ .binds = binds, .body = body } });
+            },
+            .lbrace => return p.parseSet(),
+            .lbrack => return p.parseBracket(),
+            .langle => {
+                _ = p.advance();
+                var items: std.ArrayList(*Node) = .empty;
+                if (p.peekTag() != .rangle) {
+                    while (true) {
+                        try items.append(p.a, try p.parseExpr(0));
+                        if (!p.accept(.comma)) break;
+                    }
+                }
+                _ = try p.expect(.rangle, "expected >>");
+                const tup = try p.node(t.line, .{ .tuple = try items.toOwnedSlice(p.a) });
+                if (p.peekTag() == .underscore) {
+                    _ = p.advance();
+                    const sub = try p.parseExpr(16);
+                    if (tup.data.tuple.len != 1) return p.fail("<<A>>_v needs one action");
+                    return p.node(t.line, .{ .action_angle = .{ .a = tup.data.tuple[0], .sub = sub } });
+                }
+                return tup;
+            },
+            else => return p.fail("expected an expression"),
+        }
+    }
+
+    fn parseSet(p: *Parser) Error!*Node {
+        const t = p.advance(); // {
+        const saved = p.limit;
+        p.limit = 0;
+        defer p.limit = saved;
+        if (p.accept(.rbrace)) return p.node(t.line, .{ .set_enum = &.{} });
+        const first = try p.parseExpr(0);
+        if (p.accept(.colon)) {
+            // {x \in S : P} or {e : x \in S}
+            if (first.data == .binop and first.data.binop.op == .in and first.data.binop.l.data == .ident) {
+                // Could still be a map whose element is a membership test; the
+                // filter reading is what TLA+ specs mean in practice.
+                const pred = try p.parseExpr(0);
+                _ = try p.expect(.rbrace, "expected }");
+                return p.node(t.line, .{ .set_filter = .{ .name = first.data.binop.l.data.ident.name, .set = first.data.binop.r, .pred = pred } });
+            }
+            const binds = try p.parseBinds();
+            _ = try p.expect(.rbrace, "expected }");
+            return p.node(t.line, .{ .set_map = .{ .e = first, .binds = binds } });
+        }
+        var items: std.ArrayList(*Node) = .empty;
+        try items.append(p.a, first);
+        while (p.accept(.comma)) try items.append(p.a, try p.parseExpr(0));
+        _ = try p.expect(.rbrace, "expected }");
+        return p.node(t.line, .{ .set_enum = try items.toOwnedSlice(p.a) });
+    }
+
+    fn parseBracket(p: *Parser) Error!*Node {
+        const t = p.advance(); // [
+        const saved = p.limit;
+        p.limit = 0;
+        defer p.limit = saved;
+
+        // record constructor / record set
+        if (p.peekTag() == .ident and (p.rawAt(1).tag == .mapsto or p.rawAt(1).tag == .colon)) {
+            const is_set = p.rawAt(1).tag == .colon;
+            var fields: std.ArrayList(ast.Field) = .empty;
+            while (true) {
+                const name = (try p.expect(.ident, "expected field name")).text;
+                _ = try p.expect(if (is_set) .colon else .mapsto, if (is_set) "expected :" else "expected |->");
+                try fields.append(p.a, .{ .name = name, .e = try p.parseExpr(0) });
+                if (!p.accept(.comma)) break;
+            }
+            _ = try p.expect(.rbrack, "expected ]");
+            const fs = try fields.toOwnedSlice(p.a);
+            return p.node(t.line, if (is_set) .{ .record_set = fs } else .{ .record = fs });
+        }
+
+        // function constructor [x \in S |-> e]: try binds, else backtrack
+        if (p.peekTag() == .ident) {
+            const save = p.pos;
+            if (p.parseBinds()) |binds| {
+                if (p.accept(.mapsto)) {
+                    const body = try p.parseExpr(0);
+                    _ = try p.expect(.rbrack, "expected ]");
+                    return p.node(t.line, .{ .func = .{ .binds = binds, .body = body } });
+                }
+            } else |_| {}
+            p.pos = save;
+        }
+
+        const e = try p.parseExpr(0);
+        if (p.accept(.kw_except)) {
+            var ups: std.ArrayList(ast.Update) = .empty;
+            while (true) {
+                _ = try p.expect(.bang, "expected !");
+                var path: std.ArrayList(ast.PathElem) = .empty;
+                while (true) {
+                    if (p.accept(.dot)) {
+                        try path.append(p.a, .{ .field = .{ .name = (try p.expect(.ident, "expected field")).text } });
+                    } else if (p.accept(.lbrack)) {
+                        var args: std.ArrayList(*Node) = .empty;
+                        while (true) {
+                            try args.append(p.a, try p.parseExpr(0));
+                            if (!p.accept(.comma)) break;
+                        }
+                        _ = try p.expect(.rbrack, "expected ]");
+                        try path.append(p.a, .{ .index = try args.toOwnedSlice(p.a) });
+                    } else break;
+                }
+                _ = try p.expect(.eq, "expected = in EXCEPT");
+                const val = try p.parseExpr(0);
+                try ups.append(p.a, .{ .path = try path.toOwnedSlice(p.a), .val = val });
+                if (!p.accept(.comma)) break;
+            }
+            _ = try p.expect(.rbrack, "expected ]");
+            return p.node(t.line, .{ .except = .{ .f = e, .updates = try ups.toOwnedSlice(p.a) } });
+        }
+        if (p.accept(.arrow)) {
+            const rng = try p.parseExpr(0);
+            _ = try p.expect(.rbrack, "expected ]");
+            return p.node(t.line, .{ .func_set = .{ .dom = e, .rng = rng } });
+        }
+        _ = try p.expect(.rbrack, "expected ]");
+        p.limit = saved;
+        if (p.peekTag() == .underscore) {
+            _ = p.advance();
+            const sub = try p.parseExpr(16);
+            return p.node(t.line, .{ .action_sq = .{ .a = e, .sub = sub } });
+        }
+        return p.fail("expected EXCEPT, ->, or ]_v");
+    }
+};
+
+pub fn parse(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ast.Module {
+    var lex_msg: []const u8 = "";
+    var lex_line: u32 = 0;
+    const toks = lx.tokenize(a, src, &lex_msg, &lex_line) catch |e| switch (e) {
+        error.LexError => {
+            diag.* = .{ .msg = lex_msg, .line = lex_line, .col = 0, .near = "" };
+            return error.ParseError;
+        },
+        else => |x| return x,
+    };
+    var p = Parser{ .a = a, .toks = toks };
+    return p.parseModule() catch |e| {
+        if (e == error.ParseError) diag.* = .{ .msg = p.err_msg, .line = p.err_tok.line, .col = p.err_tok.col, .near = p.err_tok.text };
+        return e;
+    };
+}
+
+pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0, near: []const u8 = "" };
