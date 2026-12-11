@@ -135,4 +135,9 @@ jcheck "visited table grows past its first size (4 workers)" 'r["status"] == "ok
 
 jcheck "ENABLED inside a scratch scope reads an enclosing LET" 'r["status"] == "deadlock" and r["distinct"] == 5' "$T" -json -interp ScratchEnabled.tla
 
+# --- guards an \E starts with that ignore its bound variables, tested once
+jcheck "hoisted \\E guards: the same steps as one test per binding" 'r["status"] == "ok" and r["distinct"] == 112 and r["generated"] == 557' "$T" -json -interp Hoist.tla
+jcheck "hoisted \\E guards, with coverage" 'r["status"] == "ok" and r["distinct"] == 112 and r["generated"] == 557' "$T" -json -interp -coverage Hoist.tla
+cmp_paths "hoisted \\E guards" Hoist.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

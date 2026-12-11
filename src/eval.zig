@@ -395,70 +395,80 @@ pub fn readsState(n: *const Node) bool {
 
 /// TRUE when n refers to no bound variable from outside itself and no @.
 pub fn closed(n: *const Node, inner: u32) bool {
+    return closedIn(n, inner, std.math.maxInt(u32));
+}
+
+/// TRUE when n refers to none of the k bound variables nearest outside it
+/// (locals inner .. inner+k-1 where it stands), and has no @.
+fn closedIn(n: *const Node, inner: u32, k: u32) bool {
     return switch (n.data) {
         .num, .str, .boolean, .boolean_set => true,
         .at => false,
-        .ident => |x| x.ref != .local or x.ref.local < inner,
+        .ident => |x| x.ref != .local or !boundIn(x.ref.local, inner, k),
         .app => |x| blk: {
-            if (x.ref == .local and x.ref.local >= inner) break :blk false;
-            for (x.args) |e| if (!closed(e, inner)) break :blk false;
+            if (x.ref == .local and boundIn(x.ref.local, inner, k)) break :blk false;
+            for (x.args) |e| if (!closedIn(e, inner, k)) break :blk false;
             break :blk true;
         },
-        .prime => |e| closed(e, inner),
-        .unop => |x| closed(x.e, inner),
-        .binop => |x| closed(x.l, inner) and closed(x.r, inner),
+        .prime => |e| closedIn(e, inner, k),
+        .unop => |x| closedIn(x.e, inner, k),
+        .binop => |x| closedIn(x.l, inner, k) and closedIn(x.r, inner, k),
         .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
-            if (!closed(e, inner)) break false;
+            if (!closedIn(e, inner, k)) break false;
         } else true,
-        .if_ => |x| closed(x.c, inner) and closed(x.t, inner) and closed(x.e, inner),
+        .if_ => |x| closedIn(x.c, inner, k) and closedIn(x.t, inner, k) and closedIn(x.e, inner, k),
         .case_ => |x| blk: {
-            for (x.arms) |arm| if (!closed(arm.cond, inner) or !closed(arm.val, inner)) break :blk false;
-            break :blk if (x.other) |o| closed(o, inner) else true;
+            for (x.arms) |arm| if (!closedIn(arm.cond, inner, k) or !closedIn(arm.val, inner, k)) break :blk false;
+            break :blk if (x.other) |o| closedIn(o, inner, k) else true;
         },
         .let => |x| blk: {
-            const k: u32 = @intCast(x.defs.len);
+            const nd: u32 = @intCast(x.defs.len);
             for (x.defs) |d| {
                 // a LET definition sees the defs before it, itself, and its params
                 const extra: u32 = @intCast(d.params.len + if (d.fn_binds) |bs| countBindNames(bs) else 0);
-                if (!closed(d.body, inner + k + extra)) break :blk false;
-                if (d.fn_binds) |bs| for (bs) |b| if (!closed(b.set, inner + k)) break :blk false;
+                if (!closedIn(d.body, inner + nd + extra, k)) break :blk false;
+                if (d.fn_binds) |bs| for (bs) |b| if (!closedIn(b.set, inner + nd, k)) break :blk false;
             }
-            break :blk closed(x.body, inner + k);
+            break :blk closedIn(x.body, inner + nd, k);
         },
-        .exists, .forall => |x| bindsClosed(x.binds, inner) and closed(x.body, inner + countBindNames(x.binds)),
-        .choose => |x| closed(x.set, inner) and closed(x.body, inner + 1),
-        .set_filter => |x| closed(x.set, inner) and closed(x.pred, inner + 1),
-        .set_map => |x| bindsClosed(x.binds, inner) and closed(x.e, inner + countBindNames(x.binds)),
-        .func => |x| bindsClosed(x.binds, inner) and closed(x.body, inner + countBindNames(x.binds)),
+        .exists, .forall => |x| bindsClosed(x.binds, inner, k) and closedIn(x.body, inner + countBindNames(x.binds), k),
+        .choose => |x| closedIn(x.set, inner, k) and closedIn(x.body, inner + 1, k),
+        .set_filter => |x| closedIn(x.set, inner, k) and closedIn(x.pred, inner + 1, k),
+        .set_map => |x| bindsClosed(x.binds, inner, k) and closedIn(x.e, inner + countBindNames(x.binds), k),
+        .func => |x| bindsClosed(x.binds, inner, k) and closedIn(x.body, inner + countBindNames(x.binds), k),
         .record, .record_set => |fs| for (fs) |f| {
-            if (!closed(f.e, inner)) break false;
+            if (!closedIn(f.e, inner, k)) break false;
         } else true,
-        .func_set => |x| closed(x.dom, inner) and closed(x.rng, inner),
-        .apply => |x| closed(x.f, inner) and for (x.args) |e| {
-            if (!closed(e, inner)) break false;
+        .func_set => |x| closedIn(x.dom, inner, k) and closedIn(x.rng, inner, k),
+        .apply => |x| closedIn(x.f, inner, k) and for (x.args) |e| {
+            if (!closedIn(e, inner, k)) break false;
         } else true,
-        .dot => |x| closed(x.e, inner),
+        .dot => |x| closedIn(x.e, inner, k),
         .except => |x| blk: {
-            if (!closed(x.f, inner)) break :blk false;
+            if (!closedIn(x.f, inner, k)) break :blk false;
             for (x.updates) |u| {
                 // @ inside an update value is bound by the EXCEPT itself
-                if (!closedAt(u.val, inner)) break :blk false;
-                for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (!closed(e, inner)) break :blk false;
+                if (!closedAt(u.val, inner, k)) break :blk false;
+                for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (!closedIn(e, inner, k)) break :blk false;
             }
             break :blk true;
         },
         .action_sq, .action_angle, .fairness => false,
-        .lambda => |d| closed(d.body, inner + @as(u32, @intCast(d.params.len))),
+        .lambda => |d| closedIn(d.body, inner + @as(u32, @intCast(d.params.len)), k),
     };
 }
 
-fn closedAt(n: *const Node, inner: u32) bool {
-    if (n.data == .at) return true;
-    return closed(n, inner);
+fn boundIn(local: u32, inner: u32, k: u32) bool {
+    return local >= inner and local - inner < k;
 }
 
-fn bindsClosed(bs: []ast.Bind, inner: u32) bool {
-    for (bs) |b| if (!closed(b.set, inner)) return false;
+fn closedAt(n: *const Node, inner: u32, k: u32) bool {
+    if (n.data == .at) return true;
+    return closedIn(n, inner, k);
+}
+
+fn bindsClosed(bs: []ast.Bind, inner: u32, k: u32) bool {
+    for (bs) |b| if (!closedIn(b.set, inner, k)) return false;
     return true;
 }
 
@@ -479,6 +489,9 @@ pub fn fold(p: *Program, n: *Node) void {
                 n.aux = @ptrCast(slot);
             } else |_| {}
         } else |_| {}
+    }
+    if (n.data == .exists and n.aux == null) {
+        if (hoistOf(p.a, n.data.exists)) |h| n.aux = @ptrCast(h) else |_| {}
     }
     switch (n.data) {
         .num, .str, .boolean, .at, .action_sq, .action_angle, .fairness => {},
@@ -505,6 +518,199 @@ fn hasAt(n: *const Node) bool {
         else => false,
     };
 }
+
+/// The guards an action \E starts with: the leading conjuncts of its body, or
+/// of the body of the operator its body calls, each with the last bound
+/// variable (in binding order) it reads. A guard that reads none has the same
+/// value for every binding: when it fails for the first one, the \E has no
+/// step at all. One that reads only the first j+1 variables has the same value
+/// while they stay: when it fails, the bindings that differ from this one
+/// only in the later variables are skipped (act).
+///   Spool(s, f, a) == ~queued /\ ..      under \E s, f, a: one test, not one per triple
+///   \E s \in Specs, b \in Builds : Signable(s) /\ ..: one test per s, not per (s, b)
+const Hoist = struct {
+    /// the call (an operator name, or one applied to arguments) the body is,
+    /// whose operator's body the guards start; null: they start the body itself
+    call: ?*Node,
+    guards: []const *Node,
+    /// per guard: the last bound variable it reads (its position among the
+    /// \E's names), none_read if none; never decreasing along the guards
+    levels: []const i32,
+    /// the largest level: none_read when every guard reads no bound variable
+    max_level: i32,
+};
+
+const none_read: i32 = -1;
+
+fn hoistOf(a: std.mem.Allocator, q: ast.Quant) !*const Hoist {
+    for (q.binds) |b| if (b.pattern != null) return error.NoHoist;
+    const k = countBindNames(q.binds);
+    var call: ?*Node = null;
+    var xs: []*Node = undefined;
+    // per parameter of the called operator: the last bound variable its argument reads
+    var arg_levels: []i32 = &.{};
+    switch (q.body.data) {
+        .conj => |cs| xs = cs,
+        .ident, .app => {
+            const ref, const args: []*Node = switch (q.body.data) {
+                .ident => |x| .{ x.ref, &.{} },
+                .app => |x| .{ x.ref, x.args },
+                else => unreachable,
+            };
+            if (ref != .op) return error.NoHoist;
+            const d = ref.op;
+            if (d.fn_binds != null or args.len != d.params.len or d.body.data != .conj) return error.NoHoist;
+            arg_levels = try a.alloc(i32, args.len);
+            for (args, arg_levels) |arg, *l| l.* = lastRead(arg, 0, k);
+            call = q.body;
+            xs = d.body.data.conj;
+        },
+        else => return error.NoHoist,
+    }
+    var g = Guards{ .k = k, .inline_body = call == null, .arg_levels = arg_levels };
+    _ = try g.collect(a, xs);
+    if (g.guards.items.len == 0) return error.NoHoist;
+    const h = try a.create(Hoist);
+    h.* = .{ .call = call, .guards = g.guards.items, .levels = g.levels.items, .max_level = g.levels.items[g.levels.items.len - 1] };
+    return h;
+}
+
+/// TRUE when d assigns nothing and reads no next state: no prime, UNCHANGED,
+/// [A]_v, <<A>>_v or fairness in its body or in what it calls, and no
+/// operator parameter. act would only test a call of it, so the call can be
+/// tested as a Boolean. Kept in d.no_action; called before the search only.
+fn defNoAction(d: *ast.Def) bool {
+    switch (d.no_action) {
+        .yes => return true,
+        .no => return false,
+        .busy => return true, // recursion: decided by the rest of the body
+        .unknown => {},
+    }
+    if (d.higherOrder()) {
+        d.no_action = .no;
+        return false;
+    }
+    d.no_action = .busy;
+    var ok = noActionIn(*Node, d.body);
+    if (d.fn_binds) |bs| ok = ok and noActionIn([]ast.Bind, bs);
+    d.no_action = if (ok) .yes else .no;
+    return ok;
+}
+
+fn noActionIn(comptime T: type, x: T) bool {
+    switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => {
+                if (p.child == Node) return noActionNode(x);
+                if (p.child == ast.Def) return defNoAction(x);
+                return true;
+            },
+            .slice => {
+                if (p.child == u8 or p.child == []const u8) return true;
+                for (x) |e| if (!noActionIn(p.child, e)) return false;
+                return true;
+            },
+            else => return true,
+        },
+        .optional => |o| return if (x) |v| noActionIn(o.child, v) else true,
+        .@"struct" => |s| {
+            inline for (s.field_names, s.field_types) |f, FT| if (!noActionIn(FT, @field(x, f))) return false;
+            return true;
+        },
+        .@"union" => switch (x) {
+            inline else => |payload| return noActionIn(@TypeOf(payload), payload),
+        },
+        else => return true,
+    }
+}
+
+fn noActionNode(n: *Node) bool {
+    switch (n.data) {
+        .prime, .action_sq, .action_angle, .fairness => return false,
+        .unop => |u| if (u.op == .unchanged) return false,
+        else => {},
+    }
+    switch (n.data) {
+        inline else => |payload| return noActionIn(@TypeOf(payload), payload),
+    }
+}
+
+/// TRUE when act would only test g (see plainGuard), or g calls a definition
+/// that assigns nothing (defNoAction) with arguments that are not primed.
+fn testableGuard(g: *const Node, env: Env) bool {
+    if (plainGuard(g, env)) return true;
+    const ref, const args: []*Node = switch (g.data) {
+        .ident => |x| .{ x.ref, &.{} },
+        .app => |x| .{ x.ref, x.args },
+        else => return false,
+    };
+    if (ref != .op or ref.op.no_action != .yes) return false;
+    for (args) |arg| {
+        if (hasPrime(arg)) return false;
+        if (arg.data == .ident and arg.data.ident.ref == .local and lookup(env, arg.data.ident.ref.local).b == .expr) return false;
+    }
+    return true;
+}
+
+/// The last of the k bound variables (locals inner+k-1 .. inner, in binding
+/// order) that n reads, none_read if none.
+fn lastRead(n: *const Node, inner: u32, k: u32) i32 {
+    var j = k;
+    while (j > 0) {
+        j -= 1;
+        if (!closedIn(n, inner + (k - 1 - j), 1)) return @intCast(j);
+    }
+    return none_read;
+}
+
+const Guards = struct {
+    k: u32,
+    inline_body: bool,
+    arg_levels: []const i32,
+    guards: std.ArrayList(*Node) = .empty,
+    levels: std.ArrayList(i32) = .empty,
+
+    /// Appends, in order, the conjuncts xs starts with, looking into one that is
+    /// itself a conjunction (`/\ a /\ b` on one line). The list stops (FALSE) at
+    /// one that reads the last bound variable (it is tested once per binding
+    /// anyway), or fewer of them than the guard before it (testing it earlier
+    /// could fail where that guard would have stopped first).
+    fn collect(g: *Guards, a: std.mem.Allocator, xs: []*Node) !bool {
+        for (xs) |x| {
+            if (x.data == .conj) {
+                if (!try g.collect(a, x.data.conj)) return false;
+                continue;
+            }
+            const l = g.level(x);
+            if (l == @as(i32, @intCast(g.k)) - 1) return false;
+            // decided here, before the search: testableGuard only reads it
+            const ref: ?ast.Ref = switch (x.data) {
+                .ident => |r| r.ref,
+                .app => |r| r.ref,
+                else => null,
+            };
+            if (ref) |r| if (r == .op) {
+                _ = defNoAction(r.op);
+            };
+            if (g.levels.items.len > 0 and l < g.levels.items[g.levels.items.len - 1]) return false;
+            try g.guards.append(a, x);
+            try g.levels.append(a, l);
+        }
+        return true;
+    }
+
+    /// The last bound variable x reads: in the body itself, directly; in the
+    /// operator's body, through the arguments of the parameters it reads.
+    fn level(g: *const Guards, x: *const Node) i32 {
+        if (g.inline_body) return lastRead(x, 0, g.k);
+        var l: i32 = none_read;
+        const n = g.arg_levels.len;
+        for (g.arg_levels, 0..) |al, i| {
+            if (al > l and !closedIn(x, @intCast(n - 1 - i), 1)) l = al;
+        }
+        return l;
+    }
+};
 
 fn foldBinds(p: *Program, bs: []ast.Bind) void {
     for (bs) |b| fold(p, b.set);
@@ -1981,6 +2187,41 @@ pub const Ctx = struct {
         return c.act(x, env, rest, sink);
     }
 
+    /// Tests the guards of h (see Hoist) on the binding e2 of an \E, in order
+    /// and as act would: all of them (from = none_read, the first binding), or
+    /// those reading bound variable `from` or a later one (where this binding
+    /// first differs from the one before). The level of the first that fails,
+    /// null if none does; a guard act would not treat as one (an assignment
+    /// through a parameter) ends the test.
+    fn hoistedFail(c: *Ctx, h: *const Hoist, e2: Env, from: i32) anyerror!?i32 {
+        var env = e2;
+        if (h.call) |call| {
+            const d, const args: []*Node = switch (call.data) {
+                .ident => |x| .{ x.ref.op, &.{} },
+                .app => |x| .{ x.ref.op, x.args },
+                else => unreachable,
+            };
+            var e: Env = null;
+            for (args, 0..) |arg, ai| e = try c.push(e, try c.argBinding(call, d, ai, arg, e2, true));
+            env = e;
+        }
+        for (h.guards, h.levels) |g, l| {
+            if (!testableGuard(g, env)) return null;
+            if (l >= from and !try c.evalBool(g, env)) return l;
+        }
+        return null;
+    }
+
+    /// The \E over several names, with h: FALSE when the binding it.next gave
+    /// is to be skipped (it.skip done), or the whole \E has no step (it.done).
+    fn hoistedBinding(c: *Ctx, h: *const Hoist, it: *BindIter, e2: Env, first: bool) anyerror!bool {
+        const from: i32 = if (first) none_read else @intCast(it.changed);
+        if (!first and from > h.max_level) return true;
+        const l = try c.hoistedFail(h, e2, from) orelse return true;
+        if (l == none_read) it.done = true else it.skip(@intCast(l));
+        return false;
+    }
+
     pub fn act(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
         switch (n.data) {
             .conj => |xs| {
@@ -2005,20 +2246,26 @@ pub const Ctx = struct {
                 for (xs) |x| try c.act(x, env, rest, sink);
             },
             .exists => |x| {
-                if (c.cov_on) {
-                    const saved = c.cov_branch;
-                    c.cov_branch = true;
-                    defer c.cov_branch = saved;
-                    var it = try BindIter.init(c, x.binds, env);
-                    while (try it.next()) |e2| try c.actLabeled(x.body, e2, rest, sink);
+                const h: ?*const Hoist = if (n.aux) |ap| @ptrCast(@alignCast(ap)) else null;
+                if (x.binds.len == 1 and x.binds[0].names.len == 1 and !c.cov_on) {
+                    // one name: its guards read no bound variable (Hoist)
+                    for (try c.evalSet(x.binds[0].set, env), 0..) |v, vi| {
+                        const e2 = try c.push(env, .{ .val = v });
+                        if (vi == 0) if (h) |hh| if (try c.hoistedFail(hh, e2, none_read) != null) return;
+                        try c.act(x.body, e2, rest, sink);
+                    }
                     return;
                 }
-                if (x.binds.len == 1 and x.binds[0].names.len == 1) {
-                    for (try c.evalSet(x.binds[0].set, env)) |v| try c.act(x.body, try c.push(env, .{ .val = v }), rest, sink);
-                    return;
-                }
+                const saved = c.cov_branch;
+                if (c.cov_on) c.cov_branch = true;
+                defer c.cov_branch = saved;
                 var it = try BindIter.init(c, x.binds, env);
-                while (try it.next()) |e2| try c.act(x.body, e2, rest, sink);
+                var first = true;
+                while (try it.next()) |e2| {
+                    defer first = false;
+                    if (h) |hh| if (!try c.hoistedBinding(hh, &it, e2, first)) continue;
+                    if (c.cov_on) try c.actLabeled(x.body, e2, rest, sink) else try c.act(x.body, e2, rest, sink);
+                }
             },
             .if_ => |x| return c.act(if (try c.evalBool(x.c, env)) x.t else x.e, env, rest, sink),
             .case_ => |x| {
@@ -2237,7 +2484,11 @@ pub fn unchangedVars(a: std.mem.Allocator, e: *Node, out: *std.ArrayList(u32)) E
 /// assignment, no operator expansion.
 fn plainGuard(n: *const Node, env: Env) bool {
     return switch (n.data) {
-        .conj, .disj, .exists, .if_, .case_, .let, .action_sq, .action_angle => false,
+        // `/\ up /\ step < Max` on one line: one conjunct made of guards
+        .conj => |xs| for (xs) |x| {
+            if (!plainGuard(x, env)) break false;
+        } else true,
+        .disj, .exists, .if_, .case_, .let, .action_sq, .action_angle => false,
         .binop => |x| if (x.op == .eq or x.op == .in) (x.l.data != .prime and !(x.l.data == .ident and switch (x.l.data.ident.ref) {
             .variable => true,
             // a parameter bound to x' by name: an assignment
@@ -2284,6 +2535,8 @@ pub const BindIter = struct {
     cur: []Value,
     started: bool = false,
     done: bool = false,
+    /// the first name whose value next changed (0 for the first binding)
+    changed: usize = 0,
 
     pub fn init(c: *Ctx, bs: []ast.Bind, env: Env) Error!BindIter {
         var n: usize = 0;
@@ -2321,6 +2574,7 @@ pub const BindIter = struct {
                     return null;
                 }
             }
+            it.changed = j;
             if (it.idx.len == 0) {
                 it.done = true;
                 return null;
@@ -2333,5 +2587,11 @@ pub const BindIter = struct {
             e = try it.c.push(e, .{ .val = s[i] });
         }
         return e;
+    }
+
+    /// The next call to next moves name j on: the bindings that differ from
+    /// the current one only in the names after j are skipped.
+    pub fn skip(it: *BindIter, j: usize) void {
+        for (it.idx[j + 1 ..], it.sets[j + 1 ..]) |*i, s| i.* = s.len - 1;
     }
 };

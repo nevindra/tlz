@@ -73,6 +73,9 @@ pub const Def = struct {
     /// arity[i] > 0: parameter i is an operator P(_, ..) (a higher-order
     /// definition); empty when every parameter is an ordinary value
     arity: []const u8 = &.{},
+    /// Set before the search (eval.defNoAction): .yes when the body, and what
+    /// it calls, assigns nothing and reads no next state
+    no_action: enum { unknown, busy, yes, no } = .unknown,
 
     pub fn opParam(d: *const Def, i: usize) bool {
         return d.arity.len > i and d.arity[i] > 0;
