@@ -5,8 +5,9 @@ faster. This file is the running record; `results/` keeps the per-model data of 
 `run.py` reproduces it (see its docstring).
 
 Setup of the latest run (2026-12-11): Linux, 4 cores; everystate 0.4.6; tlz 0.1.0 with the
-general temporal checker (after commit 2328b83); tlaplus/Examples at `efba04f`. Per-model data:
-`results/2026-12-11-corpus-temporal.json`.
+general temporal checker and the first profiling pass (after commit 5bfbdf7); tlaplus/Examples at
+`efba04f`. Per-model data: `results/2026-12-11-corpus-profiled.json` (before profiling:
+`results/2026-12-11-corpus-temporal.json`).
 
 ## Coverage: the 122 tlaplus/Examples models everystate counts
 
@@ -53,22 +54,27 @@ like for like.
 
 ### The corpus, one worker each
 
-On the 112 models both run correctly: everystate 84.7 s in all, tlz 136.5 s with its binary
-cache warm. tlz is faster on 84 of them, everystate on 28, all of which tlz runs in its
-interpreter (many of the newly supported features, such as operator parameters, SYMMETRY and
-the general temporal checker, are interpreter-only). The biggest gaps:
+On the 112 models both run correctly: everystate 84.7 s in all, tlz 46.3 s with its binary
+cache warm (136.5 s before profiling), 87.5 s with an empty cache. tlz is faster on 101 of them.
+What the profiling changed:
 
-| model | tlz | everystate | why tlz interprets it |
-|---|---:|---:|---|
-| GameOfLife | 39.1 s | 18.2 s | the compiler takes the LET that unpacks `<<x, y>> \in S` for recursion |
-| SimplifiedFastPaxos/Paxos | 16.3 s | 1.7 s | SYMMETRY |
-| SlidingPuzzles | 13.9 s | 2.4 s | operator parameter `P(_)` / LAMBDA |
-| LoopInvariance/MCBinarySearch | 10.8 s | 2.0 s | compilable, but the interpreter finishes before the build does (with `-budget 0` the build alone took over 15 s) |
-| TransitiveClosure | 8.6 s | 0.7 s | everything is in ASSUMEs |
-| echo/MCEcho | 3.5 s | 0.2 s | `PrintT` |
-| PaxosHowToWinATuringAward/MCVoting | 3.2 s | 1.9 s | a `[][A]_v` property |
-| acp/ACP_SB_TLC, ACP_NB_WRONG_TLC | 1.6 s, 1.4 s | 0.6 s, 0.3 s | as MCBinarySearch (build over 15 s) |
-| sums_even, MCPaxos | 1.2 s, 0.8 s | 0.4 s, 0.1 s | ASSUMEs only; an action argument with a prime |
+| model | before | now | everystate | what fixed it |
+|---|---:|---:|---:|---|
+| GameOfLife | 39.1 s | 13.8 s | 18.2 s | a definition without parameters (`sc`, a function on 36 cells) evaluated once per state |
+| SimplifiedFastPaxos/Paxos | 16.3 s | 1.2 s | 1.7 s | SYMMETRY permutations as tables, no copy when nothing moves, a cache of reduced fingerprints |
+| SlidingPuzzles | 13.9 s | 1.6 s | 2.4 s | no huge SUBSET built ahead of the search; LET values kept per instance |
+| LoopInvariance/MCBinarySearch | 10.8 s | 2.0 s | 2.0 s | function sets generated in order (no sort); a constant too big to build ahead is built once, when needed |
+| TransitiveClosure | 8.6 s | 0.7 s | 0.7 s | the same, and an ASSUME-only spec no longer goes to the compiler (it evaluated the ASSUMEs twice) |
+| echo/MCEcho | 3.5 s | <0.1 s | 0.2 s | `f[n]` of a recursive function kept per state (`trcl[n-1]` was rebuilt exponentially often) |
+| byzpaxos/VoteProof | 3.7 s | 1.5 s | 10.3 s | not profiled: it gained from the changes above |
+| MCQuicksort | 5.6 s | 2.6 s | 5.3 s | the same |
+
+The values kept per state are those that read nothing of the next state, so an action still
+sees each branch; a call that prints or sets a TLC register is never kept.
+
+everystate is still faster on 11 models, all small (under 1.1 s) and all interpreted:
+acp/ACP_SB_TLC (1.05 s vs 0.59 s), sums_even (0.75 vs 0.42), byihive/VoucherCancel (0.51 vs
+0.23), acp/ACP_NB_WRONG_TLC (0.47 vs 0.27), and seven within 0.1 s. Much of that is start-up.
 
 Two caveats on the 112. SpanTreeRandom draws its graph with `RandomElement`, as TLC does, so its
 count depends on the seed (`-seed`; fixed by default, so a run repeats) and cannot match
@@ -78,11 +84,8 @@ assigned, as in EWD840, product and AllocatorRefinement), `ENABLED` is taken as 
 in the graph is such a step": exact when the spec can take the abstract step it refines, weaker
 otherwise (a missing step would then go unreported).
 
-So the next thing to beat: everystate's interpreter is faster than tlz's on the specs tlz does
-not compile. Two ways, both open: a faster interpreter (profiling these models), and compiling
-more of what the interpreter alone handles today (operator parameters, SYMMETRY / VIEW, the
-general temporal checker). A cold tlz also pays for `zig build-exe` (tens of seconds) on a spec
-that needs compiling.
+A cold tlz also pays for `zig build-exe` (tens of seconds) on a spec that needs compiling: with
+an empty cache the 112 take 87.5 s, about everystate's 84.7 s.
 
 ## History
 
@@ -97,3 +100,4 @@ that needs compiling.
 | 2026-12-11 | 85 | named theorems, `Inv!2` selectors, lazy membership in defined sets |
 | 2026-12-11 | 96 | `SYMMETRY`, `VIEW`, `ALIAS`, SVG, `N = [M] v` |
 | 2026-12-11 | 112 | general temporal properties (tableau), `WF`/`SF` inside properties, `ENABLED` in properties, `[A]_v` in actions |
+| 2026-12-11 | 112 | profiling: per-state memo of definitions, calls and recursive functions, faster SYMMETRY, lazy huge constants; corpus 136.5 s → 46.3 s warm (everystate 84.7 s) |
