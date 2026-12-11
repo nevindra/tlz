@@ -376,7 +376,7 @@ const FairSink = struct {
             const vals = try c.a.alloc(Value, c.next.len);
             for (vals, c.next) |*v, nv| v.* = nv.?;
             var ec: E.Ctx = undefined;
-            fp = try reducedFp(c.p, c.a, vals, c.level, &ec);
+            fp = try w.reduce(fp, vals, c.a, c.level, &ec);
         }
         fp = normFp(fp);
         if (fs.f.all_vars) {
@@ -440,6 +440,11 @@ const Worker = struct {
     succ_h: std.ArrayList(u64) = .empty,
     /// per successor (as succ): the edge bits of the property's actions
     succ_bits: std.ArrayList(u64) = .empty,
+    /// VIEW / SYMMETRY: the reduced fingerprint of each state seen, by its
+    /// plain fingerprint (a state is reached, expanded and fairness-stepped
+    /// to many times; its smallest image under the group costs |group| copies)
+    rcache: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+
     succ_hidx: std.ArrayList(u32) = .empty,
     /// fill succ_h: there are fairness conditions
     keep_h: bool = false,
@@ -449,6 +454,17 @@ const Worker = struct {
     cur_label: u32 = 0,
     /// states of the current level expanded by this worker
     expanded: u64 = 0,
+
+    fn reduce(w: *Worker, raw: u64, vals: []const Value, a: std.mem.Allocator, level: u32, ec: *E.Ctx) !u64 {
+        const g = try w.rcache.getOrPut(std.heap.page_allocator, raw);
+        if (g.found_existing) return g.value_ptr.*;
+        const fp = reducedFp(w.sh.p, a, vals, level, ec) catch |e| {
+            _ = w.rcache.remove(raw);
+            return e;
+        };
+        g.value_ptr.* = fp;
+        return fp;
+    }
 
     fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
         const w: *Worker = @ptrCast(@alignCast(ctx));
@@ -467,7 +483,7 @@ const Worker = struct {
         }
         if (reduced(c.p)) {
             var ec: E.Ctx = undefined;
-            fp = reducedFp(c.p, c.a, vals, w.sh.level + 1, &ec) catch |e| {
+            fp = w.reduce(fp, vals, c.a, w.sh.level + 1, &ec) catch |e| {
                 if (e == error.EvalFailed) w.failEval(&ec);
                 return e;
             };
@@ -618,7 +634,7 @@ const Worker = struct {
         }
         if (reduced(sh.p)) {
             var ec: E.Ctx = undefined;
-            cfp = reducedFp(sh.p, a, cur, sh.level, &ec) catch |e| {
+            cfp = w.reduce(cfp, cur, a, sh.level, &ec) catch |e| {
                 if (e == error.EvalFailed) w.failEval(&ec);
                 return e;
             };

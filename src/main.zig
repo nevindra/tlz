@@ -803,7 +803,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         if (!d.used) continue;
         if (d.params.len != 0 or d.fn_binds != null) continue;
         if (E.readsState(d.body)) continue;
-        var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
+        var c = E.Ctx{ .p = p, .a = a, .next = &.{}, .precompute = true };
         const v = c.eval(d.body, null) catch continue;
         const slot = try a.create(V.Value);
         slot.* = v;

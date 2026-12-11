@@ -57,7 +57,7 @@ pub const Program = struct {
     /// VIEW (cfg): states with the same value of it are the same state
     view: ?*Node = null,
     /// SYMMETRY (cfg): the permutation group (see symmetry.zig), identity left out
-    sym: []const []const [2]u32 = &.{},
+    sym: []const []const u32 = &.{},
     /// RandomElement's generator (-seed)
     seed: u64 = 0,
     /// TLCGet("config"): how the run searches
@@ -483,7 +483,7 @@ pub fn fold(p: *Program, n: *Node) void {
     switch (n.data) {
         .num, .str, .boolean, .at, .action_sq, .action_angle, .fairness => {},
         else => if (closed(n, 0) and !readsState(n) and !hasAt(n)) {
-            var c = Ctx{ .p = p, .a = p.a, .next = &.{} };
+            var c = Ctx{ .p = p, .a = p.a, .next = &.{}, .precompute = true };
             if (c.eval(n, null)) |v| {
                 const slot = p.a.create(Value) catch return;
                 slot.* = v;
@@ -640,7 +640,12 @@ pub fn hasPrime(n: *const Node) bool {
         else => true, // conservative: evaluated where used
     };
 }
-pub const Frame = struct { b: Binding, next: Env };
+pub const Frame = struct {
+    b: Binding,
+    next: Env,
+    /// a LET definition without parameters: its value, once computed (see memoOk)
+    memo: ?Value = null,
+};
 pub const Env = ?*Frame;
 
 fn lookup(env: Env, i: u32) *Frame {
@@ -678,6 +683,12 @@ pub const Ctx = struct {
     cov_args: []const Value = &.{},
     /// the last error was a primed variable read before it was assigned
     unassigned: bool = false,
+    /// reads of the next state (and of @): a LET value that read none is kept
+    next_reads: u32 = 0,
+    /// evaluating ahead of the search (folding, constant definitions): a set
+    /// past precompute_max elements is left to be built (or only tested for
+    /// membership, as SUBSET usually is) when the search needs it
+    precompute: bool = false,
 
     /// ENABLED A in the current state: A has a step from it (a variable A
     /// leaves unassigned may take any value).
@@ -741,6 +752,7 @@ pub const Ctx = struct {
 
     fn readVar(c: *Ctx, n: *Node, i: u32) Error!Value {
         if (c.init_mode or c.primed) {
+            c.next_reads +%= 1;
             return c.next[i] orelse {
                 c.unassigned = true;
                 return c.fail(n, "variable '{s}' read before it is assigned", .{c.p.var_names[i]});
@@ -807,7 +819,10 @@ pub const Ctx = struct {
             .str => |s| return .{ .str = s.id },
             .boolean => |b| return .{ .boolean = b },
             .boolean_set => return .{ .set = &bool_set },
-            .at => return c.at orelse c.fail(n, "@ outside EXCEPT", .{}),
+            .at => {
+                c.next_reads +%= 1;
+                return c.at orelse c.fail(n, "@ outside EXCEPT", .{});
+            },
             .ident => |x| switch (x.ref) {
                 .variable => |i| return c.readVar(n, i),
                 .constant => |i| return c.p.consts[i],
@@ -816,7 +831,16 @@ pub const Ctx = struct {
                     const f = lookup(env, i);
                     return switch (f.b) {
                         .val => |v| v,
-                        .op => |o| c.callOp(n, o.def, o.env, &.{}, env),
+                        .op => |o| blk: {
+                            // a LET definition is one value per instance of the LET
+                            if (f.memo) |v| break :blk v;
+                            const before = c.next_reads;
+                            const v = try c.callOp(n, o.def, o.env, &.{}, env);
+                            // kept unless it read the next state (or @), which
+                            // changes as an action is enumerated
+                            if (c.next_reads == before and o.def.params.len == 0 and o.def.fn_binds == null) f.memo = v;
+                            break :blk v;
+                        },
                         .expr => |t| c.eval(t.n, t.env),
                     };
                 },
@@ -987,6 +1011,7 @@ pub const Ctx = struct {
                 var total: usize = 1;
                 for (dom) |_| {
                     total = std.math.mul(usize, total, rng.len) catch return c.fail(n, "function set too large", .{});
+                    if (c.precompute and total > precompute_max) return c.fail(n, "not precomputed: {d}+ functions", .{total});
                     if (total > 1_000_000) return c.fail(n, "function set too large to enumerate", .{});
                 }
                 var out: std.ArrayList(Value) = .empty;
@@ -1196,6 +1221,7 @@ pub const Ctx = struct {
             .subset => {
                 const s = try c.evalSet(e, env);
                 if (s.len > 20) return c.fail(n, "SUBSET of a set with {d} elements", .{s.len});
+                if (c.precompute and (@as(usize, 1) << @intCast(s.len)) > precompute_max) return c.fail(n, "not precomputed: SUBSET of {d} elements", .{s.len});
                 const total = @as(usize, 1) << @intCast(s.len);
                 const out = try c.a.alloc(Value, total);
                 for (out, 0..) |*o, mask| {
@@ -1998,6 +2024,9 @@ const SpinLock = struct {
     }
 };
 var intern_lock: SpinLock = .{};
+
+/// The largest SUBSET or [S -> T] built ahead of the search (Ctx.precompute).
+const precompute_max = 1 << 16;
 
 /// TLC's registers (TLCSet/TLCGet(i)): shared by the workers, as in TLC.
 var regs: [256]?Value = @splat(null);

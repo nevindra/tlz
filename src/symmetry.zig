@@ -16,11 +16,29 @@ const Value = V.Value;
 /// A permutation: (from, to) pairs of model value ids, sorted, identity left out.
 pub const Perm = []const [2]u32;
 
+/// A permutation as a table: map[m] is the image of model value m (m past
+/// the end: itself).
+pub const Map = []const u32;
+
 pub const Error = error{ OutOfMemory, NotAPermutation, TooLarge };
 
 /// The group the permutations in `set` (a set of functions between model
-/// values) generate, without the identity.
-pub fn group(a: std.mem.Allocator, set: Value) Error![]const Perm {
+/// values) generate, without the identity, as tables.
+pub fn group(a: std.mem.Allocator, set: Value) Error![]const Map {
+    const perms = try groupPerms(a, set);
+    const maps = try a.alloc(Map, perms.len);
+    for (perms, maps) |p, *m| {
+        var top: u32 = 0;
+        for (p) |pq| top = @max(top, pq[0] + 1);
+        const t = try a.alloc(u32, top);
+        for (t, 0..) |*x, i| x.* = @intCast(i);
+        for (p) |pq| t[pq[0]] = pq[1];
+        m.* = t;
+    }
+    return maps;
+}
+
+fn groupPerms(a: std.mem.Allocator, set: Value) Error![]const Perm {
     if (set != .set) return error.NotAPermutation;
     var gens: std.ArrayList(Perm) = .empty;
     for (set.set) |f| {
@@ -95,45 +113,74 @@ fn indexOf(ps: []const Perm, p: Perm) ?usize {
     return null;
 }
 
-/// v with every model value m replaced by p(m).
-pub fn permute(a: std.mem.Allocator, v: Value, p: Perm) error{OutOfMemory}!Value {
+inline fn mapImage(p: Map, m: u32) u32 {
+    return if (m < p.len) p[m] else m;
+}
+
+/// v with every model value m replaced by p(m). A value p leaves alone is
+/// returned as it is, without copying (most of a state usually is).
+pub fn permute(a: std.mem.Allocator, v: Value, p: Map) error{OutOfMemory}!Value {
     switch (v) {
         .boolean, .int, .str => return v,
-        .model => |m| return .{ .model = image(p, m) },
-        .seq => |xs| {
-            const out = try a.alloc(Value, xs.len);
-            for (xs, out) |x, *o| o.* = try permute(a, x, p);
-            return .{ .seq = out };
-        },
-        .set => |xs| {
-            const out = try a.alloc(Value, xs.len);
-            for (xs, out) |x, *o| o.* = try permute(a, x, p);
-            return .{ .set = V.normalize(out) };
+        .model => |m| return .{ .model = mapImage(p, m) },
+        .seq, .set => |xs| {
+            const out = (try permuteAll(a, xs, p)) orelse return v;
+            return if (v == .seq) .{ .seq = out } else .{ .set = V.normalize(out) };
         },
         .func => |f| {
-            const ks = try a.alloc(Value, f.keys.len);
-            const vs = try a.alloc(Value, f.vals.len);
-            for (f.keys, ks) |x, *o| o.* = try permute(a, x, p);
-            for (f.vals, vs) |x, *o| o.* = try permute(a, x, p);
+            const vs = try permuteAll(a, f.vals, p);
+            const ks = (try permuteAll(a, f.keys, p)) orelse {
+                // same keys (a record, say): same order, same shape
+                const nv = vs orelse return v;
+                const g = try a.create(V.Func);
+                g.* = .{ .keys = f.keys, .vals = nv, .shape = f.shape };
+                return .{ .func = g };
+            };
+            const vals = vs orelse try a.dupe(Value, f.vals);
             // keys back in order, values along
             var i: usize = 1;
             while (i < ks.len) : (i += 1) {
                 var j = i;
                 while (j > 0 and V.cmp(ks[j - 1], ks[j]) == .gt) : (j -= 1) {
                     std.mem.swap(Value, &ks[j - 1], &ks[j]);
-                    std.mem.swap(Value, &vs[j - 1], &vs[j]);
+                    std.mem.swap(Value, &vals[j - 1], &vals[j]);
                 }
             }
             const g = try a.create(V.Func);
-            g.* = .{ .keys = ks, .vals = vs };
+            g.* = .{ .keys = ks, .vals = vals };
             V.shaped(g);
             return .{ .func = g };
         },
     }
 }
 
+/// The images of xs, or null when p leaves every one alone.
+fn permuteAll(a: std.mem.Allocator, xs: []const Value, p: Map) error{OutOfMemory}!?[]Value {
+    for (xs, 0..) |x, i| {
+        const y = try permute(a, x, p);
+        if (same(x, y)) continue;
+        const out = try a.alloc(Value, xs.len);
+        @memcpy(out[0..i], xs[0..i]);
+        out[i] = y;
+        for (xs[i + 1 ..], out[i + 1 ..]) |z, *o| o.* = try permute(a, z, p);
+        return out;
+    }
+    return null;
+}
+
+/// y is x itself (permute returned it unchanged).
+fn same(x: Value, y: Value) bool {
+    return switch (x) {
+        .boolean, .int, .str => true,
+        .model => |m| y.model == m,
+        .seq => |xs| xs.ptr == y.seq.ptr,
+        .set => |xs| xs.ptr == y.set.ptr,
+        .func => |f| f == y.func,
+    };
+}
+
 /// The smallest image of a state (its variables in order) under the group.
-pub fn canonical(a: std.mem.Allocator, state: []const Value, perms: []const Perm) error{OutOfMemory}![]const Value {
+pub fn canonical(a: std.mem.Allocator, state: []const Value, perms: []const Map) error{OutOfMemory}![]const Value {
     var best: []const Value = state;
     var cand = try a.alloc(Value, state.len);
     for (perms) |p| {

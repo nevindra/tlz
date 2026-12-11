@@ -120,4 +120,7 @@ jcheck "P9 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] =
 jcheck "P10 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP10Spec.cfg Ltl.tla
 jcheck "P10 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP10SpecW.cfg Ltl.tla
 
+# --- LET values kept per instance, except those reading the next state
+jcheck "LET memo follows each branch when it reads x'" 'r["status"] == "ok" and r["distinct"] == 3 and r["generated"] == 10' "$T" -json -interp Memo.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi
