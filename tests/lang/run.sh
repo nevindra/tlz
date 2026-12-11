@@ -52,6 +52,11 @@ jcheck "error in an extended module: its file and line" 'r["status"] == "error" 
 jcheck "error in an extended module, compiled: its file and line" 'r["status"] == "error" and r["file"] == "Base.tla" and r["line"] == 13' "$T" -json -compiled -config MCBaseErr.cfg MCBase.tla
 jcheck "N <- typo: config error with a hint" 'r["kind"] == "config" and r["line"] == 2 and "MCN" in r["hint"] and code == 151' "$T" -json -config MCBaseTypo.cfg MCBase.tla
 cmp_paths "\\o and a user-defined infix operator" -config MCBase.cfg MCBase.tla
+# hybrid, no binary cached: the interpreter runs out of budget, then the compiled
+# run reports with the extended module's file (once a crash: its file list was freed)
+cold=$(mktemp -d)
+jcheck "EXTENDS a local module, interpreter then compiled" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 31' env TLZ_CACHE="$cold" "$T" -json -budget 0 -config MCBase.cfg MCBase.tla
+rm -rf "$cold"
 
 # --- records with different fields in one set
 cmp_paths "variant records" Var.tla
@@ -97,6 +102,18 @@ jcheck "named theorems, subexpression selectors, lazy membership" 'r["status"] =
 jcheck "SYMMETRY: one state per orbit" 'r["status"] == "ok" and r["distinct"] == 12 and r["generated"] == 44' "$T" -json -config SymS.cfg Sym.tla
 jcheck "VIEW: states with the same view are one" 'r["status"] == "ok" and r["distinct"] == 16 and r["generated"] == 58' "$T" -json -config SymV.cfg Sym.tla
 jcheck "SYMMETRY and VIEW together" 'r["status"] == "ok" and r["distinct"] == 4' "$T" -json -config SymSV.cfg Sym.tla
+both "SYMMETRY on a function of model values" 'r["status"] == "ok" and r["generated"] == 21 and r["distinct"] == 10' -config SymFnS.cfg SymFn.tla
+both "VIEW of a function of model values" 'r["status"] == "ok" and r["generated"] == 55 and r["distinct"] == 27' -config SymFnW.cfg SymFn.tla
+for cfg in SymS SymV SymSV; do cmp_paths "$cfg" -config $cfg.cfg Sym.tla; done
+for cfg in SymRichS SymRichV SymRichSV; do cmp_paths "$cfg" -config $cfg.cfg SymRich.tla; done
+jcheck "SYMMETRY, compiled: the invariant's trace" 'r["status"] == "invariant" and r["path"] == "compiled" and len(r["trace"]) == 9' "$T" -json -compiled -config SymRichS.cfg SymRich.tla
+
+# --- a function on 1..n indexed by a value known only at run time (a tuple, or a function on integers)
+cmp_paths "f[i] and [f EXCEPT ![i] = ..] on 1..n" -config FnIndex.cfg FnIndex.tla
+cmp_paths "a tuple meets a function on 1..n" -config FnIndexMix.cfg FnIndex.tla
+cmp_paths "<<>> meets a function on pairs" EmptyFn.tla
+both "a function on 1..n: index out of range" 'r["status"] == "error" and r["message"] == "sequence index out of range" and r["line"] == 13 and len(r["trace"]) == 2' -config FnIndexOutFn.cfg FnIndex.tla
+both "a tuple: index out of range" 'r["status"] == "error" and r["message"] == "sequence index out of range" and r["line"] == 14 and len(r["trace"]) == 2' -config FnIndexOutTuple.cfg FnIndex.tla
 
 # --- general temporal properties (automaton x state graph), WF/SF in a property
 jcheck "P1 under Spec: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP1Spec.cfg Ltl.tla

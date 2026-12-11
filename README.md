@@ -328,7 +328,7 @@ Done:
 - [x] `INSTANCE` (named and unnamed, `WITH`, `N!Op`), with refinement checked as an action property
 - [x] `LAMBDA` and operators as arguments (interpreter)
 - [x] General temporal properties and `WF`/`SF` inside properties (interpreter)
-- [x] `SYMMETRY` and `VIEW` (interpreter), `ALIAS` accepted
+- [x] `SYMMETRY` and `VIEW` (interpreter and compiled path), `ALIAS` accepted
 - [x] A profiled interpreter: per-state memo, scratch memory for big quantifiers
 - [x] Release binaries, a one-line installer and `tlz update`
 
@@ -336,7 +336,7 @@ Next:
 
 - [ ] PROPERTY together with CONSTRAINT, and action composition `\cdot`
 - [ ] `[][A]_v` action properties in the compiled path (the interpreter checks them today)
-- [ ] General temporal properties, operators as arguments and `SYMMETRY` in the compiled path
+- [ ] General temporal properties and operators as arguments in the compiled path
 - [ ] Distributed checking across machines
 
 ## Source layout

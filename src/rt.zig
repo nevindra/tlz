@@ -399,6 +399,13 @@ pub fn apply(comptime K: type, comptime V: type, f: Fn(K, V), k: K) ?V {
     return f.vals[i];
 }
 
+/// The error for f[k] with k outside the domain of f, a function on integers:
+/// as the interpreter's, which holds a function on 1..n as a sequence.
+pub fn domainMsg(keys: []const i64) []const u8 {
+    for (keys, 1..) |k, i| if (k != i) return "argument outside the function's domain";
+    return "sequence index out of range";
+}
+
 pub fn fnSet(comptime K: type, comptime V: type, a: std.mem.Allocator, f: Fn(K, V), i: usize, v: V) !Fn(K, V) {
     const vs = try a.dupe(V, f.vals);
     vs[i] = v;
@@ -430,6 +437,8 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
         .@"struct" => |s| {
             if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                // the empty function is <<>>
+                if (v.keys.len == 0) return w.writeAll("<<>>");
                 const is_seq = comptime @typeInfo(KT) == .int;
                 if (is_seq) {
                     // TLC prints a function on 1..n as a sequence
@@ -502,6 +511,93 @@ fn shapeEnd(comptime sh: []const u8) usize {
     }
 }
 
+// ---------------------------------------------------------------- symmetry
+
+/// A value of type T can hold a model value (an id a permutation may move).
+fn hasIds(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .@"enum" => true,
+        .pointer => |p| hasIds(p.child),
+        .@"struct" => |s| inline for (s.field_types) |FT| {
+            if (hasIds(FT)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// v with every model value m replaced by p[m] (m past the end: itself), as
+/// symmetry.zig's permute. `sh` is T's shape, which tells the sets (sorted
+/// again) from the sequences.
+pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, v: T, p: []const u32) !T {
+    if (comptime !hasIds(T)) return v;
+    switch (@typeInfo(T)) {
+        .@"enum" => {
+            const m = @intFromEnum(v);
+            return @enumFromInt(if (m < p.len) p[m] else m);
+        },
+        .pointer => |pt| {
+            const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+            const out = try a.alloc(pt.child, v.len);
+            for (v, out) |x, *o| o.* = try permute(pt.child, esh, a, x, p);
+            return if (sh[0] == 'S') normalize(pt.child, out) else out;
+        },
+        .@"struct" => |s| {
+            if (comptime isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                const vals = try a.alloc(VT, v.vals.len);
+                for (v.vals, vals) |x, *o| o.* = try permute(VT, vsh, a, x, p);
+                if (comptime !hasIds(KT)) return .{ .keys = v.keys, .vals = vals };
+                const keys = try a.alloc(KT, v.keys.len);
+                for (v.keys, keys) |k, *o| o.* = try permute(KT, ksh, a, k, p);
+                // keys back in order, values along
+                var i: usize = 1;
+                while (i < keys.len) : (i += 1) {
+                    var j = i;
+                    while (j > 0 and cmp(KT, keys[j - 1], keys[j]) == .gt) : (j -= 1) {
+                        std.mem.swap(KT, &keys[j - 1], &keys[j]);
+                        std.mem.swap(VT, &vals[j - 1], &vals[j]);
+                    }
+                }
+                return .{ .keys = keys, .vals = vals };
+            }
+            // a tuple or a record; a variant's missing fields stay zero
+            var out = v;
+            comptime var off: usize = 1;
+            inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                if (comptime std.mem.eql(u8, f, "__has")) continue;
+                const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
+                off += fsh.len;
+                if (present(T, v, i)) @field(out, f) = try permute(FT, fsh, a, @field(v, f), p);
+            }
+            return out;
+        },
+        else => return v,
+    }
+}
+
+/// The smallest image of a state under the SYMMETRY group (S.sym_maps, the
+/// identity left out), as symmetry.zig's canonical. Any total order gives one
+/// state per orbit; this is rt's.
+fn canonical(comptime S: type, a: std.mem.Allocator, st: S.State) !S.State {
+    const fields = @typeInfo(S.State).@"struct";
+    var best = st;
+    for (S.sym_maps) |p| {
+        var cand: S.State = undefined;
+        var order: std.math.Order = .eq;
+        inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+            if (order != .gt) {
+                @field(cand, f) = try permute(FT, S.var_shapes[i], a, @field(st, f), p);
+                if (order == .eq) order = cmp(FT, @field(cand, f), @field(best, f));
+            }
+        }
+        if (order == .lt) best = cand;
+    }
+    return best;
+}
+
 /// print, knowing from the type's shape which slices are sequences (<<...>>)
 /// and which are sets ({...}).
 pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
@@ -522,6 +618,7 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
                 const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
                 const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                if (v.keys.len == 0) return w.writeAll("<<>>");
                 if (comptime @typeInfo(KT) == .int) {
                     const seq = for (v.keys, 0..) |k, i| {
                         if (@as(i64, @intCast(k)) != @as(i64, @intCast(i + 1))) break false;
@@ -592,6 +689,7 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
             if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                if (v.keys.len == 0) return w.writeAll("[]");
                 if (comptime @typeInfo(KT) == .int) {
                     const seq = for (v.keys, 0..) |k, i| {
                         if (@as(i64, @intCast(k)) != @as(i64, @intCast(i + 1))) break false;
@@ -818,6 +916,23 @@ pub fn Search(comptime S: type) type {
             bound_hit: std.atomic.Value(u8) = .init(0),
         };
 
+        /// VIEW or SYMMETRY in the cfg: a state's fingerprint is not that of its values.
+        inline fn reduced() bool {
+            return S.has_view or S.sym_maps.len > 0;
+        }
+
+        /// The fingerprint under VIEW / SYMMETRY (as check.zig's reducedFp):
+        /// that of the view's value, or of the state's smallest image under
+        /// the symmetry group (the view is taken of that image).
+        fn reducedFp(c: *Ctx, st: *const S.State) !u64 {
+            var s = st.*;
+            if (S.sym_maps.len > 0) s = try canonical(S, c.a, s);
+            if (S.has_view) return mix(fp_seed, try S.view(c, &s, var_seed));
+            var fp: u64 = fp_seed;
+            inline for (fields.field_names, fields.field_types) |f, FT| fp = mix(fp, hash(FT, var_seed, @field(s, f)));
+            return fp;
+        }
+
         pub const Worker = struct {
             sh: *Shared,
             arena: std.heap.ArenaAllocator,
@@ -851,17 +966,25 @@ pub fn Search(comptime S: type) type {
             /// states of the current level expanded by this worker
             expanded: u64 = 0,
 
+            /// The fingerprint of a successor (or initial state); `same` has
+            /// bit i set when field i is the current state's, so its hash is reused.
+            inline fn fpOf(w: *Worker, st: *const S.State, comptime same: u64) !u64 {
+                if (reduced()) return reducedFp(w.ctx, st);
+                var fp: u64 = fp_seed;
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                    const h = if ((same >> i) & 1 != 0) w.cur_h[i] else hash(FT, var_seed, @field(st.*, f));
+                    fp = mix(fp, h);
+                }
+                return fp;
+            }
+
             /// A successor (or initial state); `same` has bit i set when
             /// field i is the current state's, so its hash is reused.
             pub fn emit(w: *Worker, st: S.State, comptime same: u64, comptime label: u32) !void {
                 if (w.mode != 0) return w.specialEmit(st, same, label);
                 w.generated += 1;
                 w.successors += 1;
-                var fp: u64 = fp_seed;
-                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
-                    const h = if ((same >> i) & 1 != 0) w.cur_h[i] else hash(FT, var_seed, @field(st, f));
-                    fp = mix(fp, h);
-                }
+                const fp = try w.fpOf(&st, same);
                 if (comptime S.has_live) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
                 if (w.sh.constrained) return w.emitConstrained(st, fp);
                 if (!w.sh.visited.insert(fp, w.cur_fp)) return;
@@ -908,12 +1031,7 @@ pub fn Search(comptime S: type) type {
             /// One successor of fairness action `fair_k` from the current state:
             /// a <<A>>_v step makes A enabled and marks its edge.
             fn fairEmit(w: *Worker, st: S.State, comptime same: u64) !void {
-                var fp: u64 = fp_seed;
-                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
-                    const h = if ((same >> i) & 1 != 0) w.cur_h[i] else hash(FT, var_seed, @field(st, f));
-                    fp = mix(fp, h);
-                }
-                fp = normFp(fp);
+                const fp = normFp(try w.fpOf(&st, same));
                 const k = w.fair_k;
                 if (S.fair_all[k]) {
                     if (fp == w.cur_fp) return;
@@ -971,12 +1089,7 @@ pub fn Search(comptime S: type) type {
 
             fn replayEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
                 if (w.replay_found != null) return;
-                var fp: u64 = fp_seed;
-                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
-                    const h = if ((same >> i) & 1 != 0) w.cur_h[i] else hash(FT, var_seed, @field(st, f));
-                    fp = mix(fp, h);
-                }
-                if (normFp(fp) != w.replay_target) return;
+                if (normFp(try w.fpOf(&st, same)) != w.replay_target) return;
                 var buf: std.ArrayList(u8) = .empty;
                 defer buf.deinit(pa);
                 var n: usize = 0;
@@ -1023,14 +1136,18 @@ pub fn Search(comptime S: type) type {
                 var rd = Reader{ .b = bytes };
                 const s = try rd.read(S.State, a);
                 w.cur = &s;
+                var c = Ctx{ .a = a };
+                w.ctx = &c;
                 var cfp: u64 = fp_seed;
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
                     w.cur_h[i] = hash(FT, var_seed, @field(s, f));
                     cfp = mix(cfp, w.cur_h[i]);
                 }
+                if (reduced()) cfp = reducedFp(&c, &s) catch |e| {
+                    if (e == error.EvalFailed) w.failEval();
+                    return e;
+                };
                 w.cur_fp = normFp(cfp);
-                var c = Ctx{ .a = a };
-                w.ctx = &c;
                 w.successors = 0;
                 if (comptime S.has_live) w.succ.clearRetainingCapacity();
                 S.next(&c, &s, w) catch |e| {
@@ -1457,6 +1574,13 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     const acons = try a.alloc(u32, rd.getVar());
     for (acons) |*x| x.* = @intCast(rd.getVar());
     S.aactive = acons;
+    const maps = try a.alloc([]const u32, rd.getVar());
+    for (maps) |*m| {
+        const t = try a.alloc(u32, rd.getVar());
+        for (t) |*x| x.* = @intCast(rd.getVar());
+        m.* = t;
+    }
+    S.sym_maps = maps;
     const fields = @typeInfo(S.State).@"struct";
     var obuf: [4096]u8 = undefined;
     var ofw = if (json) std.Io.File.stdout().writer(io, &obuf) else std.Io.File.stderr().writer(io, &obuf);

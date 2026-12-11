@@ -877,7 +877,6 @@ const Emitted = struct { code: []const u8, blob: []const u8 };
 /// Why the compiler cannot take a prepared spec although it parses it (the
 /// checks it does not do itself), or null.
 fn notCompilable(pr: *const Prep) ?[]const u8 {
-    if (pr.p.view != null or pr.p.sym.len > 0) return "VIEW and SYMMETRY are not supported by the compiler yet";
     for (pr.live.fair) |f| if (!f.cond) return "WF/SF inside a property is checked by the interpreter only";
     if (pr.live.auts.len > 0 or pr.live.atoms.len > 0) return "this temporal property is checked by the interpreter only";
     return null;
@@ -1498,6 +1497,9 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             // the interpreter first, on a fresh copy (the compiler's pass may have rewritten the AST)
             var arena2 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena2.deinit();
+            // its prepare() points ast.files into arena2: the compiled run needs them back
+            const files = ast.files;
+            defer ast.files = files;
             const a2 = arena2.allocator();
             const ipr = try a2.create(Prep);
             const pc2 = try prepare(a2, io, o, rep, ipr);

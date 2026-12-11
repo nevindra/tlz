@@ -243,6 +243,15 @@ pub const Compiler = struct {
                     for (ys) |y| e = try c.join(line, e, y);
                     return c.mk(.{ .seq = e });
                 },
+                // <<>> is also the empty function, of any domain
+                .func => |f| if (xs.len == 0) {
+                    return b;
+                } else if (f.k.* == .int or f.k.* == .unknown) {
+                    // <<a, b>> is [i \in 1..2 |-> ..]: a function on integers
+                    var v = f.v;
+                    for (xs) |x| v = try c.join(line, v, x);
+                    return c.mk(.{ .func = .{ .k = t_int, .v = v } });
+                },
                 else => {},
             },
             .rec => |fs| if (b.* == .rec) {
@@ -256,7 +265,11 @@ pub const Compiler = struct {
                 // records with different fields (or the same in another order)
                 return c.variantJoin(line, fs, b.rec);
             },
-            .func => |f| if (b.* == .func) return c.mk(.{ .func = .{ .k = try c.join(line, f.k, b.func.k), .v = try c.join(line, f.v, b.func.v) } }),
+            .func => |f| switch (b.*) {
+                .func => |g| return c.mk(.{ .func = .{ .k = try c.join(line, f.k, g.k), .v = try c.join(line, f.v, g.v) } }),
+                .tuple => |ys| if (ys.len == 0 or f.k.* == .int or f.k.* == .unknown) return c.join(line, b, a),
+                else => {},
+            },
             else => {},
         }
         // a record meeting a function on strings: they are both functions
@@ -590,7 +603,7 @@ pub const Compiler = struct {
                 return s.items;
             },
             .func => |ft| {
-                const f = v.func;
+                const f = try c.asFunc(v);
                 var s: std.ArrayList(u8) = .empty;
                 const kn = try c.zt(ft.k);
                 const vn = try c.zt(ft.v);
@@ -609,6 +622,20 @@ pub const Compiler = struct {
             },
             .unknown => return c.fail(0, "constant of unknown type", .{}),
         }
+    }
+
+    /// v as a function: a sequence is one on 1..Len.
+    fn asFunc(c: *Compiler, v: Value) Err!*const V.Func {
+        const xs = switch (v) {
+            .func => |f| return f,
+            .seq => |xs| xs,
+            else => return c.fail(0, "constant is not a function", .{}),
+        };
+        const ks = try c.a.alloc(Value, xs.len);
+        for (ks, 1..) |*k, i| k.* = .{ .int = @intCast(i) };
+        const f = try c.a.create(V.Func);
+        f.* = .{ .keys = ks, .vals = xs };
+        return f;
     }
 
     /// A precomputed value as code, when its type is fully known.
@@ -1037,6 +1064,28 @@ pub const Compiler = struct {
                     try s.appendSlice(c.a, " }))");
                     return .{ .code = s.items, .ty = st };
                 }
+                if (expect) |e| if (e.* == .func and xs.len == 0) return c.typed(".{ .keys = &.{}, .vals = &.{} }", e);
+                if (expect) |e| if (e.* == .func and e.func.k.* == .int) {
+                    // where a function on 1..n is expected: one
+                    var vt: T = e.func.v;
+                    const codes = try c.a.alloc([]const u8, xs.len);
+                    for (xs, codes) |x_, *code| {
+                        const v = try c.expr(x_, env, path, vt);
+                        vt = try c.join(x_.line, vt, v.ty);
+                        code.* = v.code;
+                    }
+                    const ft = try c.mk(.{ .func = .{ .k = t_int, .v = vt } });
+                    if (!c.final) return .{ .code = "", .ty = ft };
+                    const vn = try c.zt(vt);
+                    var s: std.ArrayList(u8) = .empty;
+                    try s.print(c.a, "rt.Fn(i64, {s}){{ .keys = try rt.range(c.a, 1, {d}), .vals = try c.a.dupe({s}, &[_]{s}{{ ", .{ vn, xs.len, vn, vn });
+                    for (codes, 0..) |code, i| {
+                        if (i > 0) try s.appendSlice(c.a, ", ");
+                        try s.appendSlice(c.a, code);
+                    }
+                    try s.appendSlice(c.a, " }) }");
+                    return .{ .code = s.items, .ty = ft };
+                };
                 const ets = try c.a.alloc(T, xs.len);
                 var s: std.ArrayList(u8) = .empty;
                 try s.appendSlice(c.a, ".{ ");
@@ -1124,18 +1173,35 @@ pub const Compiler = struct {
                     .func => |ft| {
                         const k = try c.expr(x.args[0], env, path, ft.k);
                         if (!c.final) return .{ .code = "", .ty = ft.v };
+                        if (ft.k.* == .int) {
+                            // the interpreter holds a function on 1..n as a sequence: its message
+                            const lbl = try c.fresh("b");
+                            const fv = try c.fresh("f");
+                            return .{ .code = try c.pr("({s}: {{ const {s} = {s}; break :{s} rt.apply(i64, {s}, {s}, {s}) orelse return c.fail({d}, rt.domainMsg({s}.keys)); }})", .{
+                                lbl, fv, f.code, lbl, try c.zt(ft.v), fv, k.code, n.line, fv,
+                            }), .ty = ft.v };
+                        }
                         return .{ .code = try c.pr("(rt.apply({s}, {s}, {s}, {s}) orelse return c.fail({d}, \"argument outside the function's domain\"))", .{
                             try c.zt(ft.k), try c.zt(ft.v), f.code, k.code, n.line,
                         }), .ty = ft.v };
                     },
                     .tuple => |ts| {
-                        const a0 = x.args[0];
-                        const idx: i64 = if (a0.data == .num) a0.data.num else if (a0.kval) |kp| blk: {
-                            const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
-                            break :blk if (v == .int) v.int else return c.fail(n.line, "tuple index must be a constant", .{});
-                        } else return c.fail(n.line, "tuple index must be a constant", .{});
-                        if (idx < 1 or idx > ts.len) return c.fail(n.line, "tuple index out of range", .{});
-                        return .{ .code = try c.pr("{s}.@\"{d}\"", .{ f.code, idx - 1 }), .ty = ts[@intCast(idx - 1)] };
+                        if (constIndex(x.args[0])) |idx| {
+                            if (idx < 1 or idx > ts.len) return c.fail(n.line, "tuple index out of range", .{});
+                            return .{ .code = try c.pr("{s}.@\"{d}\"", .{ f.code, idx - 1 }), .ty = ts[@intCast(idx - 1)] };
+                        }
+                        // an index known only at run time (a function on 1..n): one
+                        // branch per element, so they must share a type
+                        const et = try c.tupleElem(n.line, ts);
+                        const k = try c.intEx(x.args[0], env, path);
+                        if (!c.final) return .{ .code = "", .ty = et };
+                        const lbl = try c.fresh("b");
+                        const tn = try c.fresh("t");
+                        var arms: std.ArrayList(u8) = .empty;
+                        for (0..ts.len) |i| try arms.print(c.a, "{d} => {s}.@\"{d}\", ", .{ i + 1, tn, i });
+                        return .{ .code = try c.pr("({s}: {{ const {s} = {s}; break :{s} switch ({s}) {{ {s}else => return c.fail({d}, \"sequence index out of range\"), }}; }})", .{
+                            lbl, tn, f.code, lbl, k, arms.items, n.line,
+                        }), .ty = et };
                     },
                     .seq => |et| {
                         const k = try c.intEx(x.args[0], env, path);
@@ -1199,6 +1265,25 @@ pub const Compiler = struct {
             if (v == .str) return v.str;
         }
         return null;
+    }
+
+    /// The value of a constant integer argument (t[2]).
+    fn constIndex(n: *const Node) ?i64 {
+        if (n.data == .num) return n.data.num;
+        if (n.kval) |kp| {
+            const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
+            if (v == .int) return v.int;
+        }
+        return null;
+    }
+
+    /// The one type of a tuple's elements, for an index known only at run time.
+    fn tupleElem(c: *Compiler, line: u32, ts: []const T) Err!T {
+        var et: T = t_unknown;
+        for (ts) |t| et = try c.join(line, et, t);
+        if (c.final) for (ts) |t| if (!tyEql(t, et))
+            return c.fail(line, "a tuple whose elements differ in type, indexed by a value known only at run time", .{});
+        return et;
     }
 
     const RecTarget = struct { d: *ast.Def, env: Env };
@@ -1459,6 +1544,46 @@ pub const Compiler = struct {
                             lbl, qv, en, base.code, iv, k, iv, iv, qv, lbl, qv, iv, iv, iv, en, qv, iv, iv, inner.code, lbl, en, iv,
                         }), .ty = base.ty };
                     },
+                    .tuple => |ts| {
+                        const r = try c.fresh("r");
+                        if (constIndex(args[0])) |idx| {
+                            // outside the domain: EXCEPT leaves the function as it is
+                            if (idx < 1 or idx > ts.len) return base;
+                            const i: usize = @intCast(idx - 1);
+                            const inner = try c.update(n, .{ .code = try c.pr("{s}.@\"{d}\"", .{ r, i }), .ty = ts[i] }, path_[1..], val, env, path);
+                            const out = try c.a.dupe(T, ts);
+                            out[i] = try c.join(n.line, ts[i], inner.ty);
+                            const ty = try c.mk(.{ .tuple = out });
+                            if (!c.final) return .{ .code = "", .ty = ty };
+                            if (!tyEql(ty, base.ty)) return c.fail(n.line, "EXCEPT changes the type of a tuple's element", .{});
+                            return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; {s}.@\"{d}\" = {s}; break :{s} {s}; }})", .{
+                                lbl, r, try c.zt(base.ty), base.code, r, i, inner.code, lbl, r,
+                            }), .ty = base.ty };
+                        }
+                        // an index known only at run time: read the element, update
+                        // it, write it back (one branch per index)
+                        const et = try c.tupleElem(n.line, ts);
+                        const k = try c.intEx(args[0], env, path);
+                        const ev = try c.fresh("e");
+                        const inner = try c.update(n, .{ .code = ev, .ty = et }, path_[1..], val, env, path);
+                        const nt = try c.join(n.line, et, inner.ty);
+                        const out = try c.a.alloc(T, ts.len);
+                        for (out, ts) |*o, t| o.* = try c.join(n.line, t, nt);
+                        const ty = try c.mk(.{ .tuple = out });
+                        if (!c.final) return .{ .code = "", .ty = ty };
+                        if (!tyEql(ty, base.ty)) return c.fail(n.line, "EXCEPT changes the type of a tuple's elements", .{});
+                        const kn = try c.fresh("k");
+                        var reads: std.ArrayList(u8) = .empty;
+                        var writes: std.ArrayList(u8) = .empty;
+                        for (0..ts.len) |i| {
+                            try reads.print(c.a, "{d} => {s}.@\"{d}\", ", .{ i + 1, r, i });
+                            try writes.print(c.a, "{d} => {s}.@\"{d}\" = v_{s}, ", .{ i + 1, r, i, ev });
+                        }
+                        return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; const {s}: i64 = {s}; const {s}: {s} = switch ({s}) {{ {s}else => break :{s} {s}, }}; rt.touch({s}); const v_{s}: {s} = {s}; switch ({s}) {{ {s}else => unreachable, }} break :{s} {s}; }})", .{
+                            lbl, r,  try c.zt(base.ty), base.code, kn, k, ev, try c.zt(et), kn, reads.items, lbl, r,
+                            ev,  ev, try c.zt(et),      inner.code, kn, writes.items, lbl, r,
+                        }), .ty = base.ty };
+                    },
                     .unknown => return c.unknownEx(n, "an EXCEPT base"),
                     else => return c.fail(n.line, "EXCEPT ![..] on a {s}", .{try c.describe(base.ty)}),
                 }
@@ -1475,6 +1600,7 @@ pub const Compiler = struct {
                 return switch (f.ty.*) {
                     .func => |ft| .{ .code = try c.pr("{s}.keys", .{f.code}), .ty = try c.mk(.{ .set = ft.k }) },
                     .seq => .{ .code = try c.pr("(try rt.range(c.a, 1, @intCast({s}.len)))", .{f.code}), .ty = try c.mk(.{ .set = t_int }) },
+                    .tuple => |ts| .{ .code = try c.pr("(try rt.range(c.a, 1, {d}))", .{ts.len}), .ty = try c.mk(.{ .set = t_int }) },
                     .unknown => c.unknownEx(n, "DOMAIN"),
                     else => c.fail(n.line, "DOMAIN of a {s}", .{try c.describe(f.ty)}),
                 };
@@ -1963,6 +2089,8 @@ pub const Compiler = struct {
         preds: []const []const u8 = &.{},
         fair: []const []const u8 = &.{},
         subs: []const []const u8 = &.{},
+        /// the cfg's VIEW, over s
+        view: ?Ex = null,
     };
 
     /// An interpreter environment (values bound by \A over constant sets) as
@@ -2061,6 +2189,10 @@ pub const Compiler = struct {
             code.* = e.code;
         }
         var parts = Parts{ .init = init, .next = next, .invs = invs, .acs = acs };
+        if (c.p.view) |vn| {
+            parts.view = try c.expr(vn, null, null, null);
+            if (c.final and !known(parts.view.?.ty)) return c.fail(vn.line, "cannot infer the type of the VIEW", .{});
+        }
         if (c.live) |lv| try c.genLive(lv, &parts);
         return parts;
     }
@@ -2263,10 +2395,11 @@ fn encodeValue(c: *Compiler, out: *std.ArrayList(u8), v: Value, t: T) Err!void {
             }
         },
         .func => |ft| {
-            try putVar(out, a, v.func.keys.len);
-            for (v.func.keys) |k| try encodeValue(c, out, k, ft.k);
-            try putVar(out, a, v.func.vals.len);
-            for (v.func.vals) |x| try encodeValue(c, out, x, ft.v);
+            const f = try c.asFunc(v);
+            try putVar(out, a, f.keys.len);
+            for (f.keys) |k| try encodeValue(c, out, k, ft.k);
+            try putVar(out, a, f.vals.len);
+            for (f.vals) |x| try encodeValue(c, out, x, ft.v);
         },
         .unknown => return c.fail(0, "constant of unknown type", .{}),
     }
@@ -2334,6 +2467,12 @@ pub fn constsBlob(c: *Compiler, check_deadlock: bool) Err![]const u8 {
     }
     try putVar(&out, c.a, c.acands.items.len);
     for (0..c.acands.items.len) |i| try putVar(&out, c.a, i);
+    // SYMMETRY: the group's permutations of model values, as tables
+    try putVar(&out, c.a, c.p.sym.len);
+    for (c.p.sym) |m| {
+        try putVar(&out, c.a, m.len);
+        for (m) |x| try putVar(&out, c.a, x);
+    }
     return out.items;
 }
 
@@ -2456,6 +2595,13 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     for (parts.acs, 0..) |code, i| try out.print(a, "        {d} => return {s},\n", .{ i, code });
     try out.appendSlice(a, "        else => return error.NotAnActionConstraint,\n    }\n}\n\n");
     try out.appendSlice(a, "pub fn actionOk(c: *rt.Ctx, s: *const State, t: *const State) anyerror!bool {\n    for (aactive) |i| if (!try aholds(c, s, t, i)) return false;\n    return true;\n}\n\n");
+    // VIEW (its value's hash) and SYMMETRY (the group's permutations, from the cfg)
+    try out.print(a, "pub const has_view = {};\n", .{parts.view != null});
+    try out.appendSlice(a, "pub fn view(c: *rt.Ctx, s: *const State, h: u64) anyerror!u64 {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n");
+    if (parts.view) |v| {
+        try out.print(a, "    return rt.hash({s}, h, {s});\n}}\n\n", .{ try c.zt(v.ty), v.code });
+    } else try out.appendSlice(a, "    return h;\n}\n\n");
+    try out.appendSlice(a, "pub var sym_maps: []const []const u32 = &.{};\n\n");
     try out.appendSlice(a, c.fn_decls.items);
     // record types (zt may have added more while printing the above)
     var i: usize = 0;
