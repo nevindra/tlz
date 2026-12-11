@@ -27,16 +27,4 @@ jobs:
         run: bash tests/liveness/run.sh
       - name: Agent interface
         run: bash tests/agent/run.sh
-
-  build:
-    # the release targets still cross-compile
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dstrip=true
+# The release targets are cross-compiled only on a tag, in release.yml.
