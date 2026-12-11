@@ -95,6 +95,23 @@ does not take yet; with the binary already built:
 Model A's largest config, 121 million states: **25 s and 12.9 GB** in tlz, 393 s and 15.4 GB
 in everystate.
 
+Resources in the same runs. Peak memory is the largest of a model's configs; CPU time is the sum
+over its configs, all threads counted:
+
+| model | peak memory, tlz | peak memory, everystate | CPU time, tlz | CPU time, everystate |
+|---|---:|---:|---:|---:|
+| Model A | **12.9 GB** | 15.8 GB | **646 s** | 10,503 s |
+| Model B | 13.0 GB | **10.2 GB** | **257 s** | 1,429 s |
+| Model C | **3.2 GB** | 9.6 GB | **105 s** | 960 s |
+| Model D | 1.7 GB | **1.4 GB** | **92 s** | 523 s |
+| Model E | 6.3 GB | **4.1 GB** | **43 s** | 231 s |
+| Model F | **3.1 GB** | 6.1 GB | **32 s** | 2,125 s |
+| Model G | **0.8 GB** | 1.0 GB | **12 s** | 104 s |
+| all 217 configs | | | **20 min** | 265 min |
+
+tlz takes more memory than everystate on Models B, D and E, and less on the other four. It uses
+13× less CPU time in all.
+
 **tlaplus/Examples.** 122 models (exhaustive search, at most 5 s in TLC), one worker each, on a
 4-core Linux machine. tlz runs 112 of them to the expected result; the others stop with an
 error that says why (PROPERTY together with CONSTRAINT, action composition `\cdot`, `IOEnv`).
