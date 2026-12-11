@@ -32,7 +32,7 @@ done
 jcheck "json setup unsupported cfg" 'r["kind"] == "unsupported" and r["line"] == 3 and r["file"] == "Sym.cfg" and code == 151' "$T" -json -config Sym.cfg Viol.tla
 jcheck "json setup INSTANCE" 'r["kind"] == "unsupported" and r["line"] == 4 and code == 150' "$T" -json Inst.tla
 jcheck "parse error after a valid ENABLED is the parse error" 'r["kind"] == "parse" and r["line"] == 9' "$T" -json EnabledTypo.tla
-jcheck "RECURSIVE: unsupported, with a fix" 'r["kind"] == "unsupported" and "delete" in r["hint"]' "$T" -json Rec.tla
+jcheck "RECURSIVE declarations are accepted" 'r["status"] == "ok" and code == 0' "$T" -json Rec.tla
 jcheck "json typo hint" '"did you mean" in r["hint"] and r["col"] == 26 and r["line"] == 5' "$T" -json Typo.tla
 jcheck "json cfg typo hint" "\"'Inv'\" in r[\"hint\"] and r[\"line\"] == 3" "$T" -json -config TypoInv.cfg Viol.tla
 jcheck "json unknown option" "\"'workers'\" in r[\"hint\"] and code == 151" "$T" -json -workerz 2 Viol.tla

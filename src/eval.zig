@@ -82,6 +82,7 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "SortSeq", .sort_seq },
     .{ "\\o", .concat },
     .{ "\\circ", .concat },
+    .{ "CHOOSE x : x \\notin", .none_of },
 });
 
 pub fn isBuiltin(name: []const u8) bool {
@@ -275,6 +276,39 @@ pub const Resolver = struct {
 };
 
 /// TRUE when evaluating n can read a state variable.
+/// Marks every module definition n refers to, directly or not, as used.
+pub fn markUsed(n: *Node) void {
+    walk(*Node, n);
+}
+
+pub fn markDef(d: *ast.Def) void {
+    if (d.used) return;
+    d.used = true;
+    walk(*Node, d.body);
+    if (d.fn_binds) |bs| for (bs) |b| walk(*Node, b.set);
+}
+
+/// Visits the nodes and definitions in x (a node's payload, or a part of it).
+fn walk(comptime T: type, x: T) void {
+    switch (@typeInfo(T)) {
+        .pointer => |p| switch (p.size) {
+            .one => if (p.child == Node) {
+                switch (x.data) {
+                    inline else => |payload| walk(@TypeOf(payload), payload),
+                }
+            } else if (p.child == ast.Def) markDef(x),
+            .slice => if (p.child != u8 and p.child != []const u8) for (x) |e| walk(p.child, e),
+            else => {},
+        },
+        .optional => |o| if (x) |v| walk(o.child, v),
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |f, FT| walk(FT, @field(x, f)),
+        .@"union" => switch (x) {
+            inline else => |payload| walk(@TypeOf(payload), payload),
+        },
+        else => {},
+    }
+}
+
 pub fn readsState(n: *const Node) bool {
     return switch (n.data) {
         .num, .str, .boolean, .boolean_set, .at => false,
@@ -618,6 +652,8 @@ pub const Ctx = struct {
         if (c.init_mode or c.primed) {
             return c.next[i] orelse c.fail(n, "variable '{s}' read before it is assigned", .{c.p.var_names[i]});
         }
+        // no state: an ASSUME, or a definition evaluated before the search
+        if (i >= c.cur.len) return c.fail(n, "variable '{s}' read where there is no state (in an ASSUME?)", .{c.p.var_names[i]});
         return c.cur[i];
     }
 
@@ -1086,6 +1122,12 @@ pub const Ctx = struct {
                 if (d <= 0) return c.fail(n, "% by a non-positive number", .{});
                 return .{ .int = @mod(try c.evalInt(l, env), d) };
             },
+            .pow => {
+                const b = try c.evalInt(l, env);
+                const e = try c.evalInt(r, env);
+                if (e < 0) return c.fail(n, "negative exponent", .{});
+                return .{ .int = std.math.powi(i64, b, e) catch return c.fail(n, "integer overflow in ^", .{}) };
+            },
             .leadsto => return c.fail(n, "~> in an expression", .{}),
             .fn_single => {
                 const ks = try c.a.alloc(Value, 1);
@@ -1231,6 +1273,9 @@ pub const Ctx = struct {
                 xs[s.len] = try c.eval(args[1], env);
                 return .{ .seq = xs };
             },
+            // TLC does not evaluate an unbounded CHOOSE either; a cfg gives such a
+            // definition a model value instead (Faded = Faded)
+            .none_of => return c.fail(n, "TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x), or give the definition a model value in the cfg (NAME = NAME).", .{}),
             .concat => {
                 const s = try c.seqOf(n, try c.eval(args[0], env));
                 const t = try c.seqOf(n, try c.eval(args[1], env));

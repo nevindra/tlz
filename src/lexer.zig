@@ -27,6 +27,8 @@ pub const Tag = enum {
     at_at, // @@
     colon_gt, // :>
     underscore,
+    caret, // ^
+    colon_colon, // :: (a label)
     def_eq, // ==
     sep, // ---- (4 or more)
     end_module, // ==== (4 or more)
@@ -289,6 +291,7 @@ pub const Lexer = struct {
             .{ .s = "..", .t = .dotdot },
             .{ .s = "@@", .t = .at_at },
             .{ .s = ":>", .t = .colon_gt },
+            .{ .s = "::", .t = .colon_colon },
         };
         for (multis) |m| if (std.mem.startsWith(u8, rest, m.s)) return tok(l, m.t, m.s.len, start, line, c0);
 
@@ -306,6 +309,7 @@ pub const Lexer = struct {
             '!' => .bang,
             '@' => .at,
             '_' => .underscore,
+            '^' => .caret,
             '=' => .eq,
             '#' => .neq,
             '<' => .lt,

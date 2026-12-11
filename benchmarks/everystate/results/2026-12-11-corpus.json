@@ -1,0 +1,2816 @@
+{
+ "date": "2026-12-11",
+ "tlz": "0.1.0 + coverage work (after 089dfe6)",
+ "everystate": "0.4.6",
+ "machine": "Linux, 4 cores",
+ "workers": 1,
+ "examples_rev": "efba04f0a2b0bafea3959d7564c0a3d4019b1cea",
+ "models": [
+  {
+   "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.15,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 0,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.044,
+    "wall_cold": 0.057
+   }
+  },
+  {
+   "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.374,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 0,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 1.185,
+    "wall_cold": 1.382
+   }
+  },
+  {
+   "model": "Chameneos/Chameneos.cfg",
+   "expect": "success",
+   "expectDistinct": 34534,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 34534,
+    "wall": 0.494,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 34534,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.687,
+    "wall_cold": 0.896
+   }
+  },
+  {
+   "model": "CigaretteSmokers/CigaretteSmokers.cfg",
+   "expect": "success",
+   "expectDistinct": 6,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 6,
+    "wall": 0.131,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "CigaretteSmokers.tla:32:15: expected ) (near '(')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.002
+   }
+  },
+  {
+   "model": "CoffeeCan/CoffeeCan100Beans.cfg",
+   "expect": "success",
+   "expectDistinct": 5150,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 5150,
+    "wall": 0.216,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "CoffeeCan100Beans.cfg: EventuallyTerminates: unsupported temporal formula at line 93",
+    "wall_warm": 0.021,
+    "wall_cold": 0.018
+   }
+  },
+  {
+   "model": "DieHard/DieHard.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 14,
+    "wall": 0.155,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 13,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.045,
+    "wall_cold": 0.044
+   }
+  },
+  {
+   "model": "DieHard/MCDieHarder.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 14,
+    "wall": 0.127,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 13,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.045,
+    "wall_cold": 0.051
+   }
+  },
+  {
+   "model": "DieHard/MCDieHardest.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 11566,
+    "wall": 0.337,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "DieHardest.tla:73:7: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.006
+   }
+  },
+  {
+   "model": "DiningPhilosophers/DiningPhilosophers.cfg",
+   "expect": "success",
+   "expectDistinct": 58,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 58,
+    "wall": 0.133,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "error",
+    "kind": null,
+    "distinct": 0,
+    "path": "interp",
+    "exit": 255,
+    "msg": "temporal operator in an expression",
+    "wall_warm": 0.013,
+    "wall_cold": 0.011
+   }
+  },
+  {
+   "model": "DiningPhilosophers/DiningPhilosophersPCal.cfg",
+   "expect": "success",
+   "expectDistinct": 67,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 67,
+    "wall": 0.134,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 67,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.199,
+    "wall_cold": 0.242
+   }
+  },
+  {
+   "model": "DiningPhilosophers/DiningPhilosophers_anim.cfg",
+   "expect": "success",
+   "expectDistinct": 58,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 58,
+    "wall": 0.154,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "DiningPhilosophers_anim.tla:154:7: expected an expression (near '_')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.007
+   }
+  },
+  {
+   "model": "FiniteMonotonic/MCCRDT.cfg",
+   "expect": "success",
+   "expectDistinct": 25000,
+   "everystate": {
+    "correct": false,
+    "status": "assumption",
+    "distinct": 0,
+    "wall": 0.144,
+    "exit": 10
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCCRDT.tla:15: unknown identifier 'Min'",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "FiniteMonotonic/MCDistributedReplicatedLog.cfg",
+   "expect": "liveness failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "liveness",
+    "distinct": 37,
+    "wall": 0.19,
+    "exit": 13
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "MCDistributedReplicatedLog.cfg: VIEW is not supported yet",
+    "wall_warm": 0.001,
+    "wall_cold": 0.008
+   }
+  },
+  {
+   "model": "FiniteMonotonic/MCReplicatedLog.cfg",
+   "expect": "success",
+   "expectDistinct": 1363,
+   "everystate": {
+    "correct": false,
+    "status": "assumption",
+    "distinct": 0,
+    "wall": 0.134,
+    "exit": 10
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCReplicatedLog.tla:17: unknown identifier 'Min'",
+    "wall_warm": 0.005,
+    "wall_cold": 0.007
+   }
+  },
+  {
+   "model": "FlashProtocol/MCFlashWithMutex.cfg",
+   "expect": "success",
+   "expectDistinct": 2024,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 2024,
+    "wall": 0.214,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "MCFlashWithMutex.cfg: SYMMETRY is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.008
+   }
+  },
+  {
+   "model": "GameOfLife/GameOfLife.cfg",
+   "expect": "success",
+   "expectDistinct": 65536,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 65536,
+    "wall": 18.157,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "GameOfLife.tla:19:4: expected bound variable (near '<<')",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "GermanProtocol/MCGermanCMPWithMutex.cfg",
+   "expect": "success",
+   "expectDistinct": 1107,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1107,
+    "wall": 0.201,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "MCGermanCMPWithMutex.cfg: SYMMETRY is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "GermanProtocol/MCGermanControl.cfg",
+   "expect": "success",
+   "expectDistinct": 735,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 735,
+    "wall": 0.205,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCGermanControl.tla:11:1: expected == (near 'Refinement')",
+    "wall_warm": 0.001,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "GermanProtocol/MCGermanData.cfg",
+   "expect": "success",
+   "expectDistinct": 852,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 852,
+    "wall": 0.198,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "GermanData.tla:161:13: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "LearnProofs/MCFindHighest.cfg",
+   "expect": "success",
+   "expectDistinct": 742,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 742,
+    "wall": 0.235,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 742,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.067,
+    "wall_cold": 0.076
+   }
+  },
+  {
+   "model": "LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg",
+   "expect": "success",
+   "expectDistinct": 8554,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 8554,
+    "wall": 0.235,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "ZSequences.tla:8:7: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.007
+   }
+  },
+  {
+   "model": "LoopInvariance/MCBinarySearch.cfg",
+   "expect": "success",
+   "expectDistinct": 27953,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 27953,
+    "wall": 2.01,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 27953,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 10.883,
+    "wall_cold": 11.039
+   }
+  },
+  {
+   "model": "LoopInvariance/MCQuicksort.cfg",
+   "expect": "success",
+   "expectDistinct": 4548,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4548,
+    "wall": 5.336,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "Quicksort.tla:54:3: expected == (near '*')",
+    "wall_warm": 0.004,
+    "wall_cold": 0.01
+   }
+  },
+  {
+   "model": "Majority/MCMajority.cfg",
+   "expect": "success",
+   "expectDistinct": 2733,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 2733,
+    "wall": 0.271,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCMajority.tla:15:1: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "MissionariesAndCannibals/MissionariesAndCannibals.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 61,
+    "wall": 0.135,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 60,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.077,
+    "wall_cold": 0.057
+   }
+  },
+  {
+   "model": "Moving_Cat_Puzzle/CatEvenBoxes.cfg",
+   "expect": "success",
+   "expectDistinct": 48,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 48,
+    "wall": 0.123,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 48,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.017,
+    "wall_cold": 0.028
+   }
+  },
+  {
+   "model": "Moving_Cat_Puzzle/CatOddBoxes.cfg",
+   "expect": "success",
+   "expectDistinct": 30,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 30,
+    "wall": 0.161,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 30,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.029,
+    "wall_cold": 0.018
+   }
+  },
+  {
+   "model": "N-Queens/Queens.toolbox/FourQueens/MC.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 40,
+    "wall": 0.133,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 39,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.058,
+    "wall_cold": 0.053
+   }
+  },
+  {
+   "model": "N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 40,
+    "wall": 0.111,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 39,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.057,
+    "wall_cold": 0.048
+   }
+  },
+  {
+   "model": "NanoBlockchain/MCNanoSmall.cfg",
+   "expect": "success",
+   "expectDistinct": 3003,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 3003,
+    "wall": 0.299,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCNano.tla:39:16: expected a definition (near '(')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "Paxos/MCConsensus.cfg",
+   "expect": "success",
+   "expectDistinct": 4,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4,
+    "wall": 0.128,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 4,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.054,
+    "wall_cold": 0.041
+   }
+  },
+  {
+   "model": "Paxos/MCPaxos.cfg",
+   "expect": "success",
+   "expectDistinct": 25,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 25,
+    "wall": 0.149,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCPaxos.tla:14:19: expected a definition (near '!')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "Paxos/MCVoting.cfg",
+   "expect": "success",
+   "expectDistinct": 77,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 77,
+    "wall": 0.149,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCVoting.tla:27:22: expected a definition (near '!')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "PaxosHowToWinATuringAward/MCConsensus.cfg",
+   "expect": "success",
+   "expectDistinct": 4,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4,
+    "wall": 0.133,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 4,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.06,
+    "wall_cold": 0.052
+   }
+  },
+  {
+   "model": "PaxosHowToWinATuringAward/MCPaxosTiny.cfg",
+   "expect": "success",
+   "expectDistinct": 3921,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 3921,
+    "wall": 1.487,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCPaxos.tla:41:2: expected a definition (near '!')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.002
+   }
+  },
+  {
+   "model": "PaxosHowToWinATuringAward/MCVoting.cfg",
+   "expect": "success",
+   "expectDistinct": 6752,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 6752,
+    "wall": 1.876,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCVoting.tla:35:2: expected a definition (near '!')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.002
+   }
+  },
+  {
+   "model": "Prisoners/Prisoners.cfg",
+   "expect": "success",
+   "expectDistinct": 214,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 214,
+    "wall": 0.106,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 214,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.068,
+    "wall_cold": 0.055
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/Prisoner.cfg",
+   "expect": "success",
+   "expectDistinct": 16,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 16,
+    "wall": 0.129,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 16,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.07,
+    "wall_cold": 0.046
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/PrisonerLightUnknown.cfg",
+   "expect": "success",
+   "expectDistinct": 62,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 62,
+    "wall": 0.14,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 62,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.077,
+    "wall_cold": 0.054
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/PrisonerSolo.cfg",
+   "expect": "success",
+   "expectDistinct": 2,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 2,
+    "wall": 0.134,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 2,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.01,
+    "wall_cold": 0.011
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg",
+   "expect": "success",
+   "expectDistinct": 4,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4,
+    "wall": 0.144,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 4,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.009,
+    "wall_cold": 0.011
+   }
+  },
+  {
+   "model": "ReadersWriters/MC.cfg",
+   "expect": "success",
+   "expectDistinct": 21527,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 21527,
+    "wall": 1.543,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "ReadersWriters.tla:25: unknown identifier 'SelectSeq'",
+    "wall_warm": 0.004,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg",
+   "expect": "success",
+   "expectDistinct": 2881,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 2881,
+    "wall": 0.279,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "SPA_Attack_New.tla:334:21: expected an expression (near '^')",
+    "wall_warm": 0.009,
+    "wall_cold": 0.015
+   }
+  },
+  {
+   "model": "SDP_Verification/SDP_Attack_Spec/MC.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 526,
+    "wall": 0.164,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "SPA_Attack.tla:328:21: expected an expression (near '^')",
+    "wall_warm": 0.008,
+    "wall_cold": 0.016
+   }
+  },
+  {
+   "model": "SimplifiedFastPaxos/Paxos.cfg",
+   "expect": "success",
+   "expectDistinct": 1207,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1207,
+    "wall": 1.651,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "Paxos.cfg: SYMMETRY is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "SlidingPuzzles/SlidingPuzzles.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 24005,
+    "wall": 2.385,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "SlidingPuzzles.tla:24:15: expected ) (near '(')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "SpanningTree/SpanTree.cfg",
+   "expect": "success",
+   "expectDistinct": 1236,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1236,
+    "wall": 0.216,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "SpanTree.cfg: Liveness: unsupported temporal formula at line 118",
+    "wall_warm": 0.005,
+    "wall_cold": 0.007
+   }
+  },
+  {
+   "model": "SpanningTree/SpanTreeRandom.cfg",
+   "expect": "success",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 65396,
+    "wall": 5.366,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "SpanTreeRandom.tla:15: unknown identifier 'RandomElement'",
+    "wall_warm": 0.003,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "SpanningTree/SpanTreeTest4Nodes.cfg",
+   "expect": "success",
+   "expectDistinct": 3984,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 3984,
+    "wall": 0.345,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "SpanTreeTest4Nodes.cfg: Safety: unsupported temporal formula at line 58",
+    "wall_warm": 0.218,
+    "wall_cold": 0.214
+   }
+  },
+  {
+   "model": "SpecificationRefinement/abstract.cfg",
+   "expect": "success",
+   "expectDistinct": 4,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4,
+    "wall": 0.106,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 4,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.015,
+    "wall_cold": 0.009
+   }
+  },
+  {
+   "model": "SpecificationRefinement/bad.cfg",
+   "expect": "liveness failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "action-property",
+    "distinct": 12,
+    "wall": 0.14,
+    "exit": 13
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "bad.tla:40:3: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "SpecificationRefinement/good.cfg",
+   "expect": "success",
+   "expectDistinct": 9,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 9,
+    "wall": 0.122,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "good.tla:49:3: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg",
+   "expect": "success",
+   "expectDistinct": 3528,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 3528,
+    "wall": 0.274,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "MCInnerSequential.cfg: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported",
+    "wall_warm": 0.002,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg",
+   "expect": "success",
+   "expectDistinct": 12,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 12,
+    "wall": 0.141,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 12,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.056,
+    "wall_cold": 0.045
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AsynchronousInterface/Channel.cfg",
+   "expect": "success",
+   "expectDistinct": 12,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 12,
+    "wall": 0.125,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 12,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.046,
+    "wall_cold": 0.062
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AsynchronousInterface/PrintValues.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.12,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 0,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.057,
+    "wall_cold": 0.043
+   }
+  },
+  {
+   "model": "SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
+   "expect": "success",
+   "expectDistinct": 4408,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4408,
+    "wall": 0.18,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MemoryInterface.tla:3:16: expected a definition (near '(')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+   "expect": "success",
+   "expectDistinct": 5196,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 5196,
+    "wall": 0.667,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MemoryInterface.tla:3:16: expected a definition (near '(')",
+    "wall_warm": 0.004,
+    "wall_cold": 0.007
+   }
+  },
+  {
+   "model": "SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
+   "expect": "success",
+   "expectDistinct": 3864,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 3864,
+    "wall": 0.188,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 3864,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.083,
+    "wall_cold": 0.078
+   }
+  },
+  {
+   "model": "SpecifyingSystems/HourClock/HourClock.cfg",
+   "expect": "success",
+   "expectDistinct": 12,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 12,
+    "wall": 0.109,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 12,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.041,
+    "wall_cold": 0.043
+   }
+  },
+  {
+   "model": "SpecifyingSystems/HourClock/HourClock2.cfg",
+   "expect": "success",
+   "expectDistinct": 12,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 12,
+    "wall": 0.129,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 12,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.01,
+    "wall_cold": 0.013
+   }
+  },
+  {
+   "model": "SpecifyingSystems/Liveness/LiveHourClock.cfg",
+   "expect": "success",
+   "expectDistinct": 12,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 12,
+    "wall": 0.142,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "LiveHourClock.cfg: AlwaysTick: unsupported temporal formula at line 17",
+    "wall_warm": 0.001,
+    "wall_cold": 0.002
+   }
+  },
+  {
+   "model": "SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
+   "expect": "success",
+   "expectDistinct": 4408,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4408,
+    "wall": 0.295,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MemoryInterface.tla:3:16: expected a definition (near '(')",
+    "wall_warm": 0.002,
+    "wall_cold": 0.007
+   }
+  },
+  {
+   "model": "SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
+   "expect": "success",
+   "expectDistinct": 5196,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 5196,
+    "wall": 1.103,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MemoryInterface.tla:3:16: expected a definition (near '(')",
+    "wall_warm": 0.002,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg",
+   "expect": "liveness failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "liveness",
+    "distinct": 216,
+    "wall": 0.127,
+    "exit": 13
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "MCRealTimeHourClock.cfg: ErrorTemporal: unsupported temporal formula at line 43",
+    "wall_warm": 0.002,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "SpecifyingSystems/SimpleMath/SimpleMath.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.158,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 0,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.059,
+    "wall_cold": 0.06
+   }
+  },
+  {
+   "model": "SpecifyingSystems/TLC/ABCorrectness.cfg",
+   "expect": "success",
+   "expectDistinct": 20,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 20,
+    "wall": 0.132,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 20,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.056,
+    "wall_cold": 0.044
+   }
+  },
+  {
+   "model": "SpecifyingSystems/TLC/MCAlternatingBit.cfg",
+   "expect": "success",
+   "expectDistinct": 240,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 240,
+    "wall": 0.13,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCAlternatingBit.tla:4:1: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrink.cfg",
+   "expect": "success",
+   "expectDistinct": 16848,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 16848,
+    "wall": 0.321,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 16848,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.233,
+    "wall_cold": 0.216
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrinkV6Wait2x.cfg",
+   "expect": "success",
+   "expectDistinct": 43348,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 43348,
+    "wall": 0.627,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 43348,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.508,
+    "wall_cold": 0.527
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrinkV3Cascade.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 32551,
+    "wall": 0.52,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 32550,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.553,
+    "wall_cold": 0.669
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrinkV6TooShort.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 2132,
+    "wall": 0.126,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 2131,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.034,
+    "wall_cold": 0.035
+   }
+  },
+  {
+   "model": "Stones/Stones.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.166,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 0,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.18,
+    "wall_cold": 0.168
+   }
+  },
+  {
+   "model": "TLC/TestGraphs.cfg",
+   "expect": "success",
+   "expectDistinct": 2590,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 2590,
+    "wall": 0.4,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "TestGraphs.tla:12:1: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "TeachingConcurrency/Simple.cfg",
+   "expect": "success",
+   "expectDistinct": 723,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 723,
+    "wall": 0.135,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 723,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.068,
+    "wall_cold": 0.082
+   }
+  },
+  {
+   "model": "TeachingConcurrency/SimpleRegular.cfg",
+   "expect": "success",
+   "expectDistinct": 277726,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 277726,
+    "wall": 4.641,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 277726,
+    "path": "compiled",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 2.858,
+    "wall_cold": 45.302
+   }
+  },
+  {
+   "model": "TransitiveClosure/TransitiveClosure.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.688,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "TransitiveClosure.tla:39:9: expected bound variable (near '\\E')",
+    "wall_warm": 0.002,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "TwoPhase/MCTwoPhase.cfg",
+   "expect": "success",
+   "expectDistinct": 4,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4,
+    "wall": 0.122,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCTwoPhase.tla:5:1: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "YoYo/MCYoYoNoPruning.cfg",
+   "expect": "success",
+   "expectDistinct": 60,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 60,
+    "wall": 0.129,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCYoYoNoPruning.tla:16:1: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "YoYo/MCYoYoPruning.cfg",
+   "expect": "success",
+   "expectDistinct": 102,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 102,
+    "wall": 0.188,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCYoYoPruning.tla:16:1: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "YoYo/YoYoAllGraphs.cfg",
+   "expect": "success",
+   "expectDistinct": 26731,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 26731,
+    "wall": 4.244,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "YoYoAllGraphs.tla:86: unknown identifier 'IsStronglyConnected'",
+    "wall_warm": 0.005,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "acp/ACP_NB_TLC.cfg",
+   "expect": "success",
+   "expectDistinct": 4284,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4284,
+    "wall": 0.303,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 4284,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.682,
+    "wall_cold": 0.648
+   }
+  },
+  {
+   "model": "acp/ACP_NB_WRONG_TLC.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 11852,
+    "wall": 0.274,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 11851,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 1.227,
+    "wall_cold": 1.245
+   }
+  },
+  {
+   "model": "acp/ACP_SB_TLC.cfg",
+   "expect": "success",
+   "expectDistinct": 54944,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 54944,
+    "wall": 0.59,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 54944,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 1.571,
+    "wall_cold": 1.599
+   }
+  },
+  {
+   "model": "allocator/AllocatorRefinement.cfg",
+   "expect": "success",
+   "expectDistinct": 1690,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1690,
+    "wall": 0.479,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "AllocatorRefinement.tla:8:11: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "allocator/SimpleAllocator.cfg",
+   "expect": "success",
+   "expectDistinct": 400,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 400,
+    "wall": 0.209,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 400,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.041,
+    "wall_cold": 0.044
+   }
+  },
+  {
+   "model": "barriers/Barrier.cfg",
+   "expect": "success",
+   "expectDistinct": 64,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 64,
+    "wall": 0.118,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 64,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.013,
+    "wall_cold": 0.017
+   }
+  },
+  {
+   "model": "barriers/Barriers.cfg",
+   "expect": "success",
+   "expectDistinct": 29279,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 29279,
+    "wall": 3.175,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "Barriers.tla:251:6: INSTANCE is not supported yet",
+    "wall_warm": 0.004,
+    "wall_cold": 0.012
+   }
+  },
+  {
+   "model": "bcastByz/bcastByzNoBcast.cfg",
+   "expect": "success",
+   "expectDistinct": 45,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 45,
+    "wall": 0.136,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "bcastByzNoBcast.cfg: CorrLtl: unsupported temporal formula at line 211",
+    "wall_warm": 0.006,
+    "wall_cold": 0.017
+   }
+  },
+  {
+   "model": "btree/kvstore.cfg",
+   "expect": "success",
+   "expectDistinct": 2641,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 2641,
+    "wall": 0.148,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 2641,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.057,
+    "wall_cold": 0.065
+   }
+  },
+  {
+   "model": "byihive/VoucherCancel.cfg",
+   "expect": "success",
+   "expectDistinct": 4199,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4199,
+    "wall": 0.232,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "VoucherCancel.tla:275:1: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "byihive/VoucherIssue.cfg",
+   "expect": "success",
+   "expectDistinct": 4199,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4199,
+    "wall": 0.416,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "VoucherIssue.tla:276:1: INSTANCE is not supported yet",
+    "wall_warm": 0.005,
+    "wall_cold": 0.006
+   }
+  },
+  {
+   "model": "byihive/VoucherLifeCycle.cfg",
+   "expect": "success",
+   "expectDistinct": 64,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 64,
+    "wall": 0.121,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 64,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.045,
+    "wall_cold": 0.049
+   }
+  },
+  {
+   "model": "byihive/VoucherRedeem.cfg",
+   "expect": "success",
+   "expectDistinct": 4199,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4199,
+    "wall": 0.247,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "VoucherRedeem.tla:273:1: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.006
+   }
+  },
+  {
+   "model": "byihive/VoucherTransfer.cfg",
+   "expect": "success",
+   "expectDistinct": 4197,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4197,
+    "wall": 0.237,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "VoucherTransfer.tla:282:1: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.006
+   }
+  },
+  {
+   "model": "byzpaxos/Consensus.cfg",
+   "expect": "success",
+   "expectDistinct": 4,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4,
+    "wall": 0.124,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 4,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.077,
+    "wall_cold": 0.065
+   }
+  },
+  {
+   "model": "byzpaxos/VoteProof.cfg",
+   "expect": "success",
+   "expectDistinct": 6962,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 6962,
+    "wall": 10.34,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "VoteProof.tla:930:6: INSTANCE is not supported yet",
+    "wall_warm": 0.004,
+    "wall_cold": 0.017
+   }
+  },
+  {
+   "model": "chang_roberts/MCChangRoberts.cfg",
+   "expect": "success",
+   "expectDistinct": 137,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 137,
+    "wall": 0.126,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MCChangRoberts.tla:7:1: INSTANCE is not supported yet",
+    "wall_warm": 0.004,
+    "wall_cold": 0.006
+   }
+  },
+  {
+   "model": "echo/MCEcho.cfg",
+   "expect": "success",
+   "expectDistinct": 75,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 75,
+    "wall": 0.209,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 75,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 3.244,
+    "wall_cold": 3.445
+   }
+  },
+  {
+   "model": "ewd426/TokenRing.cfg",
+   "expect": "success",
+   "expectDistinct": 46656,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 46656,
+    "wall": 0.991,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "TokenRing.cfg: ALIAS is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "ewd840/EWD840.cfg",
+   "expect": "success",
+   "expectDistinct": 302,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 302,
+    "wall": 0.157,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "EWD840.tla:173:7: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "ewd840/EWD840_json.cfg",
+   "expect": "success",
+   "expectDistinct": 1566,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1566,
+    "wall": 0.136,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "EWD840.tla:173:7: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "ewd840/SyncTerminationDetection.cfg",
+   "expect": "success",
+   "expectDistinct": 129,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 129,
+    "wall": 0.122,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "SyncTerminationDetection.cfg: Quiescence: unsupported temporal formula at line 61",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "ewd998/AsyncTerminationDetection.cfg",
+   "expect": "success",
+   "expectDistinct": 4097,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 4097,
+    "wall": 0.247,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "AsyncTerminationDetection.cfg: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported",
+    "wall_warm": 0.003,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "ewd998/EWD998ChanID.cfg",
+   "expect": "success",
+   "expectDistinct": 14,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 14,
+    "wall": 0.159,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "EWD998ChanID.tla:67:21: LAMBDA is not supported yet",
+    "wall_warm": 0.005,
+    "wall_cold": 0.006
+   }
+  },
+  {
+   "model": "ewd998/EWD998ChanTrace.cfg",
+   "expect": "success",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": false,
+    "status": "error",
+    "distinct": 0,
+    "wall": 0.141,
+    "exit": 10
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "EWD998ChanTrace.tla:25:21: LAMBDA is not supported yet",
+    "wall_warm": 0.004,
+    "wall_cold": 0.008
+   }
+  },
+  {
+   "model": "glowingRaccoon/clean.cfg",
+   "expect": "success",
+   "expectDistinct": 63,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 63,
+    "wall": 0.148,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 63,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.012,
+    "wall_cold": 0.011
+   }
+  },
+  {
+   "model": "glowingRaccoon/product.cfg",
+   "expect": "success",
+   "expectDistinct": 305,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 305,
+    "wall": 0.15,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "product.tla:195:19: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "glowingRaccoon/stages.cfg",
+   "expect": "success",
+   "expectDistinct": 83,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 83,
+    "wall": 0.127,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "stages.tla:99:18: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.003
+   }
+  },
+  {
+   "model": "locks_auxiliary_vars/Lock.cfg",
+   "expect": "success",
+   "expectDistinct": 12,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 12,
+    "wall": 0.133,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 12,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.016,
+    "wall_cold": 0.009
+   }
+  },
+  {
+   "model": "locks_auxiliary_vars/LockHS.cfg",
+   "expect": "success",
+   "expectDistinct": 28,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 28,
+    "wall": 0.115,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "LockHS.tla:27:1: INSTANCE is not supported yet",
+    "wall_warm": 0.003,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "locks_auxiliary_vars/Peterson.cfg",
+   "expect": "success",
+   "expectDistinct": 42,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 42,
+    "wall": 0.142,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "Peterson.tla:106:6: INSTANCE is not supported yet",
+    "wall_warm": 0.002,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "nbacc_ray97/nbacc_ray97.cfg",
+   "expect": "success",
+   "expectDistinct": 3016,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 3016,
+    "wall": 0.221,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 3016,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.096,
+    "wall_cold": 0.096
+   }
+  },
+  {
+   "model": "nbacg_guer01/nbacg_guer01.cfg",
+   "expect": "success",
+   "expectDistinct": 24922,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 24922,
+    "wall": 0.565,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "unsupported",
+    "distinct": null,
+    "path": null,
+    "exit": 151,
+    "msg": "nbacg_guer01.cfg: AbortValidityLtl: unsupported temporal formula at line 203",
+    "wall_warm": 0.004,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "spanning/MC_spanning.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 5,
+    "wall": 0.142,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": true,
+    "status": "invariant",
+    "kind": null,
+    "distinct": 4,
+    "path": "interp",
+    "exit": 12,
+    "msg": "",
+    "wall_warm": 0.012,
+    "wall_cold": 0.018
+   }
+  },
+  {
+   "model": "sums_even/MC_sums_even.cfg",
+   "expect": "success",
+   "expectDistinct": 0,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 0,
+    "wall": 0.416,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "MC_sums_even.tla:6: unknown identifier 'T1'",
+    "wall_warm": 0.004,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "tcp/MCtcp.cfg",
+   "expect": "success",
+   "expectDistinct": 1182,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1182,
+    "wall": 0.251,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "semantic",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "tcp.tla:120: unknown identifier 'IsPrefix'",
+    "wall_warm": 0.005,
+    "wall_cold": 0.009
+   }
+  },
+  {
+   "model": "tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 233,
+    "wall": 0.199,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "Hanoi.tla:7:0: unexpected character (near '')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.005
+   }
+  },
+  {
+   "model": "tower_of_hanoi/Hanoi_anim.cfg",
+   "expect": "safety failure",
+   "expectDistinct": null,
+   "everystate": {
+    "correct": true,
+    "status": "invariant",
+    "distinct": 25,
+    "wall": 0.137,
+    "exit": 12
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "Hanoi_anim.tla:119:6: expected an expression (near '_')",
+    "wall_warm": 0.003,
+    "wall_cold": 0.004
+   }
+  },
+  {
+   "model": "transaction_commit/2PCwithBTM.cfg",
+   "expect": "success",
+   "expectDistinct": 1245,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 1245,
+    "wall": 0.164,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 1245,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.036,
+    "wall_cold": 0.027
+   }
+  },
+  {
+   "model": "transaction_commit/TCommit.cfg",
+   "expect": "success",
+   "expectDistinct": 34,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 34,
+    "wall": 0.125,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": true,
+    "status": "ok",
+    "kind": null,
+    "distinct": 34,
+    "path": "interp",
+    "exit": 0,
+    "msg": "",
+    "wall_warm": 0.058,
+    "wall_cold": 0.048
+   }
+  },
+  {
+   "model": "transaction_commit/TwoPhase.cfg",
+   "expect": "success",
+   "expectDistinct": 288,
+   "everystate": {
+    "correct": true,
+    "status": "ok",
+    "distinct": 288,
+    "wall": 0.12,
+    "exit": 0
+   },
+   "tlz": {
+    "correct": false,
+    "status": "setup-error",
+    "kind": "parse",
+    "distinct": null,
+    "path": null,
+    "exit": 150,
+    "msg": "TwoPhase.tla:165:1: expected == (near 'THEOREM')",
+    "wall_warm": 0.002,
+    "wall_cold": 0.005
+   }
+  }
+ ]
+}

@@ -62,4 +62,10 @@ jcheck "partial fairness action: without it, a violation" 'r["status"] == "liven
 jcheck "partial fairness action: subscript it does not assign is an error" 'r["status"] == "error" and "look" in r["message"]' "$T" -json -interp -config CatBad.cfg Cat.tla
 jcheck "partial fairness action: hybrid falls back to the interpreter" 'r["status"] == "ok" and r["path"] == "interp"' "$T" -json -config Cat.cfg Cat.tla
 
+# --- RECURSIVE, ^, WF_<<..>>, labels, CHOOSE x : x \notin S, unused costly definitions
+jcheck "RECURSIVE, ^, WF_<<x, y>>, a label, a definition given a value in the cfg" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json -interp Misc.tla
+jcheck "the same, hybrid (falls back: Down is recursive)" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json Misc.tla
+jcheck "an unbounded CHOOSE is an error, as in TLC" 'r["status"] == "error" and "unbounded CHOOSE" in r["message"] and r["line"] == 7' "$T" -json -interp -config MiscChoose.cfg Misc.tla
+jcheck "a cfg without INIT/NEXT checks only the ASSUMEs" 'r["status"] == "ok" and r["distinct"] == 0 and code == 0' "$T" -json -config MiscAssumeOnly.cfg Misc.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

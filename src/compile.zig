@@ -1567,6 +1567,7 @@ pub const Compiler = struct {
             },
             .div => return .{ .code = try c.pr("@divFloor({s}, {s})", .{ try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = t_int },
             .mod => return .{ .code = try c.pr("@mod({s}, {s})", .{ try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = t_int },
+            .pow => return .{ .code = try c.pr("(std.math.powi(i64, {s}, {s}) catch return c.fail({d}, \"integer overflow in ^\"))", .{ try c.intEx(l, env, path), try c.intEx(r, env, path), n.line }), .ty = t_int },
             .leadsto => return c.fail(n.line, "~> in an expression", .{}),
             .fn_single, .fn_merge => return c.fail(n.line, "the TLC operators :> and @@ are not supported by the compiler", .{}),
         }
@@ -1681,7 +1682,7 @@ pub const Compiler = struct {
                 return .{ .code = try c.pr("@as(i64, @intCast({s}.len))", .{s.code}), .ty = t_int };
             },
             .is_finite_set => return .{ .code = "true", .ty = t_bool },
-            .print, .print_t, .assert, .to_string, .tlc_get, .permutations, .sort_seq => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .print, .print_t, .assert, .to_string, .tlc_get, .permutations, .sort_seq, .none_of => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
             .concat => {
                 const s1 = try c.expr(args[0], env, path, expect);
                 const s2 = try c.expr(args[1], env, path, try c.joinOpt(n.line, s1.ty, expect));

@@ -23,6 +23,7 @@ pub const Builtin = enum {
     permutations,
     sort_seq,
     concat, // s \o t
+    none_of, // CHOOSE x : x \notin S (unbounded): a value not in S
 };
 
 pub const Ref = union(enum) {
@@ -54,6 +55,9 @@ pub const Def = struct {
     analysed: bool = false,
     /// coverage label: 1 + index in the module's definitions (0: none)
     cov_id: u32 = 0,
+    /// reachable from what the cfg checks (see eval.markUsed): only these are
+    /// evaluated ahead of the search, as TLC evaluates definitions only when used
+    used: bool = false,
 };
 
 pub const PathElem = union(enum) {
@@ -78,7 +82,7 @@ pub const Arm = struct {
 };
 
 pub const Unop = enum { lnot, neg, unchanged, box, diamond, enabled, subset, union_, domain };
-pub const Binop = enum { implies, equiv, eq, neq, lt, gt, le, ge, in, notin, cup, cap, setminus, subseteq, dotdot, plus, minus, times, div, mod, leadsto, fn_single, fn_merge };
+pub const Binop = enum { implies, equiv, eq, neq, lt, gt, le, ge, in, notin, cup, cap, setminus, subseteq, dotdot, plus, minus, times, div, mod, leadsto, fn_single, fn_merge, pow };
 
 pub const Quant = struct { binds: []Bind, body: *Node };
 pub const ActionSub = struct { a: *Node, sub: *Node };

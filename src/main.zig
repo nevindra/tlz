@@ -337,15 +337,14 @@ fn isWordChar(ch: u8) bool {
 }
 
 /// Words of TLA+ that tlz does not parse yet (a parse error near one is "unsupported").
-const unsupported_words = [_][]const u8{ "INSTANCE", "LOCAL", "LAMBDA", "RECURSIVE" };
+const unsupported_words = [_][]const u8{ "INSTANCE", "LOCAL", "LAMBDA" };
 
 fn parseUnsupported(near: []const u8) bool {
     for (unsupported_words) |w| if (std.mem.eql(u8, near, w)) return true;
     return false;
 }
 
-fn unsupportedHint(word: []const u8) []const u8 {
-    if (std.mem.eql(u8, word, "RECURSIVE")) return "delete the RECURSIVE declaration: tlz allows recursive operators, and uses before definitions, without it";
+fn unsupportedHint(_: []const u8) []const u8 {
     return "this TLA+ construct is not supported by tlz yet (see the README's What's supported)";
 }
 
@@ -647,6 +646,22 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         } else return rep.failAt("config", 151, loc, "{s}: {s} <- {s}: {s} is neither a constant nor a definition of the specification", .{ cpath, sb.name, sb.def, sb.name });
     }
 
+    // NAME = value for a definition NAME (TLC: `Faded = Faded` gives the
+    // definition Faded == CHOOSE c : c \notin Color a model value): it becomes
+    // a constant with that value
+    for (cfg.constants.items) |cv| {
+        if (indexOfName(module_m.constants, cv.name) != null) continue;
+        const d = module_m.findDef(cv.name) orelse continue;
+        if (d.params.len != 0) continue;
+        var ds: std.ArrayList(*ast.Def) = .empty;
+        for (module_m.defs) |x| if (!std.mem.eql(u8, x.name, cv.name)) try ds.append(a, x);
+        module_m.defs = try ds.toOwnedSlice(a);
+        var cs: std.ArrayList([]const u8) = .empty;
+        try cs.appendSlice(a, module_m.constants);
+        try cs.append(a, cv.name);
+        module_m.constants = try cs.toOwnedSlice(a);
+    }
+
     pr.p = E.Program{ .a = a, .m = module_m, .var_names = module_m.variables };
     const p = &pr.p;
     // resolve every definition
@@ -695,6 +710,11 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             init_node = try a.create(ast.Node);
             init_node.* = .{ .line = sd.line, .data = .{ .conj = try inits.toOwnedSlice(a) } };
         }
+    } else if (cfg.init == null and cfg.next == null) {
+        // no behaviour to check, only the ASSUMEs (as TLC: 0 states)
+        init_node = try a.create(ast.Node);
+        init_node.* = .{ .line = 0, .data = .{ .boolean = false } };
+        next_node = init_node;
     } else {
         init_node = try identNode(a, cfg.init orelse return rep.failAt("config", 151, .{ .file = cpath, .hint = "add `INIT Init` and `NEXT Next` (or `SPECIFICATION Spec`) to the cfg" }, "cfg has neither SPECIFICATION nor INIT", .{}));
         next_node = try identNode(a, cfg.next orelse return rep.failAt("config", 151, .{ .file = cpath, .hint = "add `NEXT Next` to the cfg" }, "cfg has no NEXT", .{}));
@@ -735,8 +755,26 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     if (prop_nodes.len > 0 and (cons.len > 0 or acons.len > 0))
         return rep.failAt("unsupported", 151, .{ .file = cpath, .hint = "check the PROPERTY in a cfg without CONSTRAINT / ACTION_CONSTRAINT" }, "{s}: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported", .{cpath});
 
+    // What the run uses: only those definitions are evaluated or folded ahead
+    // of the search (an unused, costly CHOOSE must not run, as in TLC).
+    E.markUsed(init_node);
+    E.markUsed(next_node);
+    for (invs) |n| E.markUsed(n);
+    for (prop_nodes) |n| E.markUsed(n);
+    for (cons) |n| E.markUsed(n);
+    for (acons) |n| E.markUsed(n);
+    for (p.m.assumes) |as| E.markUsed(as.node);
+    if (cfg.specification) |sn| if (p.m.findDef(sn)) |sd| E.markDef(sd);
+    // every state-level definition may be an invariant of another cfg of the
+    // spec, and the compiled binary is shared by them: keep their code the same
+    for (p.m.defs) |d| if (E.readsState(d.body)) E.markDef(d);
+    if (pr.line_base > 0) for (p.m.defs) |d| {
+        if (d.line >= pr.line_base) E.markDef(d); // tlz eval's expression and state
+    };
+
     // Evaluate constant-level zero-arity definitions once.
     for (p.m.defs) |d| {
+        if (!d.used) continue;
         if (d.params.len != 0 or d.fn_binds != null) continue;
         if (E.readsState(d.body)) continue;
         var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
@@ -750,7 +788,6 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     for (p.m.assumes) |as| {
         const afl = fileLine(spath, as.l1);
         const amod = if (ast.fileOf(as.l1)) |f| f.module else p.m.name;
-        if (E.readsState(as.node)) return rep.failAt("semantic", 150, .{ .file = afl.file, .line = afl.line, .col = as.c1 }, "{s}:{d}: an ASSUME cannot refer to a variable", .{ afl.file, afl.line });
         const loc = try std.fmt.allocPrint(a, "line {d}, col {d} to line {d}, col {d} of module {s}", .{ afl.line, as.c1, ast.localLine(as.l2), as.c2, amod });
         var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
         const ok = c.evalBool(as.node, null) catch
@@ -760,6 +797,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
 
     // Fold closed constant subexpressions everywhere.
     for (p.m.defs) |d| {
+        if (!d.used) continue;
         if (d.fn_binds) |bs| for (bs) |b| E.fold(p, b.set);
         E.fold(p, d.body);
     }

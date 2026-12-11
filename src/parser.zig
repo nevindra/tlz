@@ -108,7 +108,9 @@ pub const Parser = struct {
                     _ = p.advance();
                     try p.assume(&assumes);
                 },
-                .ident => if (isProofWord(t.text)) {
+                .ident => if (std.mem.eql(u8, t.text, "RECURSIVE")) {
+                    try p.skipRecursive();
+                } else if (isProofWord(t.text)) {
                     // theorems and proofs: TLC does not check them, and neither does tlz
                     p.skipProof();
                 } else if (std.mem.eql(u8, t.text, "AXIOM") or std.mem.eql(u8, t.text, "ASSUMPTION")) {
@@ -139,6 +141,20 @@ pub const Parser = struct {
         const e = try p.parseExpr(0);
         const last = p.toks[p.pos - 1];
         try assumes.append(p.a, .{ .node = e, .name = aname, .l1 = first.line, .c1 = first.col, .l2 = last.line, .c2 = last.col + @as(u32, @intCast(last.text.len)) - 1 });
+    }
+
+    /// RECURSIVE F(_, _), G(_): only a forward declaration, and tlz resolves
+    /// every name after parsing, so it is not needed.
+    fn skipRecursive(p: *Parser) Error!void {
+        _ = p.advance();
+        while (true) {
+            _ = try p.expect(.ident, "expected an operator name after RECURSIVE");
+            if (p.accept(.lparen)) {
+                while (p.peekTag() != .rparen and p.peekTag() != .eof) _ = p.advance();
+                _ = try p.expect(.rparen, "expected )");
+            }
+            if (!p.accept(.comma)) break;
+        }
     }
 
     const proof_words = [_][]const u8{ "THEOREM", "LEMMA", "PROPOSITION", "COROLLARY", "USE", "HIDE", "PROOF", "BY", "OBVIOUS", "OMITTED", "QED" };
@@ -272,6 +288,7 @@ pub const Parser = struct {
             .star => .{ .bp = 13, .op = .{ .bin = .times } },
             .div => .{ .bp = 13, .op = .{ .bin = .div } },
             .percent => .{ .bp = 13, .op = .{ .bin = .mod } },
+            .caret => .{ .bp = 14, .op = .{ .bin = .pow } },
             else => null,
         };
     }
@@ -423,14 +440,24 @@ pub const Parser = struct {
                 const is_wf = std.mem.startsWith(u8, t.text, "WF_");
                 const is_sf = std.mem.startsWith(u8, t.text, "SF_");
                 if (is_wf or is_sf) {
-                    // WF_vars(A): the subscript is the rest of the identifier
-                    const sub = try p.node(t.line, .{ .ident = .{ .name = t.text[3..] } });
+                    // WF_vars(A): the subscript is the rest of the identifier;
+                    // WF_<<x, y>>(A): a tuple follows
+                    const sub = if (t.text.len == 3) try p.parseExpr(16) else try p.node(t.line, .{ .ident = .{ .name = t.text[3..] } });
                     const args = try p.parseArgs();
                     if (args.len != 1) return p.fail("WF_/SF_ takes one action");
                     return p.node(t.line, .{ .fairness = .{ .strong = is_sf, .sub = sub, .a = args[0] } });
                 }
+                if (p.peekTag() == .colon_colon) {
+                    // a label (P0:: e) names a subexpression for proofs: e itself
+                    _ = p.advance();
+                    return p.parseExpr(0);
+                }
                 if (p.peekTag() == .lparen) {
                     const args = try p.parseArgs();
+                    if (p.peekTag() == .colon_colon) {
+                        _ = p.advance(); // a label with parameters: Lab(x):: e
+                        return p.parseExpr(0);
+                    }
                     return p.node(t.line, .{ .app = .{ .name = t.text, .args = args } });
                 }
                 return p.node(t.line, .{ .ident = .{ .name = t.text } });
@@ -511,7 +538,13 @@ pub const Parser = struct {
             .kw_let => {
                 _ = p.advance();
                 var defs: std.ArrayList(*ast.Def) = .empty;
-                while (p.peekTag() == .ident) try defs.append(p.a, try p.parseDef());
+                while (p.peekTag() == .ident) {
+                    if (std.mem.eql(u8, p.peek().text, "RECURSIVE")) {
+                        try p.skipRecursive();
+                        continue;
+                    }
+                    try defs.append(p.a, try p.parseDef());
+                }
                 _ = try p.expect(.kw_in, "expected IN");
                 const body = try p.parseExpr(0);
                 return p.node(t.line, .{ .let = .{ .defs = try defs.toOwnedSlice(p.a), .body = body } });
@@ -519,6 +552,17 @@ pub const Parser = struct {
             .kw_choose => {
                 _ = p.advance();
                 const name = (try p.expect(.ident, "expected bound variable")).text;
+                if (p.peekTag() == .colon) {
+                    // CHOOSE x : x \notin S, the one unbounded CHOOSE TLC evaluates
+                    _ = p.advance();
+                    const body = try p.parseExpr(0);
+                    if (body.data == .binop and body.data.binop.op == .notin and body.data.binop.l.data == .ident and std.mem.eql(u8, body.data.binop.l.data.ident.name, name)) {
+                        const args = try p.a.alloc(*Node, 1);
+                        args[0] = body.data.binop.r;
+                        return p.node(t.line, .{ .app = .{ .name = "CHOOSE x : x \\notin", .args = args } });
+                    }
+                    return p.fail("unbounded CHOOSE is supported only as CHOOSE x : x \\notin S");
+                }
                 _ = try p.expect(.in, "expected \\in (unbounded CHOOSE is not supported)");
                 const set = try p.parseExpr(6);
                 _ = try p.expect(.colon, "expected :");
