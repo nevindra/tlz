@@ -4,9 +4,9 @@ The goal is to beat everystate on its own benchmarks: as many of its models run 
 faster. This file is the running record; `results/` keeps the per-model data of each run, and
 `run.py` reproduces it (see its docstring).
 
-Setup of the latest run (2026-12-11): Linux, 4 cores; everystate 0.4.6; tlz 0.1.0 with
-`INSTANCE` (after commit 3e7fea4); tlaplus/Examples at `efba04f`. Per-model data:
-`results/2026-12-11-corpus-instance.json`.
+Setup of the latest run (2026-12-11): Linux, 4 cores; everystate 0.4.6; tlz 0.1.0 with the
+general temporal checker (after commit 2328b83); tlaplus/Examples at `efba04f`. Per-model data:
+`results/2026-12-11-corpus-temporal.json`.
 
 ## Coverage: the 122 tlaplus/Examples models everystate counts
 
@@ -15,21 +15,19 @@ for a passing model the manifest's distinct-state count.
 
 | | everystate | tlz |
 |---|---:|---:|
-| correct | **119** | 69 |
+| correct | **119** | 112 |
 | wrong verdict or state count | 0 | 0 |
-| stopped with an error | 3 | 53 |
+| stopped with an error | 3 | 10 |
 
-Every model tlz runs, everystate runs too. What the 50 models only everystate runs need, by count:
+Every model tlz runs, everystate runs too. The 10 tlz does not run yet:
 
-| missing in tlz | models |
-|---|---:|
-| temporal formulas the liveness checker does not take: mostly `WF`/`SF` inside a property (a refinement `M!Spec` that keeps the abstract fairness), and `[]<>` over actions | 12 |
-| operators as parameters (`P(_)`, `CONSTANT Send(_, _, _, _)`) | ~9 |
-| CommunityModules (`FiniteSetsExt`, `Functions`, `SequencesExt`, `Json`: `Min`, `Range`, `IsPrefix`, ...) | ~8 |
-| `SYMMETRY`, `VIEW`, `ALIAS` | 8 |
-| `LAMBDA` | 4 |
-| `PROPERTY` with `CONSTRAINT` | 3 |
-| other syntax (`_anim`-style fields, `**`, `\E <<a, b>> \in S`, bitwise `&`, `^^`) | ~6 |
+| missing in tlz | models | everystate |
+|---|---|---|
+| `PROPERTY` together with `CONSTRAINT` | MCInnerSequential, MCAlternatingBit, AsyncTerminationDetection, MCtcp | correct |
+| action composition `\cdot` | MCCRDT, MCReplicatedLog | wrong too (an ASSUME fails) |
+| `IOEnv` (IOUtils, needs the process environment) | TLC/TestGraphs | correct |
+| parse errors in EWD998 (`+` in an operator definition) | EWD998ChanID, EWD998ChanTrace | correct / wrong |
+| an action reads `pc'` before it is assigned | LockHS | correct |
 
 ## Speed
 
@@ -55,22 +53,27 @@ like for like.
 
 ### The corpus, one worker each
 
-On the 69 models both run correctly: everystate 35.6 s in all, tlz 38.0 s with its binary
-cache warm (79.8 s cold, which includes building the binaries). tlz is faster on 54 of them,
-everystate on 15, all of which tlz runs in its interpreter. The biggest gaps:
+On the 112 models both run correctly: everystate 84.7 s in all, tlz 136.5 s with its binary
+cache warm. tlz is faster on 84 of them, everystate on 28, all of which tlz runs in its
+interpreter (many of the newly supported features, such as operator parameters, SYMMETRY and
+the general temporal checker, are interpreter-only). The biggest gaps:
 
-| model | tlz | everystate |
-|---|---:|---:|
-| LoopInvariance/MCBinarySearch | 10.46 s | 2.01 s |
-| echo/MCEcho | 3.51 s | 0.21 s |
-| PaxosHowToWinATuringAward/MCVoting | 3.16 s | 1.88 s |
-| acp/ACP_SB_TLC | 1.59 s | 0.59 s |
-| acp/ACP_NB_WRONG_TLC | 1.45 s | 0.27 s |
-| CarTalkPuzzle Model_2 | 1.21 s | 0.37 s |
-| PaxosHowToWinATuringAward/MCPaxosTiny | 1.76 s | 1.49 s |
+| model | tlz | everystate | why tlz interprets it |
+|---|---:|---:|---|
+| GameOfLife | 39.1 s | 18.2 s | the compiler takes the LET that unpacks `<<x, y>> \in S` for recursion |
+| SimplifiedFastPaxos/Paxos | 16.3 s | 1.7 s | SYMMETRY |
+| SlidingPuzzles | 13.9 s | 2.4 s | operator parameter `P(_)` / LAMBDA |
+| LoopInvariance/MCBinarySearch | 10.8 s | 2.0 s | compiles, but the build does not pay off at this size |
+| TransitiveClosure | 8.6 s | 0.7 s | everything is in ASSUMEs |
+| echo/MCEcho | 3.5 s | 0.2 s | `PrintT` |
+| PaxosHowToWinATuringAward/MCVoting | 3.2 s | 1.9 s | a `[][A]_v` property |
+| acp/ACP_SB_TLC, ACP_NB_WRONG_TLC | 1.6 s, 1.4 s | 0.6 s, 0.3 s | as MCBinarySearch |
+| sums_even, MCPaxos | 1.2 s, 0.8 s | 0.4 s, 0.1 s | ASSUMEs only; an action argument with a prime |
 
-So two things to beat: everystate's interpreter is faster than tlz's on small and medium specs
-that tlz does not compile, and a cold tlz pays for `zig build-exe` (tens of seconds) on a spec
+So the next thing to beat: everystate's interpreter is faster than tlz's on the specs tlz does
+not compile. Two ways, both open: a faster interpreter (profiling these models), and compiling
+more of what the interpreter alone handles today (operator parameters, SYMMETRY / VIEW, the
+general temporal checker). A cold tlz also pays for `zig build-exe` (tens of seconds) on a spec
 that needs compiling.
 
 ## History
@@ -81,3 +84,8 @@ that needs compiling.
 | 2026-12-11 | 41 | theorems skipped, `EXTENDS` of local modules, `<-`, `\o`, infix operators, variant records, partial fairness, functions on 1..n as sequences |
 | 2026-12-11 | 51 | `RECURSIVE`, `^`, labels, `WF_<<..>>`, ASSUME-only cfgs, `Def = value` in the cfg, unused definitions not evaluated |
 | 2026-12-11 | 69 | `INSTANCE` (named and unnamed, `WITH`, `N!Op`, refinement as an action property), `N <- [M] Def`, `ENABLED` in invariants, `_names` |
+| 2026-12-11 | 76 | operators as parameters, `LAMBDA`, `CONSTANT Op(_)`, x' passed by name, bound tuples |
+| 2026-12-11 | 82 | CommunityModules written in TLA+ (FiniteSetsExt, Functions, SequencesExt, Bags, Bitwise, ...), TLC registers |
+| 2026-12-11 | 85 | named theorems, `Inv!2` selectors, lazy membership in defined sets |
+| 2026-12-11 | 96 | `SYMMETRY`, `VIEW`, `ALIAS`, SVG, `N = [M] v` |
+| 2026-12-11 | 112 | general temporal properties (tableau), `WF`/`SF` inside properties, `ENABLED` in properties, `[A]_v` in actions |

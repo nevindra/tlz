@@ -95,10 +95,9 @@ workers: tlz 4, everystate 1 (single runs, not medians).
 | MCBakery | 655,200 | 4 / 1* | **2.6 s** | 12.9 s | 5.0×* |
 | MCLamportMutex | 724,274 | 4 / 1* | **1.3 s** | 18.1 s | 13.5×* |
 
-Coverage is the gap: of the 122 tlaplus/Examples models everystate counts, tlz runs 69 to the
-expected result (everystate: 119). The rest stop with an error that says why, mostly temporal
-formulas (fairness inside a property), operators passed as arguments, CommunityModules,
-`SYMMETRY` and `LAMBDA`; none gives a wrong verdict or state count. The running scoreboard, with what is still missing and where
+Coverage is close: of the 122 tlaplus/Examples models everystate counts, tlz runs 112 to the
+expected result (everystate: 119). The rest stop with an error that says why (PROPERTY together
+with CONSTRAINT, action composition `\cdot`, `IOEnv`); none gives a wrong verdict or state count. The running scoreboard, with what is still missing and where
 everystate is still faster, is [benchmarks/everystate/RESULTS.md](benchmarks/everystate/RESULTS.md).
 
 ## How it works
