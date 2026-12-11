@@ -88,6 +88,32 @@ otherwise (a missing step would then go unreported).
 A cold tlz also pays for `zig build-exe` (tens of seconds) on a spec that needs compiling: with
 an empty cache the 112 take 87.5 s, about everystate's 84.7 s.
 
+## Memory
+
+Peak RSS of each model, one worker, tlz with its binary cache warm (for a compiled model, the
+larger of tlz and the checker it runs). Per-model data: `results/2026-12-11-corpus-memory.json`.
+
+On the 112 models both run correctly:
+
+| | everystate | tlz |
+|---|---:|---:|
+| median | 52.0 MB | 21.3 MB |
+| sum | 5.9 GB | 4.4 GB |
+| largest | 131 MB | 726 MB |
+
+tlz uses less on 104 of them (geometric mean of tlz / everystate: 0.44). everystate never goes
+below about 52 MB, even with no state; tlz starts at about 10 MB. But tlz's worst cases are far
+worse than everystate's:
+
+| model | everystate | tlz |
+|---|---:|---:|
+| LoopInvariance/MCBinarySearch | 131 MB | 726 MB |
+| sums_even | 52 MB | 358 MB |
+| TransitiveClosure | 52 MB | 263 MB |
+| GameOfLife | 52 MB | 221 MB |
+| ewd426/TokenRing | 52 MB | 193 MB |
+| CarTalkPuzzle Model_2 | 52 MB | 160 MB |
+
 ## History
 
 | date | tlz correct of 122 | what changed |

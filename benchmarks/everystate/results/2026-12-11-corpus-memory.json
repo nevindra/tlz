@@ -1,0 +1,1474 @@
+{
+ "date": "2026-12-11",
+ "tlz": "0.1.0 after commit 0bb7122",
+ "everystate": "0.4.6",
+ "machine": "Linux, 4 cores",
+ "workers": 1,
+ "note": "peak RSS (/usr/bin/time %M) in KB; tlz with its binary cache warm (for a compiled model, the larger of tlz and the checker it runs)",
+ "models": [
+  {
+   "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53144
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 9920,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53116
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 163472,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Chameneos/Chameneos.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52680
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 20176,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "CigaretteSmokers/CigaretteSmokers.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53472
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10572,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "CoffeeCan/CoffeeCan100Beans.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52432
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 27948,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "DieHard/DieHard.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52468
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "DieHard/MCDieHarder.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 51948
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "DieHard/MCDieHardest.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52724
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 19852,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "DiningPhilosophers/DiningPhilosophers.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53532
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11340,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "DiningPhilosophers/DiningPhilosophersPCal.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53636
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11212,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "DiningPhilosophers/DiningPhilosophers_anim.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53456
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "FiniteMonotonic/MCCRDT.cfg",
+   "everystate": {
+    "correct": false,
+    "rss_kb": 53228
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1420,
+    "path": null
+   }
+  },
+  {
+   "model": "FiniteMonotonic/MCDistributedReplicatedLog.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53136
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13620,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "FiniteMonotonic/MCReplicatedLog.cfg",
+   "everystate": {
+    "correct": false,
+    "rss_kb": 53044
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1548,
+    "path": null
+   }
+  },
+  {
+   "model": "FlashProtocol/MCFlashWithMutex.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53168
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 17040,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "GameOfLife/GameOfLife.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53460
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 226072,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "GermanProtocol/MCGermanCMPWithMutex.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53164
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13584,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "GermanProtocol/MCGermanControl.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53740
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 15120,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "GermanProtocol/MCGermanData.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53276
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 16144,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "LearnProofs/MCFindHighest.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53636
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53260
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 18832,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "LoopInvariance/MCBinarySearch.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 133920
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 743756,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "LoopInvariance/MCQuicksort.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53292
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 32716,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Majority/MCMajority.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52656
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "MissionariesAndCannibals/MissionariesAndCannibals.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53316
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Moving_Cat_Puzzle/CatEvenBoxes.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53256
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 19532,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Moving_Cat_Puzzle/CatOddBoxes.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53396
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 19276,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "N-Queens/Queens.toolbox/FourQueens/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53004
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53416
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "NanoBlockchain/MCNanoSmall.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53268
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 18396,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Paxos/MCConsensus.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52124
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Paxos/MCPaxos.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52840
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11212,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Paxos/MCVoting.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53076
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11936,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "PaxosHowToWinATuringAward/MCConsensus.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53352
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "PaxosHowToWinATuringAward/MCPaxosTiny.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53560
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 23308,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "PaxosHowToWinATuringAward/MCVoting.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53544
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 25176,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Prisoners/Prisoners.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52352
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/Prisoner.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53540
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/PrisonerLightUnknown.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53216
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/PrisonerSolo.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53564
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10700,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53292
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10700,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "ReadersWriters/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53520
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 26832,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53408
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 23476,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SDP_Verification/SDP_Attack_Spec/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53424
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 16844,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SimplifiedFastPaxos/Paxos.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 60220
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 19676,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SlidingPuzzles/SlidingPuzzles.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53408
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 32896,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpanningTree/SpanTree.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53176
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 18252,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpanningTree/SpanTreeRandom.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 70116
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 28492,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpanningTree/SpanTreeTest4Nodes.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53720
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 46188,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecificationRefinement/abstract.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53368
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10572,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecificationRefinement/bad.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53300
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10700,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecificationRefinement/good.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53376
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10828,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53548
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1804,
+    "path": null
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53480
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AsynchronousInterface/Channel.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53332
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/AsynchronousInterface/PrintValues.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53616
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10048,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53732
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 17996,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53352
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 23372,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53292
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/HourClock/HourClock.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53500
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/HourClock/HourClock2.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53372
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10700,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/Liveness/LiveHourClock.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53004
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10384,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53168
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 27128,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53452
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 29396,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53136
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11920,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/SimpleMath/SimpleMath.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53592
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10128,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/TLC/ABCorrectness.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53540
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "SpecifyingSystems/TLC/MCAlternatingBit.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53204
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1676,
+    "path": null
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrink.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53268
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 19884,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrinkV6Wait2x.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53416
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 22060,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrinkV3Cascade.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53348
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 21664,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "StaleViewShrink/StaleShrinkV6TooShort.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53296
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 16460,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "Stones/Stones.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52528
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 29248,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "TLC/TestGraphs.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52128
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 2316,
+    "path": null
+   }
+  },
+  {
+   "model": "TeachingConcurrency/Simple.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53136
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "TeachingConcurrency/SimpleRegular.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 57728
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 52468,
+    "path": "compiled"
+   }
+  },
+  {
+   "model": "TransitiveClosure/TransitiveClosure.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53280
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 269772,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "TwoPhase/MCTwoPhase.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52684
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10444,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "YoYo/MCYoYoNoPruning.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52532
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11596,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "YoYo/MCYoYoPruning.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52700
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11980,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "YoYo/YoYoAllGraphs.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52560
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 75724,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "acp/ACP_NB_TLC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52704
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 24224,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "acp/ACP_NB_WRONG_TLC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52500
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "acp/ACP_SB_TLC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52940
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 58832,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "allocator/AllocatorRefinement.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52600
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 28868,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "allocator/SimpleAllocator.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52736
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13516,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "barriers/Barrier.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52540
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11084,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "barriers/Barriers.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52296
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 28564,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "bcastByz/bcastByzNoBcast.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52288
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11920,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "btree/kvstore.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52408
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 16588,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byihive/VoucherCancel.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 51876
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byihive/VoucherIssue.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52492
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 22732,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byihive/VoucherLifeCycle.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52784
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byihive/VoucherRedeem.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 51932
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byihive/VoucherTransfer.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52408
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byzpaxos/Consensus.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52864
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "byzpaxos/VoteProof.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52716
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 26488,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "chang_roberts/MCChangRoberts.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53180
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11536,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "echo/MCEcho.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52544
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11260,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "ewd426/TokenRing.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53028
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 197964,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "ewd840/EWD840.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52696
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13004,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "ewd840/EWD840_json.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52524
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 15156,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "ewd840/SyncTerminationDetection.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52616
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11408,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "ewd998/AsyncTerminationDetection.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53088
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1548,
+    "path": null
+   }
+  },
+  {
+   "model": "ewd998/EWD998ChanID.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52204
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1548,
+    "path": null
+   }
+  },
+  {
+   "model": "ewd998/EWD998ChanTrace.cfg",
+   "everystate": {
+    "correct": false,
+    "rss_kb": 52556
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1804,
+    "path": null
+   }
+  },
+  {
+   "model": "glowingRaccoon/clean.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52868
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10956,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "glowingRaccoon/product.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53288
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13236,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "glowingRaccoon/stages.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53336
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11340,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "locks_auxiliary_vars/Lock.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53276
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10444,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "locks_auxiliary_vars/LockHS.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53168
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 11212,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "locks_auxiliary_vars/Peterson.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53600
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 11212,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "nbacc_ray97/nbacc_ray97.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53488
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 17100,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "nbacg_guer01/nbacg_guer01.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53676
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 30040,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "spanning/MC_spanning.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52936
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 10700,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "sums_even/MC_sums_even.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 52708
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 366096,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "tcp/MCtcp.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53128
+   },
+   "tlz": {
+    "correct": false,
+    "rss_kb": 1676,
+    "path": null
+   }
+  },
+  {
+   "model": "tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53300
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13964,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "tower_of_hanoi/Hanoi_anim.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53080
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 13116,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "transaction_commit/2PCwithBTM.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53036
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 14412,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "transaction_commit/TCommit.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53312
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  },
+  {
+   "model": "transaction_commit/TwoPhase.cfg",
+   "everystate": {
+    "correct": true,
+    "rss_kb": 53052
+   },
+   "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp"
+   }
+  }
+ ]
+}
