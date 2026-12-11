@@ -90,4 +90,7 @@ jcheck "CommunityModules operators" 'r["status"] == "ok" and r["value"] is True'
 jcheck "TLCSet / TLCGet(i) and TLCGet(\"config\")" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json -workers 1 Regs.tla
 jcheck "TLCGet(\"config\").worker is the worker count" 'r["status"] == "assumption"' "$T" -json -workers 2 Regs.tla
 
+# --- THEOREM T == e used in ASSUME, Inv!2 and T!: selectors, x \in D tested lazily
+jcheck "named theorems, subexpression selectors, lazy membership" 'r["status"] == "ok" and r["distinct"] == 4 and r["elapsed"] < 2' "$T" -json -interp Select.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

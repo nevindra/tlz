@@ -123,9 +123,29 @@ pub const Resolver = struct {
         if (indexOf(r.p.m.constants, name)) |i| return .{ .constant = i };
         if (r.p.m.findDef(name)) |d| return .{ .op = d };
         if (builtins.get(name)) |b| return .{ .builtin = b };
+        if (r.subexpression(name)) |d| return .{ .op = d };
         r.p.err_name = name;
         r.p.err_hint = r.suggest(name);
         return r.p.failAt(line, "unknown identifier '{s}'", .{name});
+    }
+
+    /// Name!k (Name!k!j ...): the k-th conjunct (or disjunct) of the
+    /// definition Name, as a definition of its own.
+    fn subexpression(r: *Resolver, name: []const u8) ?*ast.Def {
+        const bang = std.mem.lastIndexOfScalar(u8, name, '!') orelse return null;
+        const k = std.fmt.parseInt(usize, name[bang + 1 ..], 10) catch return null;
+        const base = name[0..bang];
+        const d = r.p.m.findDef(base) orelse r.subexpression(base) orelse return null;
+        if (d.params.len != 0 or d.fn_binds != null or k == 0) return null;
+        const parts = switch (d.body.data) {
+            .conj => |xs| xs,
+            .disj => |xs| xs,
+            else => return null,
+        };
+        if (k > parts.len) return null;
+        const sub = r.p.a.create(ast.Def) catch return null;
+        sub.* = .{ .name = name, .params = &.{}, .body = parts[k - 1], .line = parts[k - 1].line };
+        return sub;
     }
 
     /// "did you mean ...?" among the names visible here.
@@ -1287,6 +1307,10 @@ pub const Ctx = struct {
 
     /// x \in S without building S when S is infinite or a big product.
     pub fn isIn(c: *Ctx, x: Value, s: *Node, env: Env) Error!bool {
+        if (s.kval) |kp| {
+            const sv = @as(*const Value, @ptrCast(@alignCast(kp))).*;
+            if (sv == .set) return V.member(sv.set, x);
+        }
         switch (s.data) {
             .ident => |id| switch (id.ref) {
                 .builtin => |b| switch (b) {
@@ -1294,9 +1318,18 @@ pub const Ctx = struct {
                     .int => return x == .int,
                     else => {},
                 },
+                // x \in D for a definition D == {y \in SUBSET S : P}: tested
+                // against D's body, as TLC does, not built
+                .op => |d| if (d.fn_binds == null and d.params.len == 0 and d.cached == null) return c.isIn(x, d.body, null),
                 else => {},
             },
-            .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
+            .let => |l| return c.isIn(x, l.body, try c.letEnv(l.defs, env)),
+            .app => |ap| if (ap.ref == .op and ap.ref.op.fn_binds == null and ap.ref.op.params.len == ap.args.len and !ap.ref.op.higherOrder()) {
+                const d = ap.ref.op;
+                var e: Env = null;
+                for (ap.args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+                return c.isIn(x, d.body, e);
+            } else if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
                 const xs: []const Value = switch (x) {
                     .seq => |xs| xs,
                     .func => |f| fnAsSeq(f) orelse return false,
@@ -1339,7 +1372,7 @@ pub const Ctx = struct {
                 return true;
             },
             .unop => |u| if (u.op == .subset) {
-                if (x != .set) return false;
+                if (x != .set) return c.fail(s, "Attempted to check if the non-set value {s} is in a SUBSET", .{try c.render(x, null)});
                 for (x.set) |v| if (!try c.isIn(v, u.e, env)) return false;
                 return true;
             },

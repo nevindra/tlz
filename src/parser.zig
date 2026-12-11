@@ -18,7 +18,7 @@ const unbounded_set = ast.unbounded_set;
 
 pub const Parser = struct {
     a: std.mem.Allocator,
-    toks: []const lx.Token,
+    toks: []lx.Token,
     pos: usize = 0,
     limit: u32 = 0,
     /// bound tuples named so far (see tupleName)
@@ -125,7 +125,9 @@ pub const Parser = struct {
                 } else if (std.mem.eql(u8, t.text, "RECURSIVE")) {
                     try p.skipRecursive();
                 } else if (isProofWord(t.text)) {
-                    // theorems and proofs: TLC does not check them, and neither does tlz
+                    // theorems and proofs: TLC does not check them, and neither
+                    // does tlz; THEOREM T == e names e (ASSUME T uses it)
+                    if (try p.namedTheorem()) |d| try defs.append(p.a, d);
                     p.skipProof();
                 } else if (std.mem.eql(u8, t.text, "AXIOM") or std.mem.eql(u8, t.text, "ASSUMPTION")) {
                     _ = p.advance();
@@ -196,6 +198,31 @@ pub const Parser = struct {
     fn isProofWord(w: []const u8) bool {
         for (proof_words) |x| if (std.mem.eql(u8, w, x)) return true;
         return false;
+    }
+
+    /// THEOREM Name == e (or LEMMA ...): Name as a definition of e, when e is
+    /// an expression (not ASSUME ... PROVE). Leaves pos on THEOREM for skipProof.
+    fn namedTheorem(p: *Parser) Error!?*ast.Def {
+        const kw = p.raw().text;
+        if (!(std.mem.eql(u8, kw, "THEOREM") or std.mem.eql(u8, kw, "LEMMA") or std.mem.eql(u8, kw, "PROPOSITION") or std.mem.eql(u8, kw, "COROLLARY"))) return null;
+        if (p.rawAt(1).tag != .ident or p.rawAt(2).tag != .def_eq) return null;
+        const start = p.pos;
+        // the statement ends where its proof (or the next unit) starts
+        var stop = start + 3;
+        while (stop < p.toks.len - 1) : (stop += 1) {
+            const t = p.toks[stop];
+            if (t.col == 1 or t.tag == .eof) break;
+            if (t.tag == .ident and isProofWord(t.text)) break;
+            if (t.tag == .langle and p.toks[stop - 1].line != t.line) break; // <1>1. a step
+        }
+        const saved = p.toks[stop];
+        p.toks[stop] = .{ .tag = .eof, .text = "", .line = saved.line, .col = saved.col };
+        defer p.toks[stop] = saved;
+        p.pos = start + 1;
+        const d = p.parseDef() catch null;
+        const whole = p.pos == stop;
+        p.pos = start;
+        return if (whole) d else null;
     }
 
     /// Skips a theorem (or USE / HIDE) and its proof: everything up to the next
@@ -559,8 +586,17 @@ pub const Parser = struct {
                 }
                 // N!Op (an operator of the instance N): one name
                 var name = t.text;
-                while (p.peekTag() == .bang and p.rawAt(1).tag == .ident) {
+                while (p.peekTag() == .bang) {
+                    const nt = p.rawAt(1).tag;
+                    if (nt == .colon) {
+                        // Name!: the statement Name names: Name itself
+                        _ = p.advance();
+                        _ = p.advance();
+                        continue;
+                    }
+                    if (nt != .ident and nt != .number) break;
                     _ = p.advance();
+                    // N!Op, or Name!2: the second conjunct of Name's definition
                     name = try std.fmt.allocPrint(p.a, "{s}!{s}", .{ name, p.advance().text });
                 }
                 if (name.len != t.text.len) {
