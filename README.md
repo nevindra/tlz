@@ -74,18 +74,25 @@ zig build --release=fast        # zig-out/bin/tlz
 
 Against everystate 0.4.6, another fast TLA+ checker.
 
-**Production specs.** 14 specs and 142 configs from a private project (records, nested
-functions, recursive operators, liveness), on an M1 Pro with 8 cores, run time after the binary
-is built:
+**Production specs.** 17 specs and 217 configs from a private project (records, nested
+functions, recursive operators, VIEW, SYMMETRY, liveness), on a Ryzen 7 9700X (8 cores, 16
+threads, Linux), one config at a time with 12 workers. A model is a spec with all its configs;
+its states are those of its largest config. Models A, B, C, E and F run in the interpreter (the
+compiler does not take them yet), D and G compiled, with the binary already built:
 
-| model | tlz | everystate | speed-up |
-|---|---:|---:|---:|
-| Model A | **22.4 s** | 135.5 s | 6.0× |
-| Model B | **10.0 s** | 36.5 s | 3.7× |
-| Model C | **3.1 s** | 30.6 s | 9.9× |
-| Model D | **4.8 s** | 20.9 s | 4.4× |
-| Model C with a liveness property | **3.9 s** | 32.7 s | 8.4× |
-| all 142 configs | **79 s** (246 s with an empty cache) | 393 s | 5.0× |
+| model | configs | distinct states | tlz | everystate | speed-up |
+|---|---:|---:|---:|---:|---:|
+| Model A | 43 | 121,070,608 | **591 s** | 962 s | 1.6× |
+| Model B | 20 | 39,171,761 | **94 s** | 130 s | 1.4× |
+| Model C | 12 | 25,267,492 | **58 s** | 84 s | 1.4× |
+| Model D | 36 | 6,004,023 | **9 s** | 48 s | 5.3× |
+| Model E | 16 | 24,707,603 | **22 s** | 23 s | 1.0× |
+| Model F | 13 | 7,688,745 | **10 s** | 181 s | 18× |
+| Model G | 10 | 6,380,850 | **1 s** | 10 s | 10× |
+| all 217 configs | | | **13.1 min** (14.6 min with an empty cache) | 24.0 min | 1.8× |
+
+Model A's largest config, 121 million states: **259 s and 13.1 GB** in tlz, 393 s and 15.4 GB
+in everystate. The machine's memory in use peaked at 23.8 GB with tlz, 27.8 GB with everystate.
 
 **tlaplus/Examples.** 122 models (exhaustive search, at most 5 s in TLC), one worker each, on a
 4-core Linux machine. tlz runs 112 of them to the expected result; the others stop with an
