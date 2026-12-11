@@ -140,7 +140,7 @@ claude mcp add tlz -- tlz mcp
   evaluated on that state or on one of its successors.
 - With `tlz eval -state`, a JSON array is read as a sequence. For a set, give the value as TLA+
   text (`stateText`).
-- tlz supports a subset of TLA+: no `SYMMETRY` or `VIEW`, and no `WF`/`SF` inside a
+- tlz supports a subset of TLA+: no `WF`/`SF` inside a
   property (checking that a refinement keeps the abstract spec's fairness).
   These give `kind: "unsupported"`. `EXTENDS` and `INSTANCE` of your own module read it from the spec's
   directory, and an error in it names that file. Theorems and proofs are skipped.

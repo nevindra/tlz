@@ -15,7 +15,7 @@ pub const Config = struct {
     specification: ?[]const u8 = null,
     init: ?[]const u8 = null,
     next: ?[]const u8 = null,
-    constants: std.ArrayList(struct { name: []const u8, val: CValue }) = .empty,
+    constants: std.ArrayList(struct { name: []const u8, val: CValue, module: ?[]const u8 = null }) = .empty,
     /// CONSTANT N <- Def: N (a constant or a definition) means the spec's definition Def
     substs: std.ArrayList(Subst) = .empty,
     invariants: std.ArrayList([]const u8) = .empty,
@@ -23,10 +23,16 @@ pub const Config = struct {
     constraints: std.ArrayList([]const u8) = .empty,
     action_constraints: std.ArrayList([]const u8) = .empty,
     check_deadlock: bool = true,
+    /// SYMMETRY / VIEW / ALIAS: a definition's name, and where it is
+    symmetry: ?Named = null,
+    view: ?Named = null,
+    alias: ?Named = null,
     unsupported: ?[]const u8 = null,
     unsupported_line: u32 = 0,
     unsupported_col: u32 = 0,
 };
+
+pub const Named = struct { name: []const u8, line: u32, col: u32 };
 
 /// module: N <- [M] Def, a substitution for N in module M only.
 pub const Subst = struct { name: []const u8, def: []const u8, line: u32, col: u32, module: ?[]const u8 = null };
@@ -35,7 +41,7 @@ pub const Subst = struct { name: []const u8, def: []const u8, line: u32, col: u3
 pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0 };
 
 /// The keywords a cfg may use, for messages.
-pub const keywords = "SPECIFICATION, INIT, NEXT, CONSTANT(S), INVARIANT(S), PROPERTY/PROPERTIES, CONSTRAINT(S), ACTION_CONSTRAINT(S), CHECK_DEADLOCK";
+pub const keywords = "SPECIFICATION, INIT, NEXT, CONSTANT(S), INVARIANT(S), PROPERTY/PROPERTIES, CONSTRAINT(S), ACTION_CONSTRAINT(S), CHECK_DEADLOCK, SYMMETRY, VIEW, ALIAS";
 
 const Section = enum { none, constants, invariants, properties, constraints, action_constraints, other };
 
@@ -104,13 +110,17 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                 i += 1;
                 continue;
             } else if (eq(word, "SYMMETRY") or eq(word, "VIEW") or eq(word, "ALIAS")) {
-                if (c.unsupported == null) {
-                    c.unsupported = word;
-                    c.unsupported_line = t.line;
-                    c.unsupported_col = t.col;
+                const nt = ts[i + 1];
+                if (nt.tag != .ident) {
+                    err.* = std.fmt.allocPrint(a, "expected a definition's name after {s}", .{word}) catch "expected a name";
+                    d.line = t.line;
+                    d.col = t.col;
+                    return error.CfgError;
                 }
-                sec = .other;
-                i += 1;
+                const named: Named = .{ .name = nt.text, .line = nt.line, .col = nt.col };
+                if (eq(word, "SYMMETRY")) c.symmetry = named else if (eq(word, "VIEW")) c.view = named else c.alias = named;
+                i += 2;
+                sec = .none;
                 continue;
             }
         }
@@ -146,8 +156,14 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                     return error.CfgError;
                 }
                 i += 2;
+                // N = [M] v: N of module M (merged, so the same N)
+                var vmod: ?[]const u8 = null;
+                if (ts[i].tag == .lbrack and ts[i + 1].tag == .ident and ts[i + 2].tag == .rbrack) {
+                    vmod = ts[i + 1].text;
+                    i += 3;
+                }
                 const v = try value(a, ts, &i, err);
-                try c.constants.append(a, .{ .name = word, .val = v });
+                try c.constants.append(a, .{ .name = word, .val = v, .module = vmod });
             },
             .invariants => {
                 try c.invariants.append(a, word);

@@ -6,6 +6,7 @@ const E = @import("eval.zig");
 const V = @import("value.zig");
 const check = @import("check.zig");
 const compile = @import("compile.zig");
+const Sym = @import("symmetry.zig");
 const L = @import("liveness.zig");
 const modules = @import("modules.zig");
 const rt = @import("rt.zig");
@@ -632,6 +633,27 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     // a constant with that value
     for (cfg.constants.items) |cv| {
         if (indexOfName(module_m.constants, cv.name) != null) continue;
+        if (cv.module) |mn| {
+            // NAME = [M] value: the definition NAME of module M, also in the
+            // copies N!NAME of N == INSTANCE M, is the constant NAME
+            const suffix = try std.fmt.allocPrint(a, "!{s}", .{cv.name});
+            var hit = false;
+            for (module_m.defs) |d| {
+                const from_m = std.mem.eql(u8, d.name, cv.name) and if (ast.fileOf(d.line)) |f| std.mem.eql(u8, f.module, mn) else false;
+                if (!from_m and !std.mem.endsWith(u8, d.name, suffix)) continue;
+                if (d.params.len != 0) continue;
+                d.body = try identNode(a, cv.name);
+                d.fn_binds = null;
+                hit = true;
+            }
+            if (hit) {
+                var cs: std.ArrayList([]const u8) = .empty;
+                try cs.appendSlice(a, module_m.constants);
+                try cs.append(a, cv.name);
+                module_m.constants = try cs.toOwnedSlice(a);
+                continue;
+            }
+        }
         const d = module_m.findDef(cv.name) orelse continue;
         if (d.params.len != 0) continue;
         var ds: std.ArrayList(*ast.Def) = .empty;
@@ -739,6 +761,21 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     if (prop_nodes.len > 0 and (cons.len > 0 or acons.len > 0))
         return rep.failAt("unsupported", 151, .{ .file = cpath, .hint = "check the PROPERTY in a cfg without CONSTRAINT / ACTION_CONSTRAINT" }, "{s}: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported", .{cpath});
 
+    // VIEW, SYMMETRY: which states count as the same; ALIAS only changes how
+    // TLC prints a trace, so it is checked to exist and otherwise ignored
+    inline for (.{ cfg.view, cfg.symmetry, cfg.alias }, .{ "view", "symmetry", "alias" }) |named, what| if (named) |nm| {
+        const n = try identNode(a, nm.name);
+        r.node(n) catch return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col }, "The " ++ what ++ " {s} specified in the configuration file\nis not defined in the specification.", .{nm.name});
+        if (comptime std.mem.eql(u8, what, "view")) {
+            p.view = n;
+            E.markUsed(n);
+        } else if (comptime std.mem.eql(u8, what, "symmetry")) {
+            var sc = E.Ctx{ .p = p, .a = a, .next = &.{} };
+            const set = sc.eval(n, null) catch return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col }, "evaluating the symmetry {s}: {s}", .{ nm.name, sc.err_msg });
+            p.sym = Sym.group(a, set) catch |err| return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col, .hint = "SYMMETRY Perms with Perms == Permutations(S) for a set S of model values (\\cup for several sets)" }, "the symmetry {s} is not a set of permutations of model values ({s})", .{ nm.name, @errorName(err) });
+        }
+    };
+
     // What the run uses: only those definitions are evaluated or folded ahead
     // of the search (an unused, costly CHOOSE must not run, as in TLC).
     E.markUsed(init_node);
@@ -818,6 +855,10 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
 const Emitted = struct { code: []const u8, blob: []const u8 };
 
 fn emitZig(a: std.mem.Allocator, pr: *Prep, why: *[]const u8) ?Emitted {
+    if (pr.p.view != null or pr.p.sym.len > 0) {
+        why.* = "VIEW and SYMMETRY are not supported by the compiler yet";
+        return null;
+    }
     var comp = compile.Compiler.create(a, &pr.p) catch |e| {
         why.* = @errorName(e);
         return null;

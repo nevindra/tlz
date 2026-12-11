@@ -29,7 +29,7 @@ for spec in Viol EvalErr Vals Typo Inst; do
     jcheck "json $spec $m" 'r["schema"] == 2 and r["version"]' "$T" -json -$m $spec.tla
   done
 done
-jcheck "json setup unsupported cfg" 'r["kind"] == "unsupported" and r["line"] == 3 and r["file"] == "Sym.cfg" and code == 151' "$T" -json -config Sym.cfg Viol.tla
+jcheck "json setup: an undefined SYMMETRY is located" 'r["kind"] == "config" and r["line"] == 3 and r["file"] == "Sym.cfg" and "symmetry S" in r["message"] and code == 151' "$T" -json -config Sym.cfg Viol.tla
 jcheck "json setup INSTANCE of a missing module" 'r["kind"] == "semantic" and r["line"] == 4 and "Foo.tla" in r["message"] and code == 150' "$T" -json Inst.tla
 jcheck "parse error after a valid ENABLED is the parse error" 'r["kind"] == "parse" and r["line"] == 9' "$T" -json EnabledTypo.tla
 jcheck "RECURSIVE declarations are accepted" 'r["status"] == "ok" and code == 0' "$T" -json Rec.tla

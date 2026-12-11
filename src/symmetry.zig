@@ -1,0 +1,161 @@
+//! SYMMETRY and VIEW (cfg): which states the search counts as the same.
+//!
+//! - SYMMETRY Perms: Perms is a set of permutations of model values. Two
+//!   states are the same when a permutation of the group they generate maps
+//!   one onto the other; each state stands for its smallest image (as
+//!   everystate does), so the distinct count is the number of orbits.
+//! - VIEW V: two states are the same when V has the same value in both.
+//!
+//! The state kept, expanded and shown in traces is the one reached; only its
+//! fingerprint changes.
+
+const std = @import("std");
+const V = @import("value.zig");
+const Value = V.Value;
+
+/// A permutation: (from, to) pairs of model value ids, sorted, identity left out.
+pub const Perm = []const [2]u32;
+
+pub const Error = error{ OutOfMemory, NotAPermutation, TooLarge };
+
+/// The group the permutations in `set` (a set of functions between model
+/// values) generate, without the identity.
+pub fn group(a: std.mem.Allocator, set: Value) Error![]const Perm {
+    if (set != .set) return error.NotAPermutation;
+    var gens: std.ArrayList(Perm) = .empty;
+    for (set.set) |f| {
+        const p = try toPerm(a, f);
+        if (p.len > 0 and indexOf(gens.items, p) == null) try gens.append(a, p);
+    }
+    var all: std.ArrayList(Perm) = .empty;
+    try all.appendSlice(a, gens.items);
+    var start: usize = 0;
+    while (start < all.items.len) {
+        const end = all.items.len;
+        for (gens.items) |g| for (start..end) |i| {
+            const p = try compose(a, g, all.items[i]);
+            if (p.len > 0 and indexOf(all.items, p) == null) {
+                try all.append(a, p);
+                if (all.items.len > 1_000_000) return error.TooLarge;
+            }
+        };
+        start = end;
+    }
+    return all.items;
+}
+
+fn toPerm(a: std.mem.Allocator, f: Value) Error!Perm {
+    const ks: []const Value, const vs: []const Value = switch (f) {
+        .func => |fp| .{ fp.keys, fp.vals },
+        .seq => |xs| if (xs.len == 0) .{ &.{}, &.{} } else return error.NotAPermutation,
+        else => return error.NotAPermutation,
+    };
+    var out: std.ArrayList([2]u32) = .empty;
+    for (ks, vs) |k, v| {
+        if (k != .model or v != .model) return error.NotAPermutation;
+        if (k.model != v.model) try out.append(a, .{ k.model, v.model });
+    }
+    sortPairs(out.items);
+    return out.items;
+}
+
+fn sortPairs(ps: [][2]u32) void {
+    std.sort.insertion([2]u32, ps, {}, struct {
+        fn lt(_: void, x: [2]u32, y: [2]u32) bool {
+            return x[0] < y[0];
+        }
+    }.lt);
+}
+
+fn image(p: Perm, m: u32) u32 {
+    for (p) |pq| if (pq[0] == m) return pq[1];
+    return m;
+}
+
+/// g after h: m -> g(h(m)).
+fn compose(a: std.mem.Allocator, g: Perm, h: Perm) Error!Perm {
+    var out: std.ArrayList([2]u32) = .empty;
+    for (h) |pq| {
+        const to = image(g, pq[1]);
+        if (to != pq[0]) try out.append(a, .{ pq[0], to });
+    }
+    for (g) |pq| {
+        if (image(h, pq[0]) != pq[0]) continue; // moved by h: done above
+        if (pq[1] != pq[0]) try out.append(a, pq);
+    }
+    sortPairs(out.items);
+    return out.items;
+}
+
+fn indexOf(ps: []const Perm, p: Perm) ?usize {
+    for (ps, 0..) |q, i| {
+        if (q.len != p.len) continue;
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(q), std.mem.sliceAsBytes(p))) return i;
+    }
+    return null;
+}
+
+/// v with every model value m replaced by p(m).
+pub fn permute(a: std.mem.Allocator, v: Value, p: Perm) error{OutOfMemory}!Value {
+    switch (v) {
+        .boolean, .int, .str => return v,
+        .model => |m| return .{ .model = image(p, m) },
+        .seq => |xs| {
+            const out = try a.alloc(Value, xs.len);
+            for (xs, out) |x, *o| o.* = try permute(a, x, p);
+            return .{ .seq = out };
+        },
+        .set => |xs| {
+            const out = try a.alloc(Value, xs.len);
+            for (xs, out) |x, *o| o.* = try permute(a, x, p);
+            return .{ .set = V.normalize(out) };
+        },
+        .func => |f| {
+            const ks = try a.alloc(Value, f.keys.len);
+            const vs = try a.alloc(Value, f.vals.len);
+            for (f.keys, ks) |x, *o| o.* = try permute(a, x, p);
+            for (f.vals, vs) |x, *o| o.* = try permute(a, x, p);
+            // keys back in order, values along
+            var i: usize = 1;
+            while (i < ks.len) : (i += 1) {
+                var j = i;
+                while (j > 0 and V.cmp(ks[j - 1], ks[j]) == .gt) : (j -= 1) {
+                    std.mem.swap(Value, &ks[j - 1], &ks[j]);
+                    std.mem.swap(Value, &vs[j - 1], &vs[j]);
+                }
+            }
+            const g = try a.create(V.Func);
+            g.* = .{ .keys = ks, .vals = vs };
+            V.shaped(g);
+            return .{ .func = g };
+        },
+    }
+}
+
+/// The smallest image of a state (its variables in order) under the group.
+pub fn canonical(a: std.mem.Allocator, state: []const Value, perms: []const Perm) error{OutOfMemory}![]const Value {
+    var best: []const Value = state;
+    var cand = try a.alloc(Value, state.len);
+    for (perms) |p| {
+        var order: std.math.Order = .eq;
+        for (state, 0..) |x, i| {
+            cand[i] = try permute(a, x, p);
+            if (order == .eq) order = V.cmp(cand[i], best[i]);
+            if (order == .gt) break;
+        }
+        if (order == .lt) {
+            best = cand;
+            cand = try a.alloc(Value, state.len);
+        }
+    }
+    return best;
+}
+
+test "group of two transpositions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p = try compose(a, &.{ .{ 1, 2 }, .{ 2, 1 } }, &.{ .{ 2, 3 }, .{ 3, 2 } });
+    // (1 2) after (2 3): 1->2, 2->3->3? 2 -> h -> 3 -> g -> 3; 3 -> 2 -> 1
+    try std.testing.expectEqual(@as(usize, 3), p.len);
+}

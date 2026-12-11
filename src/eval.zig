@@ -54,6 +54,10 @@ pub const Program = struct {
     /// the unknown name of an "unknown identifier" error, and a suggestion
     err_name: []const u8 = "",
     err_hint: ?[]const u8 = null,
+    /// VIEW (cfg): states with the same value of it are the same state
+    view: ?*Node = null,
+    /// SYMMETRY (cfg): the permutation group (see symmetry.zig), identity left out
+    sym: []const []const [2]u32 = &.{},
     /// TLCGet("config"): how the run searches
     workers: u32 = 1,
     simulate: bool = false,
@@ -1419,8 +1423,18 @@ pub const Ctx = struct {
             .unbounded => return c.fail(n, "an unbounded quantifier is not an operator", .{}),
             .none_of => return c.fail(n, "TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x), or give the definition a model value in the cfg (NAME = NAME).", .{}),
             .concat => {
-                const s = try c.seqOf(n, try c.eval(args[0], env));
-                const t = try c.seqOf(n, try c.eval(args[1], env));
+                const sv = try c.eval(args[0], env);
+                const tv = try c.eval(args[1], env);
+                if (sv == .str and tv == .str) {
+                    // "ab" \o "c": strings are sequences of characters
+                    intern_lock.lock();
+                    defer intern_lock.unlock();
+                    const p: *Program = @constCast(c.p);
+                    const txt = try std.mem.concat(p.a, u8, &.{ p.intern.names.items[sv.str], p.intern.names.items[tv.str] });
+                    return .{ .str = try p.intern.id(p.a, txt) };
+                }
+                const s = try c.seqOf(n, sv);
+                const t = try c.seqOf(n, tv);
                 return .{ .seq = try std.mem.concat(c.a, Value, &.{ s, t }) };
             },
             .head => {
@@ -1663,7 +1677,7 @@ pub const Ctx = struct {
                 // Leading plain guards are checked before any continuation is
                 // built: most actions are disabled by their first conjunct.
                 var first: usize = 0;
-                while (first + 1 < xs.len and plainGuard(xs[first])) : (first += 1) {
+                while (first + 1 < xs.len and plainGuard(xs[first], env)) : (first += 1) {
                     if (!try c.evalBool(xs[first], env)) return;
                 }
                 var r = rest;
@@ -1892,10 +1906,15 @@ pub fn unchangedVars(a: std.mem.Allocator, e: *Node, out: *std.ArrayList(u32)) E
 
 /// TRUE when act would only evaluate n as a Boolean guard: no branching, no
 /// assignment, no operator expansion.
-fn plainGuard(n: *const Node) bool {
+fn plainGuard(n: *const Node, env: Env) bool {
     return switch (n.data) {
         .conj, .disj, .exists, .if_, .case_, .let => false,
-        .binop => |x| if (x.op == .eq or x.op == .in) (x.l.data != .prime and !(x.l.data == .ident and x.l.data.ident.ref == .variable)) else x.op != .implies,
+        .binop => |x| if (x.op == .eq or x.op == .in) (x.l.data != .prime and !(x.l.data == .ident and switch (x.l.data.ident.ref) {
+            .variable => true,
+            // a parameter bound to x' by name: an assignment
+            .local => |i| lookup(env, i).b == .expr,
+            else => false,
+        })) else x.op != .implies,
         .unop => |x| x.op != .unchanged,
         .ident => |x| x.ref != .op and x.ref != .local,
         .app => |x| x.ref != .op and x.ref != .local,

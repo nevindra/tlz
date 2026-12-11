@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const V = @import("value.zig");
+const Sym = @import("symmetry.zig");
 const ast = @import("ast.zig");
 const E = @import("eval.zig");
 const L = @import("liveness.zig");
@@ -206,6 +207,12 @@ const Replay = struct {
             const h = if (!c.init_mode and c.same[i]) r.cur_h[i] else V.hash(var_seed, v);
             fp = V.mix(fp, h);
         }
+        if (reduced(c.p)) {
+            const vals = try c.a.alloc(Value, c.next.len);
+            for (vals, c.next) |*v, nv| v.* = nv.?;
+            var ec: E.Ctx = undefined;
+            fp = try reducedFp(c.p, c.a, vals, c.level, &ec);
+        }
         if (normFp(fp) != r.target) return;
         var buf: std.ArrayList(u8) = .empty;
         defer buf.deinit(std.heap.page_allocator);
@@ -293,6 +300,26 @@ const ActViol = struct { from: u64, to: u64, act: u32 };
 const fp_seed: u64 = 0x5eed_7a1a;
 const var_seed: u64 = 0x7a1a_5eed;
 
+/// VIEW or SYMMETRY in the cfg: a state's fingerprint is not that of its values.
+fn reduced(p: *const E.Program) bool {
+    return p.view != null or p.sym.len > 0;
+}
+
+/// The fingerprint under VIEW / SYMMETRY: that of the view's value, or of the
+/// state's smallest image under the symmetry group (symmetry.zig).
+fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, level: u32, err: *E.Ctx) !u64 {
+    var s = vals;
+    if (p.sym.len > 0) s = try Sym.canonical(a, vals, p.sym);
+    if (p.view) |vn| {
+        err.* = E.Ctx{ .p = p, .a = a, .cur = s, .next = &.{}, .level = level };
+        const k = try err.eval(vn, null);
+        return V.mix(fp_seed, V.hash(var_seed, k));
+    }
+    var fp: u64 = fp_seed;
+    for (s) |v| fp = V.mix(fp, V.hash(var_seed, v));
+    return fp;
+}
+
 /// v' = v for a subscript that is not all the variables.
 fn subUnchanged(c: *E.Ctx, sub: *ast.Node, env: E.Env) !bool {
     const before = try c.eval(sub, env);
@@ -329,6 +356,12 @@ const FairSink = struct {
             // the successors' variable hashes are needed: search again keeping them
             if (!w.keep_h) return error.NeedVarHashes;
             return fs.emitPartial(c);
+        }
+        if (reduced(c.p)) {
+            const vals = try c.a.alloc(Value, c.next.len);
+            for (vals, c.next) |*v, nv| v.* = nv.?;
+            var ec: E.Ctx = undefined;
+            fp = try reducedFp(c.p, c.a, vals, c.level, &ec);
         }
         fp = normFp(fp);
         if (fs.f.all_vars) {
@@ -414,6 +447,13 @@ const Worker = struct {
             const h = if (!c.init_mode and c.same[i]) w.cur_h[i] else V.hash(var_seed, v.*);
             fp = V.mix(fp, h);
             if (w.keep_h and !c.init_mode) try w.succ_h.append(std.heap.page_allocator, h);
+        }
+        if (reduced(c.p)) {
+            var ec: E.Ctx = undefined;
+            fp = reducedFp(c.p, c.a, vals, w.sh.level + 1, &ec) catch |e| {
+                if (e == error.EvalFailed) w.failEval(&ec);
+                return e;
+            };
         }
         if (w.sh.live) |lv| if (!c.init_mode) {
             try w.succ.append(std.heap.page_allocator, normFp(fp));
@@ -556,6 +596,13 @@ const Worker = struct {
         for (cur, w.cur_h) |v, *h| {
             h.* = V.hash(var_seed, v);
             cfp = V.mix(cfp, h.*);
+        }
+        if (reduced(sh.p)) {
+            var ec: E.Ctx = undefined;
+            cfp = reducedFp(sh.p, a, cur, sh.level, &ec) catch |e| {
+                if (e == error.EvalFailed) w.failEval(&ec);
+                return e;
+            };
         }
         w.cur_fp = normFp(cfp);
         const next = try a.alloc(?Value, sh.nvars);

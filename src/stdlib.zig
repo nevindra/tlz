@@ -19,6 +19,7 @@ const modules = [_]struct { []const u8, []const u8 }{
     .{ "Bitwise", bitwise },
     .{ "UndirectedGraphs", undirected_graphs },
     .{ "Json", json },
+    .{ "SVG", svg },
     .{ "TLC", tlc },
     .{ "TLCExt", tlc_ext },
     .{ "Folds", folds },
@@ -95,6 +96,8 @@ const sequences_ext =
     \\SumSeq(s) == FoldLeft(LAMBDA a, b : a + b, 0, s)
     \\Zip(s, t) == [i \in 1..Len(s) |-> <<s[i], t[i]>>]
     \\Indices(s) == 1..Len(s)
+    \\BoundedSeq(S, n) == UNION {[1..m -> S] : m \in 0..n}
+    \\SeqOf(S, n) == BoundedSeq(S, n)
     \\Range(s) == {s[i] : i \in DOMAIN s}
     \\CommonPrefixes(S) == {p \in UNION {Prefixes(s) : s \in S} : \A t \in S : IsPrefix(p, t)}
     \\LongestCommonPrefix(S) ==
@@ -118,6 +121,11 @@ const bags =
     \\RECURSIVE BagCardinalityOf(_, _)
     \\BagCardinalityOf(B, D) == IF D = {} THEN 0 ELSE LET e == CHOOSE e \in D : TRUE IN B[e] + BagCardinalityOf(B, D \ {e})
     \\BagCardinality(B) == BagCardinalityOf(B, DOMAIN B)
+    \\BagOfAll(F(_), B) ==
+    \\    [y \in {F(x) : x \in DOMAIN B} |-> BagCardinalityOf(B, {x \in DOMAIN B : F(x) = y})]
+    \\RECURSIVE BagUnionOf(_)
+    \\BagUnionOf(S) == IF S = {} THEN EmptyBag ELSE LET b == CHOOSE b \in S : TRUE IN b (+) BagUnionOf(S \ {b})
+    \\BagUnion(S) == BagUnionOf(S)
     \\====
 ;
 
@@ -147,6 +155,34 @@ const undirected_graphs =
     \\AreConnectedIn(m, n, G) == n \in ReachableFrom({m}, G)
     \\ConnectedComponents(G) == {ReachableFrom({n}, G) : n \in G.node}
     \\IsStronglyConnected(G) == Cardinality(ConnectedComponents(G)) = 1
+    \\====
+;
+
+const svg =
+    \\---- MODULE SVG ----
+    \\SVGElem(_name, _attrs, _children, _innerText) ==
+    \\    [name |-> _name, attrs |-> _attrs, children |-> _children, innerText |-> _innerText]
+    \\SVGMerge(r1, r2) == [k \in DOMAIN r1 \cup DOMAIN r2 |-> IF k \in DOMAIN r1 THEN r1[k] ELSE r2[k]]
+    \\Line(x1, y1, x2, y2, attrs) ==
+    \\    SVGElem("line", SVGMerge([x1 |-> ToString(x1), y1 |-> ToString(y1), x2 |-> ToString(x2), y2 |-> ToString(y2)], attrs), <<>>, "")
+    \\Circle(cx, cy, r, attrs) ==
+    \\    SVGElem("circle", SVGMerge([cx |-> ToString(cx), cy |-> ToString(cy), r |-> ToString(r)], attrs), <<>>, "")
+    \\Rect(x, y, w, h, attrs) ==
+    \\    SVGElem("rect", SVGMerge([x |-> ToString(x), y |-> ToString(y), width |-> ToString(w), height |-> ToString(h)], attrs), <<>>, "")
+    \\Text(x, y, text, attrs) ==
+    \\    SVGElem("text", SVGMerge([x |-> ToString(x), y |-> ToString(y)], attrs), <<>>, text)
+    \\Image(x, y, width, height, href, attrs) ==
+    \\    SVGElem("image", SVGMerge([x |-> ToString(x), y |-> ToString(y), width |-> ToString(width), height |-> ToString(height), href |-> href], attrs), <<>>, "")
+    \\Group(children, attrs) == SVGElem("g", attrs, children, "")
+    \\Svg(children, attrs) == SVGElem("svg", attrs, children, "")
+    \\SVGDoc(children, vbX, vbY, vbW, vbH, attrs) ==
+    \\    Svg(children, SVGMerge([xmlns |-> "http://www.w3.org/2000/svg",
+    \\        viewBox |-> ToString(vbX) \o " " \o ToString(vbY) \o " " \o ToString(vbW) \o " " \o ToString(vbH)], attrs))
+    \\PointOnLine(from, to, segment) ==
+    \\    [x |-> from.x + ((to.x - from.x) \div segment), y |-> from.y + ((to.y - from.y) \div segment)]
+    \\SVGElemToString(elem) == Assert(FALSE, "SVGElemToString is not supported by tlz")
+    \\SVGSerialize(svg, frameNamePrefix, frameNumber) == Assert(FALSE, "SVGSerialize (writing a file) is not supported by tlz")
+    \\NodeOfRingNetwork(cx, cy, r, n, m) == Assert(FALSE, "NodeOfRingNetwork (it needs reals) is not supported by tlz")
     \\====
 ;
 

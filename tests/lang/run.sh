@@ -93,4 +93,9 @@ jcheck "TLCGet(\"config\").worker is the worker count" 'r["status"] == "assumpti
 # --- THEOREM T == e used in ASSUME, Inv!2 and T!: selectors, x \in D tested lazily
 jcheck "named theorems, subexpression selectors, lazy membership" 'r["status"] == "ok" and r["distinct"] == 4 and r["elapsed"] < 2' "$T" -json -interp Select.tla
 
+# --- SYMMETRY, VIEW, ALIAS (counts as everystate's)
+jcheck "SYMMETRY: one state per orbit" 'r["status"] == "ok" and r["distinct"] == 12 and r["generated"] == 44' "$T" -json -config SymS.cfg Sym.tla
+jcheck "VIEW: states with the same view are one" 'r["status"] == "ok" and r["distinct"] == 16 and r["generated"] == 58' "$T" -json -config SymV.cfg Sym.tla
+jcheck "SYMMETRY and VIEW together" 'r["status"] == "ok" and r["distinct"] == 4' "$T" -json -config SymSV.cfg Sym.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

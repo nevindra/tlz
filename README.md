@@ -176,11 +176,11 @@ These are the same as TLC's, plus 98 and 99 for runs that stopped early.
 | | |
 |---|---|
 | **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records (also records with different fields in one set, compiled too), functions and EXCEPT, `\X`, sequences and `\o`, user-defined infix operators (`a \prec b == ...`), recursive operators and functions (`RECURSIVE` declarations are accepted), operators as arguments (`ChooseOne(S, P(_))`, `LAMBDA x : e`, `SelectSeq`) and `CONSTANT Op(_, _)` set by `Op <- Def` (interpreter), bound tuples (`\E <<a, b>> \in S`, `{<<a, b>> \in S : P}`), `^`, labels (`P0:: e`), `WF_<<x, y>>(A)`, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `RandomElement`, `TLCGet("level")`, `TLCGet("config")`, registers `TLCSet(i, v)` / `TLCGet(i)`), of the CommunityModules written in plain TLA+ (FiniteSetsExt, Functions, SequencesExt, Bags, Bitwise, UndirectedGraphs, Folds; `src/stdlib.zig`, unless the spec ships its own file), and of your own modules (`EXTENDS Spec` reads `Spec.tla` next to the spec); `INSTANCE` of your own modules, named (`N == INSTANCE M WITH p <- e`, then `N!Op`) or not, `LOCAL`; `ENABLED` in invariants (interpreter). `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does, but `THEOREM T == e` names `e` (`ASSUME T`); subexpression selectors `Inv!2` (a conjunct) and `T!:` |
-| **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values; `Def = value` gives a definition a value, as `Faded = Faded` for `Faded == CHOOSE c : c \notin Color`; and `N <- Def` substitutions, also for operators with parameters and for `Nat` or `Seq`), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`; `ASSUME` / `AXIOM` in the spec (a cfg without `INIT`/`NEXT` checks only them) |
+| **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values; `Def = value` gives a definition a value, as `Faded = Faded` for `Faded == CHOOSE c : c \notin Color`; and `N <- Def` substitutions, also for operators with parameters and for `Nat` or `Seq`), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`, `SYMMETRY` (one state per orbit of the group the permutations generate, as everystate counts), `VIEW`, `ALIAS` (accepted; traces stay plain states), `N = [M] value`; `ASSUME` / `AXIOM` in the spec (a cfg without `INIT`/`NEXT` checks only them) |
 | **Semantics** | TLC's rules for splitting an action into branches, so that the generated count matches: `\/` and `\E` branch, `IF` and `CASE` pick one branch, and `P => Q` inside an action branches on `P`. A definition may be used before it is defined. |
 | **Temporal** | `[]P`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`, with `WF_v` and `SF_v` fairness |
 | **Simulation** | `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES) |
-| **Not yet** | `SYMMETRY`, `VIEW`, `WF`/`SF` inside a property, built-in operators as arguments (`F(<, S)`), CommunityModules that need Java (`IOUtils`, `CSV`, `SVG`, writing JSON), `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
+| **Not yet** | `WF`/`SF` inside a property, built-in operators as arguments (`F(<, S)`), CommunityModules that need Java (`IOUtils`, `CSV`, writing JSON or SVG files), action composition `\cdot`, PROPERTY together with CONSTRAINT, `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
 
 ## Conformance checking
 
@@ -250,7 +250,7 @@ log conforms and a note says so. Invariants are not checked on states reached by
 - [x] `INSTANCE` (named and unnamed, `WITH`, `N!Op`), with refinement checked as an action property
 - [x] `LAMBDA` and operators as arguments (interpreter)
 - [ ] `WF`/`SF` inside properties (what most of the tlaplus/Examples models tlz cannot run yet need)
-- [ ] `SYMMETRY` and `VIEW`
+- [x] `SYMMETRY` and `VIEW` (interpreter), `ALIAS` accepted
 - [ ] Distributed checking across machines
 
 ## Source layout
