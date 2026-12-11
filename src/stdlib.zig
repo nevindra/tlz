@@ -198,7 +198,6 @@ const json =
 // added to the TLC operators tlz has built in
 const tlc =
     \\---- MODULE TLC ----
-    \\RandomElement(S) == CHOOSE x \in S : TRUE
     \\====
 ;
 

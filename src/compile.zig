@@ -1685,7 +1685,7 @@ pub const Compiler = struct {
                 return .{ .code = try c.pr("@as(i64, @intCast({s}.len))", .{s.code}), .ty = t_int };
             },
             .is_finite_set => return .{ .code = "true", .ty = t_bool },
-            .print, .print_t, .assert, .to_string, .tlc_get, .tlc_set, .permutations, .sort_seq, .select_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .print, .print_t, .assert, .to_string, .tlc_get, .tlc_set, .random_element, .permutations, .sort_seq, .select_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
             .concat => {
                 const s1 = try c.expr(args[0], env, path, expect);
                 const s2 = try c.expr(args[1], env, path, try c.joinOpt(n.line, s1.ty, expect));

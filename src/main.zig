@@ -33,7 +33,7 @@ const usage =
     \\  -timeout SECS       stop after SECS seconds, compiling included (status "incomplete", exit 98)
     \\  -simulate [num=N]   random simulation: N behaviors (default 1000) from random initial states
     \\  -depth N            simulation: steps per behavior (default 100)
-    \\  -seed N             simulation: the seed (the same seed repeats the run)
+    \\  -seed N             simulation and RandomElement: the seed (the same seed repeats the run)
     \\  -budget SECS        how long the interpreter may try before the spec is compiled
     \\                      (default 2; with -interp: give up with exit 99 after SECS)
     \\  -interp             interpreter only         -compiled   compiled only
@@ -665,7 +665,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         module_m.constants = try cs.toOwnedSlice(a);
     }
 
-    pr.p = E.Program{ .a = a, .m = module_m, .var_names = module_m.variables, .workers = @intCast(o.workers), .simulate = o.simulate };
+    pr.p = E.Program{ .a = a, .m = module_m, .var_names = module_m.variables, .workers = @intCast(o.workers), .simulate = o.simulate, .seed = o.seed orelse 0 };
     const p = &pr.p;
     // resolve every definition
     var r = E.Resolver{ .p = p };
@@ -673,7 +673,12 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     for (p.m.defs) |d| r.def(d) catch {
         if (pr.line_base > 0 and p.err_line >= pr.line_base)
             return rep.failAt("semantic", 150, .{ .file = if (p.err_line == pr.line_base) "<state>" else "<expr>", .hint = p.err_hint }, "in the {s}: {s}", .{ if (p.err_line == pr.line_base) "-state" else "expression", p.err_msg });
-        const sl = specLoc(src, spath, p);
+        var sl = specLoc(src, spath, p);
+        // a standard operator tlz does not have yet: valid TLA+, not a typo
+        if (std.mem.eql(u8, p.err_name, "\\cdot")) {
+            sl.hint = "action composition (A \\cdot B) is not supported by tlz yet";
+            return rep.failAt("unsupported", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
+        }
         return rep.failAt("semantic", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
     };
     for (p.m.assumes) |as| r.node(as.node) catch {
@@ -855,13 +860,18 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
 /// The compiled program for a prepared spec: Zig source and the cfg's constants.
 const Emitted = struct { code: []const u8, blob: []const u8 };
 
+/// Why the compiler cannot take a prepared spec although it parses it (the
+/// checks it does not do itself), or null.
+fn notCompilable(pr: *const Prep) ?[]const u8 {
+    if (pr.p.view != null or pr.p.sym.len > 0) return "VIEW and SYMMETRY are not supported by the compiler yet";
+    for (pr.live.fair) |f| if (!f.cond) return "WF/SF inside a property is checked by the interpreter only";
+    if (pr.live.auts.len > 0 or pr.live.atoms.len > 0) return "this temporal property is checked by the interpreter only";
+    return null;
+}
+
 fn emitZig(a: std.mem.Allocator, pr: *Prep, why: *[]const u8) ?Emitted {
-    if (pr.p.view != null or pr.p.sym.len > 0) {
-        why.* = "VIEW and SYMMETRY are not supported by the compiler yet";
-        return null;
-    }
-    if (pr.live.auts.len > 0 or pr.live.atoms.len > 0 or pr.live.cond_mask != ~@as(u64, 0) and pr.live.fair.len > 0 and @popCount(pr.live.cond_mask) != pr.live.fair.len) {
-        why.* = "this temporal property is checked by the interpreter only";
+    if (notCompilable(pr)) |w| {
+        why.* = w;
         return null;
     }
     var comp = compile.Compiler.create(a, &pr.p) catch |e| {
@@ -1792,6 +1802,7 @@ fn realMain(init: std.process.Init) !u8 {
         const pr = try a.create(Prep);
         const pc = try prepare(a, io, &o, rep, pr);
         if (pc != 0) return pc;
+        if (notCompilable(pr)) |w| return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ pr.spath, w });
         var comp = try compile.Compiler.create(a, &pr.p);
         if (pr.prop_nodes.len > 0) comp.live = &pr.live;
         const code = compile.emit(&comp, pr.check_deadlock, pr.spath, pr.cpath) catch |e| switch (e) {

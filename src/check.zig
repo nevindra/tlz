@@ -712,12 +712,14 @@ const Worker = struct {
             c.trail_len = 0;
             const bit = @as(u64, 1) << @intCast(k);
             var fs = FairSink{ .w = w, .f = &f, .bit = bit, .enabled = &enabled };
+            c.unassigned = false;
             c.act(f.a, f.env, null, .{ .ctx = &fs, .emit = FairSink.emit }) catch |e| {
                 // WF/SF inside a property, over an action that cannot be
                 // enumerated (a substituted expression primed before its
                 // variables are assigned): enabled when a successor is an A step
                 const j = f.step_atom orelse return e;
-                if (e != error.EvalFailed) return e;
+                if (e != error.EvalFailed or !c.unassigned) return e;
+                c.unassigned = false;
                 const abit = @as(u64, 1) << @intCast(lv.fair.len + j);
                 enabled &= ~bit;
                 for (abits[0..n]) |b| if (b & abit != 0) {

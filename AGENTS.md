@@ -141,5 +141,6 @@ claude mcp add tlz -- tlz mcp
 - With `tlz eval -state`, a JSON array is read as a sequence. For a set, give the value as TLA+
   text (`stateText`).
 - tlz supports a subset of TLA+: no action composition (`\cdot`), and no PROPERTY together with a
-  CONSTRAINT. These give `kind: "unsupported"`. `EXTENDS` and `INSTANCE` of your own module read it from the spec's
+  CONSTRAINT. These give `kind: "unsupported"`. General temporal properties (beyond `[]P`,
+  `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`) and `WF`/`SF` inside a property run in the interpreter only. `EXTENDS` and `INSTANCE` of your own module read it from the spec's
   directory, and an error in it names that file. Theorems and proofs are skipped.

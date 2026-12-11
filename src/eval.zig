@@ -58,6 +58,8 @@ pub const Program = struct {
     view: ?*Node = null,
     /// SYMMETRY (cfg): the permutation group (see symmetry.zig), identity left out
     sym: []const []const [2]u32 = &.{},
+    /// RandomElement's generator (-seed)
+    seed: u64 = 0,
     /// TLCGet("config"): how the run searches
     workers: u32 = 1,
     simulate: bool = false,
@@ -86,6 +88,7 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "ToString", .to_string },
     .{ "TLCGet", .tlc_get },
     .{ "TLCSet", .tlc_set },
+    .{ "RandomElement", .random_element },
     .{ "Permutations", .permutations },
     .{ "SortSeq", .sort_seq },
     .{ "SelectSeq", .select_seq },
@@ -673,6 +676,8 @@ pub const Ctx = struct {
     cov_root: ?*ast.Def = null,
     /// coverage: the arguments the labelled action operator was called with
     cov_args: []const Value = &.{},
+    /// the last error was a primed variable read before it was assigned
+    unassigned: bool = false,
 
     /// ENABLED A in the current state: A has a step from it (a variable A
     /// leaves unassigned may take any value).
@@ -736,7 +741,10 @@ pub const Ctx = struct {
 
     fn readVar(c: *Ctx, n: *Node, i: u32) Error!Value {
         if (c.init_mode or c.primed) {
-            return c.next[i] orelse c.fail(n, "variable '{s}' read before it is assigned", .{c.p.var_names[i]});
+            return c.next[i] orelse {
+                c.unassigned = true;
+                return c.fail(n, "variable '{s}' read before it is assigned", .{c.p.var_names[i]});
+            };
         }
         // no state: an ASSUME, or a definition evaluated before the search
         if (i >= c.cur.len) return c.fail(n, "variable '{s}' read where there is no state (in an ASSUME?)", .{c.p.var_names[i]});
@@ -1521,6 +1529,19 @@ pub const Ctx = struct {
                 }
                 return c.fail(n, "TLCGet: only \"level\", \"config\" and registers (TLCGet(i)) are supported", .{});
             },
+            .random_element => {
+                // TLC picks at random on every evaluation; here from a generator
+                // seeded by -seed (fixed by default, so a run repeats)
+                const s = try c.evalSet(args[0], env);
+                if (s.len == 0) return c.fail(n, "RandomElement of the empty set", .{});
+                regs_lock.lock();
+                defer regs_lock.unlock();
+                if (!random_set) {
+                    random_gen = std.Random.DefaultPrng.init(c.p.seed);
+                    random_set = true;
+                }
+                return s[random_gen.random().uintLessThan(usize, s.len)];
+            },
             .tlc_set => {
                 const i = try c.evalInt(args[0], env);
                 const v = try c.eval(args[1], env);
@@ -1815,7 +1836,11 @@ pub const Ctx = struct {
                 if (x.op == .unchanged and !c.init_mode) {
                     const vars: []const u32 = if (n.aux) |ap| @as(*const []const u32, @ptrCast(@alignCast(ap))).* else blk: {
                         var l: std.ArrayList(u32) = .empty;
-                        try unchangedVars(c.a, x.e, &l);
+                        unchangedVars(c.a, x.e, &l) catch |err| switch (err) {
+                            // UNCHANGED e for an expression e (not variables): e' = e
+                            error.EvalFailed => if (try c.evalBool(n, env)) return c.cont(rest, sink) else return,
+                            else => |er| return er,
+                        };
                         break :blk l.items;
                     };
                     const mark = c.trail_len;
@@ -1977,6 +2002,8 @@ var intern_lock: SpinLock = .{};
 /// TLC's registers (TLCSet/TLCGet(i)): shared by the workers, as in TLC.
 var regs: [256]?Value = @splat(null);
 var regs_lock: SpinLock = .{};
+var random_gen: std.Random.DefaultPrng = undefined;
+var random_set = false;
 
 const bool_set = [_]Value{ .{ .boolean = false }, .{ .boolean = true } };
 

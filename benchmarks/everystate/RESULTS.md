@@ -24,7 +24,7 @@ Every model tlz runs, everystate runs too. The 10 tlz does not run yet:
 | missing in tlz | models | everystate |
 |---|---|---|
 | `PROPERTY` together with `CONSTRAINT` | MCInnerSequential, MCAlternatingBit, AsyncTerminationDetection, MCtcp | correct |
-| action composition `\cdot` | MCCRDT, MCReplicatedLog | wrong too (an ASSUME fails) |
+| action composition `\cdot` (reported as `unsupported`) | MCCRDT, MCReplicatedLog | wrong too (an ASSUME fails) |
 | `IOEnv` (IOUtils, needs the process environment) | TLC/TestGraphs | correct |
 | parse errors in EWD998 (`+` in an operator definition) | EWD998ChanID, EWD998ChanTrace | correct / wrong |
 | an action reads `pc'` before it is assigned | LockHS | correct |
@@ -63,12 +63,20 @@ the general temporal checker, are interpreter-only). The biggest gaps:
 | GameOfLife | 39.1 s | 18.2 s | the compiler takes the LET that unpacks `<<x, y>> \in S` for recursion |
 | SimplifiedFastPaxos/Paxos | 16.3 s | 1.7 s | SYMMETRY |
 | SlidingPuzzles | 13.9 s | 2.4 s | operator parameter `P(_)` / LAMBDA |
-| LoopInvariance/MCBinarySearch | 10.8 s | 2.0 s | compiles, but the build does not pay off at this size |
+| LoopInvariance/MCBinarySearch | 10.8 s | 2.0 s | compilable, but the interpreter finishes before the build does (with `-budget 0` the build alone took over 15 s) |
 | TransitiveClosure | 8.6 s | 0.7 s | everything is in ASSUMEs |
 | echo/MCEcho | 3.5 s | 0.2 s | `PrintT` |
 | PaxosHowToWinATuringAward/MCVoting | 3.2 s | 1.9 s | a `[][A]_v` property |
-| acp/ACP_SB_TLC, ACP_NB_WRONG_TLC | 1.6 s, 1.4 s | 0.6 s, 0.3 s | as MCBinarySearch |
+| acp/ACP_SB_TLC, ACP_NB_WRONG_TLC | 1.6 s, 1.4 s | 0.6 s, 0.3 s | as MCBinarySearch (build over 15 s) |
 | sums_even, MCPaxos | 1.2 s, 0.8 s | 0.4 s, 0.1 s | ASSUMEs only; an action argument with a prime |
+
+Two caveats on the 112. SpanTreeRandom draws its graph with `RandomElement`, as TLC does, so its
+count depends on the seed (`-seed`; fixed by default, so a run repeats) and cannot match
+everystate's; the manifest has no count for it. And for `WF`/`SF` inside a property over an
+action tlz cannot enumerate (a substituted expression primed before its variables are
+assigned, as in EWD840, product and AllocatorRefinement), `ENABLED` is taken as "some successor
+in the graph is such a step": exact when the spec can take the abstract step it refines, weaker
+otherwise (a missing step would then go unreported).
 
 So the next thing to beat: everystate's interpreter is faster than tlz's on the specs tlz does
 not compile. Two ways, both open: a faster interpreter (profiling these models), and compiling

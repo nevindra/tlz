@@ -21,6 +21,7 @@ pub const Builtin = enum {
     to_string,
     tlc_get,
     tlc_set, // TLCSet(i, v): a register
+    random_element, // RandomElement(S)
     permutations,
     sort_seq,
     select_seq, // SelectSeq(s, Test)
