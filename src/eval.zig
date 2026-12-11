@@ -678,9 +678,13 @@ pub const not_precomputed = "not precomputed";
 /// one of the values): the body runs on a copy of the Ctx with its own
 /// memory, freed every few iterations.
 const Scratch = struct {
-    arena: std.heap.ArenaAllocator,
+    arena: *std.heap.ArenaAllocator,
     sub: Ctx,
     n: u32 = 0,
+
+    /// the memory of the scopes at each depth, kept by each thread (a scope
+    /// is entered often: a fresh arena would map and unmap pages each time)
+    threadlocal var pool: [max_depth]?std.heap.ArenaAllocator = @splat(null);
 
     const min_len = 64;
     const every = 64;
@@ -692,7 +696,9 @@ const Scratch = struct {
     }
 
     fn begin(sc: *Scratch, c: *const Ctx) void {
-        sc.* = .{ .arena = .init(std.heap.page_allocator), .sub = c.* };
+        const g = c.gen + 1;
+        if (pool[g] == null) pool[g] = .init(std.heap.page_allocator);
+        sc.* = .{ .arena = &pool[g].?, .sub = c.* };
         sc.sub.a = sc.arena.allocator();
         sc.sub.memo = .empty;
         sc.sub.call_memo = .empty;
@@ -725,7 +731,7 @@ const Scratch = struct {
         c.gen = gen;
         c.parent = parent;
         c.err_msg = a.dupe(u8, sc.sub.err_msg) catch "evaluation failed";
-        sc.arena.deinit();
+        _ = sc.arena.reset(.{ .retain_with_limit = 1 << 20 });
     }
 };
 
@@ -802,7 +808,7 @@ pub const Ctx = struct {
     fn enabled(c: *Ctx, n: *const Node, e: *Node, env: Env) Error!bool {
         if (c.init_mode or c.primed or c.cur.len == 0) return c.fail(n, "ENABLED where there is no current state", .{});
         const nv = c.p.var_names.len;
-        var sub = Ctx{ .p = c.p, .a = c.a, .cur = c.cur, .level = c.level, .next = try c.a.alloc(?Value, nv) };
+        var sub = Ctx{ .p = c.p, .a = c.a, .cur = c.cur, .level = c.level, .next = try c.a.alloc(?Value, nv), .gen = c.gen, .gen_allocs = c.gen_allocs, .parent = c };
         @memset(sub.next, null);
         sub.trail = try c.a.alloc(u32, nv + 1);
         sub.same = try c.a.alloc(bool, nv);
@@ -877,7 +883,8 @@ pub const Ctx = struct {
         // in scratch memory: only the value is kept
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
-        var sc = Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = c.precompute };
+        // (in c's generation: scratch scopes it enters go deeper than c's)
+        var sc = Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = c.precompute, .gen = c.gen, .gen_allocs = c.gen_allocs };
         const v = sc.eval(d.body, null) catch |e| {
             if (e == error.EvalFailed) {
                 c.err_msg = try c.a.dupe(u8, sc.err_msg);
@@ -1012,7 +1019,11 @@ pub const Ctx = struct {
                             // changes as an action is enumerated
                             if (c.next_reads == before and o.def.params.len == 0 and o.def.fn_binds == null) {
                                 // a frame of an enclosing scratch scope keeps a copy in its own memory
-                                f.memo = if (f.gen == c.gen) v else try V.copyTo(c.gen_allocs[f.gen], v);
+                                if (f.gen == c.gen) {
+                                    f.memo = v;
+                                } else if (f.gen < c.gen) {
+                                    f.memo = try V.copyTo(c.gen_allocs[f.gen], v);
+                                }
                             }
                             break :blk v;
                         },

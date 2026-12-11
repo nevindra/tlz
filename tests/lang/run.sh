@@ -133,4 +133,6 @@ jcheck "scratch scopes: LET values kept across them, x' read inside follows each
 jcheck "visited table grows past its first size (1 worker)" 'r["status"] == "ok" and r["distinct"] == 1700005' "$T" -json -interp -deadlock -workers 1 Grow.tla
 jcheck "visited table grows past its first size (4 workers)" 'r["status"] == "ok" and r["distinct"] == 1700005' "$T" -json -interp -deadlock -workers 4 Grow.tla
 
+jcheck "ENABLED inside a scratch scope reads an enclosing LET" 'r["status"] == "deadlock" and r["distinct"] == 5' "$T" -json -interp ScratchEnabled.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi
