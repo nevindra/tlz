@@ -44,16 +44,30 @@ Finished in 10.0s
 ## Quick start
 
 ```sh
-git clone https://github.com/nevindra/tlz && cd tlz
-zig build --release=fast        # Zig 0.17.1
-export PATH="$PWD/zig-out/bin:$PATH"
+curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh
+```
 
+This puts a single binary in `~/.local/bin` (Linux and macOS, x86_64 and arm64; set
+`TLZ_INSTALL_DIR` for another place, `TLZ_VERSION` for an older release). `tlz update` replaces it
+with the latest release later. To compile big state spaces to native code, tlz also needs
+[Zig 0.17.1](https://ziglang.org/download/) in `PATH`; without it, everything runs in the
+interpreter.
+
+```sh
 tlz check MySpec.tla                                # uses MySpec.cfg
 tlz -config Other.cfg -workers 8 MySpec.tla
 tlz -json MySpec.tla | tail -1                      # one JSON object on the last line
 tlz -json -timeout 60 MySpec.tla                    # bounded: "incomplete" (exit 98) if time runs out
 tlz eval MySpec.tla 'Inv' -state 'x = 4 /\ y = 0'   # evaluate in a state from a trace
 tlz -simulate num=1000 -seed 1 MySpec.tla           # random behaviours, for big state spaces
+tlz update                                          # the latest release
+```
+
+From source, with Zig 0.17.1:
+
+```sh
+git clone https://github.com/nevindra/tlz && cd tlz
+zig build --release=fast        # zig-out/bin/tlz
 ```
 
 ## Benchmarks
@@ -153,6 +167,7 @@ tlz [check] [options] SPEC[.tla]
   tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
   tlz eval [options] SPEC 'EXPR'           evaluate an expression, in a state with -state
   tlz mcp                                  MCP server (stdio): tlz_check, tlz_eval, tlz_simulate, tlz_conform
+  tlz update [-check]                      replace tlz with the latest release
   tlz --parse Spec.tla...                  parse only
   tlz --emit-zig DIR Spec.tla              write the generated checker to DIR
 ```
@@ -308,6 +323,7 @@ Done:
 - [x] General temporal properties and `WF`/`SF` inside properties (interpreter)
 - [x] `SYMMETRY` and `VIEW` (interpreter), `ALIAS` accepted
 - [x] A profiled interpreter: per-state memo, scratch memory for big quantifiers
+- [x] Release binaries, a one-line installer and `tlz update`
 
 Next:
 
@@ -337,6 +353,7 @@ Next:
 | `src/sim.zig` | `-simulate`: random behaviours (interpreter only) |
 | `src/mcp.zig` | `tlz mcp`: the MCP server, which runs tlz with `-json` for each tool call |
 | `src/hint.zig` | "did you mean" suggestions |
+| `src/update.zig` | `tlz update`: the latest release, checked against its SHA256SUMS |
 | `src/main.zig` | command line, JSON output, hybrid driver |
 
 ## Acknowledgements

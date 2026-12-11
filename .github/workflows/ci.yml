@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Build
+        run: zig build -Doptimize=ReleaseFast
+      - name: Unit tests
+        run: zig test src/update.zig
+      # tests/conform compares against everystate, which CI does not have
+      - name: Language
+        run: bash tests/lang/run.sh
+      - name: Checker
+        run: bash tests/stage4/run.sh
+      - name: Liveness
+        run: bash tests/liveness/run.sh
+      - name: Agent interface
+        run: bash tests/agent/run.sh
+
+  build:
+    # the release targets still cross-compile
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dstrip=true

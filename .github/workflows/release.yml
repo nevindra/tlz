@@ -1,0 +1,63 @@
+name: Release
+
+# Push a tag vX.Y.Z (the version in src/rt.zig) to publish binaries for
+# Linux and macOS, x86_64 and aarch64, to a GitHub release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-linux, asset: tlz-linux-x86_64 }
+          - { target: aarch64-linux, asset: tlz-linux-aarch64 }
+          - { target: x86_64-macos, asset: tlz-macos-x86_64 }
+          - { target: aarch64-macos, asset: tlz-macos-aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Tag matches the version
+        run: |
+          v=$(sed -n 's/^pub const version = "\(.*\)";/\1/p' src/rt.zig)
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but src/rt.zig says $v"; exit 1; }
+      - name: Build
+        run: |
+          zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dstrip=true -p out
+          mv out/bin/tlz ${{ matrix.asset }}
+      - name: Smoke test
+        if: matrix.target == 'x86_64-linux'
+        run: ./${{ matrix.asset }} version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and version
+        working-directory: dist
+        run: |
+          chmod +x tlz-*
+          sha256sum tlz-* > SHA256SUMS
+          echo "${GITHUB_REF_NAME#v}" > VERSION
+          cat SHA256SUMS VERSION
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "tlz ${GITHUB_REF_NAME#v}" --generate-notes

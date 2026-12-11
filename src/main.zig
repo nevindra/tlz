@@ -15,6 +15,7 @@ const hint = @import("hint.zig");
 const evalcmd = @import("evalcmd.zig");
 const sim = @import("sim.zig");
 const mcp = @import("mcp.zig");
+const update = @import("update.zig");
 
 const usage =
     \\tlz: explicit-state model checker for a TLA+ subset (TLC-compatible command line)
@@ -54,6 +55,7 @@ const usage =
     \\Other modes:
     \\  tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
     \\                                 (see `tlz conform -help`)
+    \\  tlz update [-check]            replace this tlz with the latest release (github.com/nevindra/tlz)
     \\  tlz mcp                        a Model Context Protocol server (stdio) with the tools
     \\                                 tlz_check, tlz_eval, tlz_simulate and tlz_conform
     \\  tlz eval [options] SPEC 'EXPR' evaluate an expression, an invariant in a state, or an
@@ -1579,6 +1581,7 @@ fn realMain(init: std.process.Init) !u8 {
     var bad: ?[]const u8 = null;
     var bad_hint: ?[]const u8 = null;
     if (i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
+    if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "update")) return update.run(init, args[2..]);
     if (i < args.len and std.mem.eql(u8, args[i], "version")) {
         var vb: [64]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &vb);
