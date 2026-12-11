@@ -129,4 +129,8 @@ jcheck "a constant too big to precompute is computed once, when needed" 'r["stat
 
 jcheck "a LET value read unprimed, then primed (and in UNCHANGED), is evaluated in the next state" 'r["status"] == "deadlock" and r["distinct"] == 4' "$T" -json -interp MemoPrime.tla
 
+jcheck "scratch scopes: LET values kept across them, x' read inside follows each branch" 'r["status"] == "deadlock" and r["distinct"] == 5 and r["generated"] == 7' "$T" -json -interp Scratch.tla
+jcheck "visited table grows past its first size (1 worker)" 'r["status"] == "ok" and r["distinct"] == 1700005' "$T" -json -interp -deadlock -workers 1 Grow.tla
+jcheck "visited table grows past its first size (4 workers)" 'r["status"] == "ok" and r["distinct"] == 1700005' "$T" -json -interp -deadlock -workers 4 Grow.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

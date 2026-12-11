@@ -293,6 +293,10 @@ const Shared = struct {
     cov_root: ?*ast.Def = null,
     /// set by a worker that hit -maxstates or -timeout (a Bound)
     bound_hit: std.atomic.Value(u8) = .init(0),
+    /// the visited table grows when half full, at any time: an insert goes
+    /// through a gate (each worker's in_insert) that a grower closes
+    growing: std.atomic.Value(bool) = .init(false),
+    workers: []Worker = &.{},
 };
 
 const ActViol = struct { from: u64, to: u64, act: u32 };
@@ -454,6 +458,8 @@ const Worker = struct {
     cur_label: u32 = 0,
     /// states of the current level expanded by this worker
     expanded: u64 = 0,
+    /// the rest of a chunk left when the visited table filled up
+    in_insert: std.atomic.Value(bool) align(64) = .init(false),
 
     fn reduce(w: *Worker, raw: u64, vals: []const Value, a: std.mem.Allocator, level: u32, ec: *E.Ctx) !u64 {
         const g = try w.rcache.getOrPut(std.heap.page_allocator, raw);
@@ -551,7 +557,7 @@ const Worker = struct {
 
     /// Keeps a complete state if its fingerprint is new.
     fn admit(w: *Worker, vals: []const Value, fp: u64, scratch: std.mem.Allocator) !void {
-        if (!w.sh.visited.insert(fp, w.cur_fp)) return;
+        if (!try w.insert(fp)) return;
         if (w.sh.cov_on) try w.covAdd(w.cur_label, 1);
         w.tmp.clearRetainingCapacity();
         for (vals) |v| try V.serialize(&w.tmp, std.heap.page_allocator, v);
@@ -803,6 +809,37 @@ const Worker = struct {
             }
         }
     }
+
+    /// Inserts fp into the visited table (TRUE if new), growing the table
+    /// first when it is half full.
+    fn insert(w: *Worker, fp: u64) !bool {
+        const sh = w.sh;
+        while (true) {
+            // through the gate: no grower may move the table while we probe it
+            w.in_insert.store(true, .seq_cst);
+            if (sh.growing.load(.seq_cst)) {
+                w.in_insert.store(false, .seq_cst);
+                while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
+                continue;
+            }
+            const v = sh.visited;
+            if (v.count.load(.monotonic) * 2 < v.slots.len) {
+                defer w.in_insert.store(false, .release);
+                return v.insert(fp, w.cur_fp);
+            }
+            w.in_insert.store(false, .seq_cst);
+            try w.grow();
+        }
+    }
+
+    fn grow(w: *Worker) !void {
+        const sh = w.sh;
+        if (sh.growing.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return; // another worker grows it
+        defer sh.growing.store(false, .seq_cst);
+        for (sh.workers) |*o| while (o.in_insert.load(.seq_cst)) std.atomic.spinLoopHint();
+        const v = sh.visited;
+        if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+    }
 };
 
 pub fn run(p: *const E.Program, opts: Options) !Result {
@@ -827,6 +864,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     sh.constrained = p.constraints.len > 0 or p.action_constraints.len > 0;
     sh.cov_on = opts.coverage;
     sh.cov_root = E.coverageRoot(p);
+    sh.workers = workers;
     const npw: usize = if (opts.live) |lv| (lv.preds.len + 63) / 64 else 0;
     for (workers) |*w| w.* = .{
         .sh = &sh,
@@ -865,6 +903,8 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     // Early liveness: when the stored states have doubled since the last time,
     // look for a violation among the states expanded so far (see liveCheck).
     var next_live_check: usize = 20000;
+    var last_frontier: usize = 0;
+    var last_generated: usize = 0;
     while (true) {
         // Collect the states the last step produced.
         frontier.clearRetainingCapacity();
@@ -907,7 +947,10 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         }
 
         const t_res0 = nowNs(opts.io);
-        try visited.reserve(frontier.items.len * 16);
+        // room for what the level may add, from the successors per state of
+        // the last one (when it adds more, the workers pause while it grows)
+        const per_state: usize = if (last_frontier > 0) @min(16, last_generated / last_frontier + 1) else 2;
+        try visited.reserve(frontier.items.len * per_state);
         const t_res1 = nowNs(opts.io);
         var fbytes: usize = 0;
         for (prev_bufs.items) |b| fbytes += b.items.len;
@@ -924,6 +967,8 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             for (ts, workers) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
             for (ts) |t| t.join();
         }
+        last_frontier = frontier.items.len;
+        last_generated = res.generated - gen_before;
         for (workers) |*w| {
             res.generated += w.generated;
             w.generated = 0;

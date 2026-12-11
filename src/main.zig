@@ -798,18 +798,25 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         if (d.line >= pr.line_base) E.markDef(d); // tlz eval's expression and state
     };
 
+    // Evaluating ahead of the search makes garbage: do it in scratch memory,
+    // and keep only the values.
+    var scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
     // Evaluate constant-level zero-arity definitions once.
     for (p.m.defs) |d| {
         if (!d.used) continue;
         if (d.params.len != 0 or d.fn_binds != null) continue;
         if (E.readsState(d.body)) continue;
-        var c = E.Ctx{ .p = p, .a = a, .next = &.{}, .precompute = true };
+        defer _ = scratch_arena.reset(.retain_capacity);
+        var c = E.Ctx{ .p = p, .a = scratch, .next = &.{}, .precompute = true };
         const v = c.eval(d.body, null) catch {
             if (std.mem.startsWith(u8, c.err_msg, E.not_precomputed)) d.deferred = true;
             continue;
         };
         const slot = try a.create(V.Value);
-        slot.* = v;
+        slot.* = try V.copyTo(a, v);
         d.cached = slot;
     }
 
@@ -818,7 +825,8 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         const afl = fileLine(spath, as.l1);
         const amod = if (ast.fileOf(as.l1)) |f| f.module else p.m.name;
         const loc = try std.fmt.allocPrint(a, "line {d}, col {d} to line {d}, col {d} of module {s}", .{ afl.line, as.c1, ast.localLine(as.l2), as.c2, amod });
-        var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
+        defer _ = scratch_arena.reset(.retain_capacity);
+        var c = E.Ctx{ .p = p, .a = scratch, .next = &.{} };
         const ok = c.evalBool(as.node, null) catch
             return rep.assume("error", try std.fmt.allocPrint(a, "Evaluating assumption {s} failed.\n{s}", .{ loc, c.err_msg }), .{ .file = afl.file, .line = afl.line, .col = as.c1 });
         if (!ok) return rep.assume("assumption", try std.fmt.allocPrint(a, "Assumption {s} is false.", .{loc}), .{ .file = afl.file, .line = afl.line, .col = as.c1 });
@@ -826,7 +834,8 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
 
     // Fold closed constant subexpressions everywhere.
     for (p.m.defs) |d| {
-        if (!d.used) continue;
+        // a cached value is never evaluated again; a deferred one is too big
+        if (!d.used or d.cached != null or d.deferred) continue;
         if (d.fn_binds) |bs| for (bs) |b| E.fold(p, b.set);
         E.fold(p, d.body);
     }

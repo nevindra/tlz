@@ -483,10 +483,13 @@ pub fn fold(p: *Program, n: *Node) void {
     switch (n.data) {
         .num, .str, .boolean, .at, .action_sq, .action_angle, .fairness => {},
         else => if (closed(n, 0) and !readsState(n) and !hasAt(n)) {
-            var c = Ctx{ .p = p, .a = p.a, .next = &.{}, .precompute = true };
+            // evaluated in scratch memory: only the value is kept
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            var c = Ctx{ .p = p, .a = scratch.allocator(), .next = &.{}, .precompute = true };
             if (c.eval(n, null)) |v| {
                 const slot = p.a.create(Value) catch return;
-                slot.* = v;
+                slot.* = V.copyTo(p.a, v) catch return;
                 n.kval = slot;
                 return;
             } else |_| {}
@@ -507,6 +510,14 @@ fn foldBinds(p: *Program, bs: []ast.Bind) void {
     for (bs) |b| fold(p, b.set);
 }
 
+fn lazyMember(n: *const Node) bool {
+    return switch (n.data) {
+        .func_set, .record_set, .product => true,
+        .unop => |u| u.op == .subset,
+        else => false,
+    };
+}
+
 fn forChildren(p: *Program, n: *Node) void {
     switch (n.data) {
         .num, .str, .boolean, .boolean_set, .at, .ident => {},
@@ -515,7 +526,10 @@ fn forChildren(p: *Program, n: *Node) void {
         .unop => |x| fold(p, x.e),
         .binop => |x| {
             fold(p, x.l);
-            fold(p, x.r);
+            // x \in [S -> T], SUBSET S, S \X T, [a : S]: membership is tested
+            // without building the set (it can be huge), so only its parts
+            // are folded; x' \in .. enumerates it, so that one is kept
+            if ((x.op == .in or x.op == .notin) and !hasPrime(x.l) and lazyMember(x.r)) forChildren(p, x.r) else fold(p, x.r);
         },
         .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| fold(p, e),
         .if_ => |x| {
@@ -645,6 +659,9 @@ pub const Frame = struct {
     next: Env,
     /// a LET definition without parameters: its value, once computed (see memoOk)
     memo: ?Value = null,
+    /// the Ctx.gen it was made in: a value is kept in memo only by the same
+    /// generation, so none outlives the scratch memory it lives in
+    gen: u32 = 0,
 };
 pub const Env = ?*Frame;
 
@@ -656,6 +673,62 @@ fn lookup(env: Env, i: u32) *Frame {
 }
 
 pub const not_precomputed = "not precomputed";
+
+/// A loop over many values whose body leaves nothing behind (a Boolean, or
+/// one of the values): the body runs on a copy of the Ctx with its own
+/// memory, freed every few iterations.
+const Scratch = struct {
+    arena: std.heap.ArenaAllocator,
+    sub: Ctx,
+    n: u32 = 0,
+
+    const min_len = 64;
+    const every = 64;
+    const max_depth = 8;
+
+    /// A scope can be entered from c (not too deeply nested).
+    fn ok(c: *const Ctx) bool {
+        return c.gen + 1 < max_depth;
+    }
+
+    fn begin(sc: *Scratch, c: *const Ctx) void {
+        sc.* = .{ .arena = .init(std.heap.page_allocator), .sub = c.* };
+        sc.sub.a = sc.arena.allocator();
+        sc.sub.memo = .empty;
+        sc.sub.call_memo = .empty;
+        sc.sub.gen = c.gen + 1;
+        sc.sub.gen_allocs[c.gen] = c.a;
+        sc.sub.parent = c;
+    }
+
+    /// Between iterations.
+    fn tick(sc: *Scratch) void {
+        sc.n += 1;
+        if (sc.n % every != 0) return;
+        _ = sc.arena.reset(.retain_capacity);
+        sc.sub.memo = .empty;
+        sc.sub.call_memo = .empty;
+    }
+
+    /// Back to c, with what the body changed (reads of the next state, the
+    /// error), but c's own memory and memos.
+    fn end(sc: *Scratch, c: *Ctx) void {
+        const a = c.a;
+        const memo = c.memo;
+        const call_memo = c.call_memo;
+        const gen = c.gen;
+        const parent = c.parent;
+        c.* = sc.sub;
+        c.a = a;
+        c.memo = memo;
+        c.call_memo = call_memo;
+        c.gen = gen;
+        c.parent = parent;
+        c.err_msg = a.dupe(u8, sc.sub.err_msg) catch "evaluation failed";
+        sc.arena.deinit();
+    }
+};
+
 var lazy_lock: SpinLock = .{};
 var lazy_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 
@@ -714,6 +787,13 @@ pub const Ctx = struct {
     /// definitions without parameters already evaluated in this state (a Ctx
     /// belongs to one state); only those that read nothing of the next state
     memo: std.AutoHashMapUnmanaged(*ast.Def, Value) = .empty,
+    /// scratch scopes entered (see Scratch): frames are stamped with it
+    gen: u32 = 0,
+    /// gen_allocs[g]: the memory of generation g < gen (where a value kept in
+    /// one of its frames must be copied)
+    gen_allocs: [Scratch.max_depth]std.mem.Allocator = undefined,
+    /// the Ctx this scratch scope was entered from: its memo is read too
+    parent: ?*const Ctx = null,
     /// the same for calls Op(a, b) with small arguments, by a hash of the call
     call_memo: std.AutoHashMapUnmanaged(u64, CallMemo) = .empty,
 
@@ -753,7 +833,7 @@ pub const Ctx = struct {
 
     pub fn push(c: *Ctx, env: Env, b: Binding) !Env {
         const f = try c.a.create(Frame);
-        f.* = .{ .b = b, .next = env };
+        f.* = .{ .b = b, .next = env, .gen = c.gen };
         return f;
     }
 
@@ -794,7 +874,17 @@ pub const Ctx = struct {
     /// once, when first needed, and kept for the rest of the run.
     fn lazyConst(c: *Ctx, d: *ast.Def) Error!Value {
         if (@atomicLoad(?*anyopaque, &d.cached, .acquire)) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
-        const v = try c.eval(d.body, null);
+        // in scratch memory: only the value is kept
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        var sc = Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = c.precompute };
+        const v = sc.eval(d.body, null) catch |e| {
+            if (e == error.EvalFailed) {
+                c.err_msg = try c.a.dupe(u8, sc.err_msg);
+                c.err_line = sc.err_line;
+            }
+            return e;
+        };
         lazy_lock.lock();
         defer lazy_lock.unlock();
         if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
@@ -900,6 +990,8 @@ pub const Ctx = struct {
                 .op => |d| {
                     if (d.cached != null or d.params.len != 0 or c.primed) return c.callOp(n, d, null, &.{}, env);
                     if (c.memo.get(d)) |v| return v;
+                    var up = c.parent;
+                    while (up) |pc| : (up = pc.parent) if (pc.memo.get(d)) |v| return v;
                     const before = c.next_reads;
                     const v = try c.callOp(n, d, null, &.{}, env);
                     if (c.next_reads == before) try c.memo.put(c.a, d, v);
@@ -918,7 +1010,10 @@ pub const Ctx = struct {
                             const v = try c.callOp(n, o.def, o.env, &.{}, env);
                             // kept unless it read the next state (or @), which
                             // changes as an action is enumerated
-                            if (c.next_reads == before and o.def.params.len == 0 and o.def.fn_binds == null) f.memo = v;
+                            if (c.next_reads == before and o.def.params.len == 0 and o.def.fn_binds == null) {
+                                // a frame of an enclosing scratch scope keeps a copy in its own memory
+                                f.memo = if (f.gen == c.gen) v else try V.copyTo(c.gen_allocs[f.gen], v);
+                            }
                             break :blk v;
                         },
                         .expr => |t| c.eval(t.n, t.env),
@@ -968,7 +1063,21 @@ pub const Ctx = struct {
                 const is_e = n.data == .exists;
                 const x = if (is_e) n.data.exists else n.data.forall;
                 if (x.binds.len == 1 and x.binds[0].names.len == 1) {
-                    for (try c.evalSet(x.binds[0].set, env)) |v| {
+                    const s = try c.evalSet(x.binds[0].set, env);
+                    if (s.len >= Scratch.min_len and Scratch.ok(c)) {
+                        var sc: Scratch = undefined;
+                        sc.begin(c);
+                        defer sc.end(c);
+                        const sub = &sc.sub;
+                        for (s) |v| {
+                            const b = try sub.evalBool(x.body, try sub.push(env, .{ .val = v }));
+                            if (is_e and b) return .{ .boolean = true };
+                            if (!is_e and !b) return .{ .boolean = false };
+                            sc.tick();
+                        }
+                        return .{ .boolean = !is_e };
+                    }
+                    for (s) |v| {
                         const b = try c.evalBool(x.body, try c.push(env, .{ .val = v }));
                         if (is_e and b) return .{ .boolean = true };
                         if (!is_e and !b) return .{ .boolean = false };
@@ -1002,6 +1111,20 @@ pub const Ctx = struct {
                 const s = try c.evalSet(x.set, env);
                 const out = try c.a.alloc(Value, s.len);
                 var k: usize = 0;
+                if (s.len >= Scratch.min_len and Scratch.ok(c)) {
+                    var sc: Scratch = undefined;
+                    sc.begin(c);
+                    defer sc.end(c);
+                    const sub = &sc.sub;
+                    for (s) |v| {
+                        if (try sub.evalBool(x.pred, try sub.push(env, .{ .val = v }))) {
+                            out[k] = v;
+                            k += 1;
+                        }
+                        sc.tick();
+                    }
+                    return .{ .set = out[0..k] };
+                }
                 for (s) |v| if (try c.evalBool(x.pred, try c.push(env, .{ .val = v }))) {
                     out[k] = v;
                     k += 1;
@@ -1295,7 +1418,7 @@ pub const Ctx = struct {
         var e = env;
         for (defs) |d| {
             const f = try c.a.create(Frame);
-            f.* = .{ .b = .{ .op = .{ .def = d, .env = null } }, .next = e };
+            f.* = .{ .b = .{ .op = .{ .def = d, .env = null } }, .next = e, .gen = c.gen };
             f.b.op.env = f; // the definition sees itself
             e = f;
         }
