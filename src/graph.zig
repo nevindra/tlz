@@ -24,6 +24,7 @@ pub const Kind = enum {
     invariant, // []p
     init_pred, // p, in the initial states
     action_box, // [][A]_v
+    tableau, // any other formula: the automaton auts[aut] of its negation
 };
 
 pub const Prop = struct {
@@ -32,7 +33,20 @@ pub const Prop = struct {
     p: u32 = 0,
     q: u32 = 0,
     act: u32 = 0,
+    aut: u32 = 0,
 };
+
+/// A literal of an automaton node: state predicate `idx` (in the state), bit
+/// `idx` of the edge mask (on the step leaving the state), or the enabled bit
+/// `idx` (ENABLED <<A>>_v in the state). `atom` is resolved to `step` before
+/// the search.
+pub const LitKind = enum(u8) { pred, step, atom, en };
+pub const Lit = struct { kind: LitKind, idx: u32, neg: bool };
+
+/// A generalised Büchi automaton: a run must visit a node of each acceptance
+/// set (bit j of `acc`) infinitely often.
+pub const ANode = struct { lits: []Lit, succ: []const u32, acc: u64 };
+pub const Aut = struct { nodes: []const ANode, init: []const u32, nacc: u32 };
 
 pub const max_fair = 64;
 
@@ -97,6 +111,13 @@ pub const Searcher = struct {
     bq: std.ArrayList(u32) = .empty,
     pending: std.ArrayList([]u32) = .empty,
     require: ?[]const bool = null,
+    /// several sets an accepted component must meet (generalised Büchi)
+    requires: []const []const bool = &.{},
+    /// a lone state is a cycle only with an edge to itself (product graphs,
+    /// where stuttering is an explicit edge)
+    need_self: bool = false,
+    /// the bits of the fairness conditions (other bits are a property's)
+    cond: u64 = ~@as(u64, 0),
     found: ?Lasso = null,
 
     pub fn deinit(s: *Searcher) void {
@@ -251,10 +272,17 @@ pub const Searcher = struct {
     /// Checks one strongly connected component of the current subset.
     fn component(s: *Searcher, comp: []const u32) !void {
         const g = s.g;
+        for (s.requires) |rq| {
+            const meets = for (comp) |u| {
+                if (rq[u]) break true;
+            } else false;
+            if (!meets) return;
+        }
         if (comp.len == 1) {
             const u = comp[0];
-            if (g.enabled[u] != 0) return;
+            if (g.enabled[u] & s.cond != 0) return;
             if (s.require) |rq| if (!rq[u]) return;
+            if (s.need_self and std.mem.indexOfScalar(u32, g.targets[g.offsets[u]..g.offsets[u + 1]], u) == null) return;
             const cyc = try pa.alloc(u32, 1);
             cyc[0] = u;
             s.found = .{ .via = try s.viaPath(u), .cycle = cyc, .stutter = true };
@@ -277,13 +305,13 @@ pub const Searcher = struct {
         var eu: [max_fair]u32 = undefined;
         var ew: [max_fair]u32 = undefined;
         for (comp) |u| {
-            en_any |= g.enabled[u];
-            en_all &= g.enabled[u];
+            en_any |= g.enabled[u] & s.cond;
+            en_all &= g.enabled[u] & s.cond;
             var e = g.offsets[u];
             while (e < g.offsets[u + 1]) : (e += 1) {
                 const w = g.targets[e];
                 if (s.cmark[w] != cs) continue;
-                var fresh = g.masks[e] & ~seen;
+                var fresh = g.masks[e] & s.cond & ~seen;
                 if (fresh == 0) continue;
                 seen |= fresh;
                 while (fresh != 0) {
@@ -342,11 +370,25 @@ pub const Searcher = struct {
                 };
             }
         }
+        // the cycle shows the violation: it passes a node of every set required
+        for (s.requires) |rq| {
+            if (rq[cur]) continue;
+            for (comp) |u| if (rq[u]) {
+                try s.walk(comp, &cyc, &cur, u);
+                took_edge = true;
+                break;
+            };
+        }
+        if (s.require) |rq| if (!rq[cur]) for (comp) |u| if (rq[u]) {
+            try s.walk(comp, &cyc, &cur, u);
+            took_edge = true;
+            break;
+        };
         if (!took_edge) {
             // make sure the cycle moves at all
             var e = g.offsets[cur];
             var w: u32 = unreached;
-            while (e < g.offsets[cur + 1]) : (e += 1) if (s.cmark[g.targets[e]] == cs) {
+            while (e < g.offsets[cur + 1]) : (e += 1) if (s.cmark[g.targets[e]] == cs and g.targets[e] != cur) {
                 w = g.targets[e];
                 break;
             };
@@ -402,8 +444,15 @@ pub const Searcher = struct {
 ///
 /// `strong[k]`: fairness condition k is strong (else weak).
 pub fn analyze(g: *const Graph, strong: []const bool, props: []const Prop, expanded: ?[]const bool) !Verdict {
+    return analyzeAll(g, strong, ~@as(u64, 0), props, &.{}, expanded);
+}
+
+/// analyze, with fairness entries that are not conditions (`cond`: the bits
+/// that are) and general properties (kind .tableau, automata `auts`).
+pub fn analyzeAll(g: *const Graph, strong: []const bool, cond: u64, props: []const Prop, auts: []const Aut, expanded: ?[]const bool) !Verdict {
     const n: usize = g.n;
     var s = try Searcher.init(g, strong);
+    s.cond = cond;
     defer s.deinit();
     const allowed = try pa.alloc(bool, n);
     const require = try pa.alloc(bool, n);
@@ -442,9 +491,139 @@ pub fn analyze(g: *const Graph, strong: []const bool, props: []const Prop, expan
                 }
                 if (try s.findFair(inits.items, allowed, require)) |l| return .{ .lasso = .{ .prop = prop, .l = l } };
             },
+            .tableau => if (try product(g, strong, cond, &auts[pr.aut], expanded)) |l| return .{ .lasso = .{ .prop = prop, .l = l } },
         }
     }
     return .ok;
+}
+
+inline fn holds(g: *const Graph, u: usize, l: Lit, edge_mask: ?u64) bool {
+    const v = switch (l.kind) {
+        .pred => g.pred(u, l.idx),
+        .en => (g.enabled[u] >> @intCast(l.idx)) & 1 != 0,
+        .step, .atom => (edge_mask.? >> @intCast(l.idx)) & 1 != 0,
+    };
+    return v != l.neg;
+}
+
+/// The literals of an automaton node about the state (not the step) hold in u.
+fn stateLits(g: *const Graph, u: usize, nd: *const ANode) bool {
+    for (nd.lits) |l| if (l.kind != .step and l.kind != .atom and !holds(g, u, l, null)) return false;
+    return true;
+}
+
+fn stepLits(g: *const Graph, u: usize, nd: *const ANode, mask: u64) bool {
+    for (nd.lits) |l| if ((l.kind == .step or l.kind == .atom) and !holds(g, u, l, mask)) return false;
+    return true;
+}
+
+/// A fair behaviour of g accepted by the automaton (the negation of a
+/// property), as a lasso of g's states: search the product of g (whose
+/// states each have a stuttering edge) and the automaton.
+fn product(g: *const Graph, strong: []const bool, cond: u64, au: *const Aut, expanded: ?[]const bool) !?Lasso {
+    const nq = au.nodes.len;
+    if (nq == 0) return null;
+    const n: usize = g.n;
+    if (@as(u64, n) * nq > std.math.maxInt(u32)) return error.GraphTooLarge;
+    // product states (s, q) as s * nq + q, numbered as reached
+    const id = try pa.alloc(u32, n * nq);
+    defer pa.free(id);
+    @memset(id, unreached);
+    var base: std.ArrayList(u32) = .empty;
+    defer base.deinit(pa);
+    var aq: std.ArrayList(u32) = .empty;
+    defer aq.deinit(pa);
+    var init: std.ArrayList(bool) = .empty;
+    defer init.deinit(pa);
+    for (0..n) |u| if (g.init[u] and (expanded == null or expanded.?[u])) for (au.init) |q| if (stateLits(g, u, &au.nodes[q])) {
+        const k = u * nq + q;
+        if (id[k] != unreached) continue;
+        id[k] = @intCast(base.items.len);
+        try base.append(pa, @intCast(u));
+        try aq.append(pa, q);
+        try init.append(pa, true);
+    };
+    var offsets: std.ArrayList(u32) = .empty;
+    defer offsets.deinit(pa);
+    var targets: std.ArrayList(u32) = .empty;
+    defer targets.deinit(pa);
+    var masks: std.ArrayList(u64) = .empty;
+    defer masks.deinit(pa);
+    try offsets.append(pa, 0);
+    var h: usize = 0;
+    while (h < base.items.len) : (h += 1) {
+        const u = base.items[h];
+        const nd = &au.nodes[aq.items[h]];
+        var e = g.offsets[u];
+        while (e < g.offsets[u + 1]) : (e += 1) {
+            const t = g.targets[e];
+            if (expanded) |x| if (!x[t]) continue;
+            if (!stepLits(g, u, nd, g.masks[e])) continue;
+            for (nd.succ) |q2| {
+                if (!stateLits(g, t, &au.nodes[q2])) continue;
+                const k = @as(usize, t) * nq + q2;
+                if (id[k] == unreached) {
+                    id[k] = @intCast(base.items.len);
+                    try base.append(pa, t);
+                    try aq.append(pa, q2);
+                    try init.append(pa, false);
+                }
+                try targets.append(pa, id[k]);
+                try masks.append(pa, g.masks[e] & cond);
+            }
+        }
+        try offsets.append(pa, @intCast(targets.items.len));
+    }
+    const m = base.items.len;
+    if (m == 0) return null;
+    const enabled = try pa.alloc(u64, m);
+    defer pa.free(enabled);
+    for (enabled, base.items) |*x, u| x.* = g.enabled[u] & cond;
+    const pg = Graph{
+        .n = @intCast(m),
+        .npw = 0,
+        .fps = &.{},
+        .offsets = offsets.items,
+        .targets = targets.items,
+        .masks = masks.items,
+        .enabled = enabled,
+        .preds = &.{},
+        .init = init.items,
+    };
+    var s = try Searcher.init(&pg, strong);
+    defer s.deinit();
+    s.cond = cond;
+    s.need_self = true;
+    const sets = try pa.alloc([]bool, au.nacc);
+    defer {
+        for (sets) |x| pa.free(x);
+        pa.free(sets);
+    }
+    for (sets, 0..) |*x, j| {
+        x.* = try pa.alloc(bool, m);
+        for (x.*, aq.items) |*b, q| b.* = (au.nodes[q].acc >> @intCast(j)) & 1 != 0;
+    }
+    s.requires = sets;
+    const allowed = try pa.alloc(bool, m);
+    defer pa.free(allowed);
+    @memset(allowed, true);
+    var starts: std.ArrayList(u32) = .empty;
+    defer starts.deinit(pa);
+    for (init.items, 0..) |b, i| if (b) try starts.append(pa, @intCast(i));
+    const l = (try s.findFair(starts.items, allowed, null)) orelse return null;
+    // back to g's states; a stuttering step repeats a state: drop it
+    var via: std.ArrayList(u32) = .empty;
+    for (l.via) |x| {
+        const u = base.items[x];
+        if (via.items.len == 0 or via.items[via.items.len - 1] != u) try via.append(pa, u);
+    }
+    var cyc: std.ArrayList(u32) = .empty;
+    for (l.cycle) |x| {
+        const u = base.items[x];
+        if (cyc.items.len == 0 or cyc.items[cyc.items.len - 1] != u) try cyc.append(pa, u);
+    }
+    while (cyc.items.len > 1 and cyc.items[cyc.items.len - 1] == cyc.items[0]) cyc.items.len -= 1;
+    return .{ .via = via.items, .cycle = cyc.items, .stutter = l.stutter or cyc.items.len == 1 };
 }
 
 // ------------------------------------------------------------------- build

@@ -320,6 +320,21 @@ fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, lev
     return fp;
 }
 
+/// The bits (fair.len + j) of the property actions (atoms) that hold on the
+/// step from c.cur to c.next.
+fn atomBits(c: *E.Ctx, lv: *const L.Live) !u64 {
+    var bits: u64 = 0;
+    for (lv.atoms, 0..) |at, j| {
+        const ok = switch (at.kind) {
+            .plain => try c.evalBool(at.a, at.env),
+            .angle => try c.evalBool(at.a, at.env) and !try subUnchanged(c, at.sub.?, at.env),
+            .square => try subUnchanged(c, at.sub.?, at.env) or try c.evalBool(at.a, at.env),
+        };
+        if (ok) bits |= @as(u64, 1) << @intCast(lv.fair.len + j);
+    }
+    return bits;
+}
+
 /// v' = v for a subscript that is not all the variables.
 fn subUnchanged(c: *E.Ctx, sub: *ast.Node, env: E.Env) !bool {
     const before = try c.eval(sub, env);
@@ -423,6 +438,8 @@ const Worker = struct {
     /// per successor (in emission order) the hash of each variable, and per
     /// distinct successor in `succ` (after sorting) its index into it
     succ_h: std.ArrayList(u64) = .empty,
+    /// per successor (as succ): the edge bits of the property's actions
+    succ_bits: std.ArrayList(u64) = .empty,
     succ_hidx: std.ArrayList(u32) = .empty,
     /// fill succ_h: there are fairness conditions
     keep_h: bool = false,
@@ -458,6 +475,7 @@ const Worker = struct {
         if (w.sh.live) |lv| if (!c.init_mode) {
             try w.succ.append(std.heap.page_allocator, normFp(fp));
             if (lv.acts.len > 0) try w.checkActs(c, lv, fp);
+            if (lv.atoms.len > 0) try w.succ_bits.append(std.heap.page_allocator, try atomBits(c, lv));
         };
         if (w.sh.cov_on) try w.covAdd(if (c.init_mode) E.init_label else c.cov_label, 0);
         if (w.sh.constrained) return w.emitConstrained(c, vals, fp);
@@ -585,6 +603,7 @@ const Worker = struct {
 
     fn expand(w: *Worker, bytes: []const u8) !void {
         w.succ.clearRetainingCapacity();
+        w.succ_bits.clearRetainingCapacity();
         w.succ_h.clearRetainingCapacity();
         _ = w.arena.reset(.retain_capacity);
         const a = w.arena.allocator();
@@ -626,7 +645,37 @@ const Worker = struct {
         const pg = std.heap.page_allocator;
         const items = w.succ.items;
         var n: usize = 0;
-        if (w.keep_h) {
+        // atom bits by successor, merged as the successors are sorted and deduped
+        var abits: []u64 = &.{};
+        if (lv.atoms.len > 0) {
+            const idx = try c.a.alloc(u32, items.len);
+            for (idx, 0..) |*x, i| x.* = @intCast(i);
+            std.mem.sort(u32, idx, items, struct {
+                fn lt(fps: []const u64, a: u32, b: u32) bool {
+                    return fps[a] < fps[b];
+                }
+            }.lt);
+            const sorted = try c.a.alloc(u64, items.len);
+            const sbits = try c.a.alloc(u64, items.len);
+            for (idx, sorted, sbits) |k, *x, *b| {
+                x.* = items[k];
+                b.* = w.succ_bits.items[k];
+            }
+            abits = try c.a.alloc(u64, items.len);
+            if (w.keep_h) try w.succ_hidx.resize(pg, items.len);
+            for (sorted, sbits, idx) |x, b, k| {
+                if (x == w.cur_fp) continue;
+                if (n > 0 and items[n - 1] == x) {
+                    abits[n - 1] |= b;
+                    continue;
+                }
+                items[n] = x;
+                abits[n] = b;
+                if (w.keep_h) w.succ_hidx.items[n] = k;
+                n += 1;
+            }
+            if (w.keep_h) w.succ_hidx.items.len = n;
+        } else if (w.keep_h) {
             // keep, for each distinct successor, where its variable hashes are
             try w.succ_hidx.resize(pg, items.len);
             for (w.succ_hidx.items, 0..) |*x, i| x.* = @intCast(i);
@@ -661,8 +710,34 @@ const Worker = struct {
         for (lv.fair, 0..) |f, k| {
             @memset(c.next, null);
             c.trail_len = 0;
-            var fs = FairSink{ .w = w, .f = &f, .bit = @as(u64, 1) << @intCast(k), .enabled = &enabled };
-            try c.act(f.a, f.env, null, .{ .ctx = &fs, .emit = FairSink.emit });
+            const bit = @as(u64, 1) << @intCast(k);
+            var fs = FairSink{ .w = w, .f = &f, .bit = bit, .enabled = &enabled };
+            c.act(f.a, f.env, null, .{ .ctx = &fs, .emit = FairSink.emit }) catch |e| {
+                // WF/SF inside a property, over an action that cannot be
+                // enumerated (a substituted expression primed before its
+                // variables are assigned): enabled when a successor is an A step
+                const j = f.step_atom orelse return e;
+                if (e != error.EvalFailed) return e;
+                const abit = @as(u64, 1) << @intCast(lv.fair.len + j);
+                enabled &= ~bit;
+                for (abits[0..n]) |b| if (b & abit != 0) {
+                    enabled |= bit;
+                    break;
+                };
+            };
+        }
+        if (abits.len > 0) for (w.masks.items[0..n], abits[0..n]) |*m, b| {
+            m.* |= b;
+        };
+        if (lv.stutter) {
+            // a behaviour may stutter here forever: the edge to itself, with the
+            // property actions evaluated on the step (no fairness action steps)
+            for (c.next, cur) |*nx, v| nx.* = v;
+            const b = if (lv.atoms.len > 0) try atomBits(c, lv) else 0;
+            @memset(c.next, null);
+            try w.succ.append(pg, w.cur_fp);
+            try w.masks.append(pg, b);
+            n += 1;
         }
         @memset(w.pbits, 0);
         var ic = E.Ctx{ .p = w.sh.p, .a = c.a, .cur = cur, .next = &.{} };
@@ -994,7 +1069,7 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
     const strong = try pa.alloc(bool, lv.fair.len);
     defer pa.free(strong);
     for (lv.fair, strong) |f, *x| x.* = f.strong;
-    const verdict = try G.analyze(g, strong, lv.props, if (partial) built.expanded else null);
+    const verdict = try G.analyzeAll(g, strong, lv.cond_mask, lv.props, lv.auts, if (partial) built.expanded else null);
     switch (verdict) {
         .ok => return false,
         .bad => |b| {

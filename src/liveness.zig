@@ -26,7 +26,17 @@ pub const Fair = struct {
     env: E.Env,
     /// the subscript covers every variable, so <<A>>_v holds iff the state changes
     all_vars: bool,
+    /// a fairness condition of the spec; false: WF/SF inside a property, kept
+    /// for its bits only (ENABLED <<A>>_v per state, <<A>>_v per edge)
+    cond: bool = true,
+    /// (not a condition) the atom that is <<A>>_v on an edge: ENABLED falls
+    /// back to "some successor is an A step" when A cannot be enumerated
+    step_atom: ?u32 = null,
 };
+
+/// An action evaluated on every edge (s, t) of the graph, for a property:
+/// A, <<A>>_v (A and v changes) or [A]_v (A or v unchanged).
+pub const Atom = struct { a: *Node, sub: ?*Node = null, kind: enum { plain, angle, square }, env: E.Env };
 
 pub const Pred = struct { node: *Node, env: E.Env };
 
@@ -43,6 +53,14 @@ pub const Live = struct {
     /// the properties of kind .invariant ([]P over a state predicate): checked
     /// as invariants while searching, as TLC does
     invs: []const u32 = &.{},
+    /// actions evaluated on every edge (bit fair.len + j of the edge mask)
+    atoms: []const Atom = &.{},
+    /// automata of the general properties (kind .tableau)
+    auts: []const G.Aut = &.{},
+    /// the graph needs a stuttering edge at every state (general properties)
+    stutter: bool = false,
+    /// the bits of the fairness conditions of the spec
+    cond_mask: u64 = ~@as(u64, 0),
 };
 
 pub const max_fair = G.max_fair;
@@ -60,6 +78,10 @@ pub const Compiler = struct {
     err: []const u8 = "",
     name: []const u8 = "",
     depth: u32 = 0,
+    atoms: std.ArrayList(Atom) = .empty,
+    auts: std.ArrayList(G.Aut) = .empty,
+    /// formulas of the property being turned into an automaton (hash-consed)
+    forms: std.ArrayList(Form) = .empty,
 
     fn fail(c: *Compiler, comptime fmt: []const u8, args: anytype) CompileError {
         c.err = std.fmt.allocPrint(c.p.a, fmt, args) catch "unsupported temporal formula";
@@ -134,22 +156,21 @@ pub const Compiler = struct {
                 var it = E.BindIter.init(&cx, q.binds, env) catch return c.fail("{s}: cannot expand a quantifier", .{c.name});
                 while (it.next() catch return c.fail("{s}: cannot expand a quantifier", .{c.name})) |e2| try c.prop(q.body, e2);
             },
-            .binop => |x| switch (x.op) {
-                .leadsto => try c.addProp(.{ .name = c.name, .kind = .leadsto, .p = try c.statePred(x.l, env), .q = try c.statePred(x.r, env) }),
-                else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
-            },
+            .binop => |x| if (x.op == .leadsto and try isStatePred(c.p.a, x.l) and try isStatePred(c.p.a, x.r))
+                try c.addProp(.{ .name = c.name, .kind = .leadsto, .p = try c.statePred(x.l, env), .q = try c.statePred(x.r, env) })
+            else
+                try c.tableau(n, env),
             .unop => |u| switch (u.op) {
                 .box => try c.box(n, u.e, env),
-                .diamond => switch (u.e.data) {
-                    .unop => |ub| if (ub.op == .box)
-                        try c.addProp(.{ .name = c.name, .kind = .eventually_always, .p = try c.statePred(ub.e, env) })
-                    else
-                        return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
-                    else => try c.addProp(.{ .name = c.name, .kind = .eventually, .q = try c.statePred(u.e, env) }),
-                },
-                else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
+                .diamond => if (u.e.data == .unop and u.e.data.unop.op == .box and try isStatePred(c.p.a, u.e.data.unop.e))
+                    try c.addProp(.{ .name = c.name, .kind = .eventually_always, .p = try c.statePred(u.e.data.unop.e, env) })
+                else if (try isStatePred(c.p.a, u.e))
+                    try c.addProp(.{ .name = c.name, .kind = .eventually, .q = try c.statePred(u.e, env) })
+                else
+                    try c.tableau(n, env),
+                else => try c.tableau(n, env),
             },
-            else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
+            else => try c.tableau(n, env),
         }
     }
 
@@ -160,15 +181,15 @@ pub const Compiler = struct {
                 try c.acts.append(c.p.a, .{ .a = s.a, .sub = s.sub, .env = env, .all_vars = c.allVars(s.sub) });
                 try c.addProp(.{ .name = c.name, .kind = .action_box, .act = @intCast(c.acts.items.len - 1) });
             },
-            .unop => |u| if (u.op == .diamond)
+            .unop => |u| if (u.op == .diamond and try isStatePred(c.p.a, u.e))
                 try c.addProp(.{ .name = c.name, .kind = .inf_often, .q = try c.statePred(u.e, env) })
             else
-                return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(whole.line), ast.localLine(whole.line) }),
-            .binop => |b| if (b.op == .implies and b.r.data == .unop and b.r.data.unop.op == .diamond)
+                try c.tableau(whole, env),
+            .binop => |b| if (b.op == .implies and b.r.data == .unop and b.r.data.unop.op == .diamond and try isStatePred(c.p.a, b.l) and try isStatePred(c.p.a, b.r.data.unop.e))
                 try c.addProp(.{ .name = c.name, .kind = .leadsto, .p = try c.statePred(b.l, env), .q = try c.statePred(b.r.data.unop.e, env) })
             else
-                return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(whole.line), ast.localLine(whole.line) }),
-            else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(whole.line), ast.localLine(whole.line) }),
+                try c.tableau(whole, env),
+            else => try c.tableau(whole, env),
         }
     }
 
@@ -216,9 +237,323 @@ pub const Compiler = struct {
     pub fn finish(c: *Compiler) Live {
         var invs: std.ArrayList(u32) = .empty;
         for (c.props.items, 0..) |pr, i| if (pr.kind == .invariant) invs.append(c.p.a, @intCast(i)) catch {};
-        return .{ .fair = c.fair.items, .preds = c.preds.items, .props = c.props.items, .acts = c.acts.items, .invs = invs.items };
+        // atom literals name their edge bit now that the fairness entries are known
+        const nfair: u32 = @intCast(c.fair.items.len);
+        for (c.auts.items) |au| for (au.nodes) |nd| for (nd.lits) |*l| if (l.kind == .atom) {
+            l.kind = .step;
+            l.idx += nfair;
+        };
+        var cond: u64 = 0;
+        for (c.fair.items, 0..) |f, k| if (f.cond) {
+            cond |= @as(u64, 1) << @intCast(k);
+        };
+        return .{
+            .fair = c.fair.items,
+            .preds = c.preds.items,
+            .props = c.props.items,
+            .acts = c.acts.items,
+            .invs = invs.items,
+            .atoms = c.atoms.items,
+            .auts = c.auts.items,
+            .stutter = c.auts.items.len > 0,
+            .cond_mask = cond,
+        };
+    }
+
+    /// Edge-mask bits in use (fairness entries, then atoms): at most 64.
+    pub fn bitsUsed(c: *const Compiler) usize {
+        return c.fair.items.len + c.atoms.items.len;
+    }
+
+    // ------------------------------------------------- general properties
+
+    /// A property no pattern above covers: the automaton of its negation (a
+    /// behaviour it accepts is a counterexample), checked on the product of
+    /// the state graph and the automaton (graph.zig).
+    fn tableau(c: *Compiler, n: *Node, env: E.Env) CompileError!void {
+        c.forms.clearRetainingCapacity();
+        const root = try c.ltl(n, env, true);
+        const au = try c.gpvw(root);
+        try c.auts.append(c.p.a, au);
+        try c.addProp(.{ .name = c.name, .kind = .tableau, .aut = @intCast(c.auts.items.len - 1) });
+    }
+
+    fn form(c: *Compiler, f: Form) CompileError!u32 {
+        for (c.forms.items, 0..) |g, i| if (std.meta.eql(f, g)) return @intCast(i);
+        if (c.forms.items.len >= 128) return c.fail("{s}: the temporal formula is too large (over 128 subformulas)", .{c.name});
+        try c.forms.append(c.p.a, f);
+        return @intCast(c.forms.items.len - 1);
+    }
+
+    fn lit(c: *Compiler, kind: G.LitKind, idx: u32, neg: bool) CompileError!u32 {
+        return c.form(.{ .lit = .{ .kind = kind, .idx = idx, .neg = neg } });
+    }
+
+    fn both(c: *Compiler, a: u32, b: u32) CompileError!u32 {
+        return c.form(.{ .and_ = .{ a, b } });
+    }
+
+    fn either(c: *Compiler, a: u32, b: u32) CompileError!u32 {
+        return c.form(.{ .or_ = .{ a, b } });
+    }
+
+    fn always(c: *Compiler, a: u32) CompileError!u32 {
+        return c.form(.{ .always = a });
+    }
+
+    fn eventually(c: *Compiler, a: u32) CompileError!u32 {
+        return c.form(.{ .eventually = a });
+    }
+
+    fn atom(c: *Compiler, at: Atom, neg: bool) CompileError!u32 {
+        for (c.atoms.items, 0..) |x, j| if (x.a == at.a and x.sub == at.sub and x.kind == at.kind and x.env == at.env) return c.lit(.atom, @intCast(j), neg);
+        try c.atoms.append(c.p.a, at);
+        return c.lit(.atom, @intCast(c.atoms.items.len - 1), neg);
+    }
+
+    fn unsupported(c: *Compiler, n: *Node) CompileError {
+        return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) });
+    }
+
+    /// n (negated when `neg`) in negation normal form.
+    fn ltl(c: *Compiler, n: *Node, env: E.Env, neg: bool) CompileError!u32 {
+        c.depth += 1;
+        defer c.depth -= 1;
+        if (c.depth > 200) return c.fail("{s}: temporal definitions nest too deeply", .{c.name});
+        if (try isStatePred(c.p.a, n)) return c.lit(.pred, try c.predIndex(n, env), neg);
+        switch (n.data) {
+            .conj, .disj => |xs| {
+                const is_and = (n.data == .conj) != neg;
+                var acc = try c.ltl(xs[0], env, neg);
+                for (xs[1..]) |x| {
+                    const y = try c.ltl(x, env, neg);
+                    acc = if (is_and) try c.both(acc, y) else try c.either(acc, y);
+                }
+                return acc;
+            },
+            .unop => |u| switch (u.op) {
+                .lnot => return c.ltl(u.e, env, !neg),
+                .box => {
+                    if (u.e.data == .action_sq) {
+                        // [][A]_v
+                        const s = u.e.data.action_sq;
+                        const at = try c.atom(.{ .a = s.a, .sub = s.sub, .kind = .square, .env = env }, neg);
+                        return if (neg) c.eventually(at) else c.always(at);
+                    }
+                    const e = try c.ltl(u.e, env, neg);
+                    return if (neg) c.eventually(e) else c.always(e);
+                },
+                .diamond => {
+                    if (u.e.data == .action_angle) {
+                        // <><<A>>_v
+                        const s = u.e.data.action_angle;
+                        const at = try c.atom(.{ .a = s.a, .sub = s.sub, .kind = .angle, .env = env }, neg);
+                        return if (neg) c.always(at) else c.eventually(at);
+                    }
+                    const e = try c.ltl(u.e, env, neg);
+                    return if (neg) c.always(e) else c.eventually(e);
+                },
+                else => return c.actionAtom(n, env, neg),
+            },
+            .binop => |b| switch (b.op) {
+                .implies => {
+                    // a => b is ~a \/ b
+                    const l = try c.ltl(b.l, env, !neg);
+                    const r = try c.ltl(b.r, env, neg);
+                    return if (neg) c.both(l, r) else c.either(l, r);
+                },
+                .equiv => {
+                    const a1 = try c.ltl(b.l, env, false);
+                    const a0 = try c.ltl(b.l, env, true);
+                    const b1 = try c.ltl(b.r, env, neg);
+                    const b0 = try c.ltl(b.r, env, !neg);
+                    return c.either(try c.both(a1, b1), try c.both(a0, b0));
+                },
+                .leadsto => {
+                    // a ~> b is [](~a \/ <>b)
+                    const na = try c.ltl(b.l, env, !neg);
+                    const pb = try c.ltl(b.r, env, neg);
+                    if (neg) return c.eventually(try c.both(na, try c.always(pb)));
+                    return c.always(try c.either(na, try c.eventually(pb)));
+                },
+                else => return c.actionAtom(n, env, neg),
+            },
+            .if_ => |x| {
+                if (!try isStatePred(c.p.a, x.c)) return c.unsupported(n);
+                const ct = try c.ltl(x.c, env, false);
+                const cf = try c.ltl(x.c, env, true);
+                return c.either(try c.both(ct, try c.ltl(x.t, env, neg)), try c.both(cf, try c.ltl(x.e, env, neg)));
+            },
+            .ident, .app => {
+                const r = opRef(n) orelse return c.actionAtom(n, env, neg);
+                if (!try isTemporal(c.p.a, n)) return c.actionAtom(n, env, neg);
+                const e2 = try c.callEnv(r.d, r.args, env, n.line);
+                return c.ltl(r.d.body, e2, neg);
+            },
+            .forall, .exists => |q| {
+                if (!try isTemporal(c.p.a, n)) return c.actionAtom(n, env, neg);
+                const is_and = (n.data == .forall) != neg;
+                var cx = c.ctx();
+                for (q.binds) |b| _ = try c.constSet(b.set, env);
+                var it = E.BindIter.init(&cx, q.binds, env) catch return c.fail("{s}: cannot expand a quantifier", .{c.name});
+                var acc: ?u32 = null;
+                while (it.next() catch return c.fail("{s}: cannot expand a quantifier", .{c.name})) |e2| {
+                    const y = try c.ltl(q.body, e2, neg);
+                    acc = if (acc) |x| (if (is_and) try c.both(x, y) else try c.either(x, y)) else y;
+                }
+                return acc orelse c.form(if (is_and) .tt else .ff);
+            },
+            .fairness => |f| {
+                // WF_v(A): []<>~ENABLED <<A>>_v \/ []<><<A>>_v
+                // SF_v(A): <>[]~ENABLED <<A>>_v \/ []<><<A>>_v
+                const k: u32 = @intCast(c.fair.items.len);
+                const step = try c.atom(.{ .a = f.a, .sub = f.sub, .kind = .angle, .env = env }, neg);
+                const j = c.forms.items[step].lit.idx;
+                try c.fair.append(c.p.a, .{ .strong = f.strong, .a = f.a, .sub = f.sub, .env = env, .all_vars = c.allVars(f.sub), .cond = false, .step_atom = j });
+                const en = try c.lit(.en, k, !neg);
+                const inf_step = if (neg) try c.eventually(try c.always(step)) else try c.always(try c.eventually(step));
+                const no_en = if (f.strong)
+                    (if (neg) try c.always(try c.eventually(en)) else try c.eventually(try c.always(en)))
+                else
+                    (if (neg) try c.eventually(try c.always(en)) else try c.always(try c.eventually(en)));
+                return if (neg) c.both(inf_step, no_en) else c.either(inf_step, no_en);
+            },
+            .action_sq => |s| return c.atom(.{ .a = s.a, .sub = s.sub, .kind = .square, .env = env }, neg),
+            .action_angle => |s| return c.atom(.{ .a = s.a, .sub = s.sub, .kind = .angle, .env = env }, neg),
+            else => return c.actionAtom(n, env, neg),
+        }
+    }
+
+    /// An action (no temporal operator) as a formula: it holds of the first step.
+    fn actionAtom(c: *Compiler, n: *Node, env: E.Env, neg: bool) CompileError!u32 {
+        if (try isTemporal(c.p.a, n)) return c.unsupported(n);
+        return c.atom(.{ .a = n, .kind = .plain, .env = env }, neg);
+    }
+
+    /// The generalised Büchi automaton of a formula in negation normal form
+    /// (Gerth, Peled, Vardi, Wolper: "Simple on-the-fly automatic verification
+    /// of linear temporal logic", 1995).
+    fn gpvw(c: *Compiler, root: u32) CompileError!G.Aut {
+        const a = c.p.a;
+        const Item = struct { incoming: []const u32, new: u128, old: u128, next: u128 };
+        const Done = struct { incoming: std.ArrayList(u32), old: u128, next: u128 };
+        const init_mark = std.math.maxInt(u32);
+        var done: std.ArrayList(Done) = .empty;
+        var work: std.ArrayList(Item) = .empty;
+        const bit = struct {
+            fn of(i: u32) u128 {
+                return @as(u128, 1) << @intCast(i);
+            }
+        }.of;
+        try work.append(a, .{ .incoming = &.{init_mark}, .new = bit(root), .old = 0, .next = 0 });
+        while (work.pop()) |item0| {
+            var item = item0;
+            if (item.new == 0) {
+                const same = for (done.items) |*d| {
+                    if (d.old == item.old and d.next == item.next) break d;
+                } else null;
+                if (same) |d| {
+                    for (item.incoming) |x| if (std.mem.indexOfScalar(u32, d.incoming.items, x) == null) try d.incoming.append(a, x);
+                    continue;
+                }
+                var inc: std.ArrayList(u32) = .empty;
+                try inc.appendSlice(a, item.incoming);
+                try done.append(a, .{ .incoming = inc, .old = item.old, .next = item.next });
+                if (done.items.len > 4096) return c.fail("{s}: the temporal formula's automaton is too large", .{c.name});
+                const id: u32 = @intCast(done.items.len - 1);
+                const one = try a.alloc(u32, 1);
+                one[0] = id;
+                try work.append(a, .{ .incoming = one, .new = item.next, .old = 0, .next = 0 });
+                continue;
+            }
+            const eta: u32 = @intCast(@ctz(item.new));
+            item.new &= ~bit(eta);
+            if (item.old & bit(eta) != 0) {
+                try work.append(a, item);
+                continue;
+            }
+            item.old |= bit(eta);
+            switch (c.forms.items[eta]) {
+                .tt => try work.append(a, item),
+                .ff => {},
+                .lit => |l| {
+                    // drop the node when the opposite literal is there
+                    const opp = for (c.forms.items, 0..) |f, i| {
+                        if (f == .lit and f.lit.kind == l.kind and f.lit.idx == l.idx and f.lit.neg != l.neg) break @as(?u32, @intCast(i));
+                    } else null;
+                    if (opp) |o| if (item.old & bit(o) != 0) continue;
+                    try work.append(a, item);
+                },
+                .and_ => |p| {
+                    item.new |= (bit(p[0]) | bit(p[1])) & ~item.old;
+                    try work.append(a, item);
+                },
+                .or_ => |p| {
+                    var x = item;
+                    x.new |= bit(p[0]) & ~item.old;
+                    var y = item;
+                    y.new |= bit(p[1]) & ~item.old;
+                    try work.append(a, x);
+                    try work.append(a, y);
+                },
+                .always => |p| {
+                    item.new |= bit(p) & ~item.old;
+                    item.next |= bit(eta);
+                    try work.append(a, item);
+                },
+                .eventually => |p| {
+                    var x = item;
+                    x.new |= bit(p) & ~item.old;
+                    var y = item;
+                    y.next |= bit(eta);
+                    try work.append(a, x);
+                    try work.append(a, y);
+                },
+            }
+        }
+        // acceptance: one set per <>b, the nodes where it is not pending or b holds
+        var evs: std.ArrayList(u32) = .empty;
+        for (c.forms.items, 0..) |f, i| if (f == .eventually) try evs.append(a, @intCast(i));
+        if (evs.items.len > 64) return c.fail("{s}: the temporal formula has too many <> (over 64)", .{c.name});
+        const nodes = try a.alloc(G.ANode, done.items.len);
+        var inits: std.ArrayList(u32) = .empty;
+        for (done.items, nodes, 0..) |d, *nd, qi| {
+            var lits: std.ArrayList(G.Lit) = .empty;
+            var bits = d.old;
+            while (bits != 0) {
+                const i: u32 = @intCast(@ctz(bits));
+                bits &= bits - 1;
+                if (c.forms.items[i] == .lit) try lits.append(a, c.forms.items[i].lit);
+            }
+            var acc: u64 = 0;
+            for (evs.items, 0..) |e, j| {
+                const b = c.forms.items[e].eventually;
+                if (d.old & bit(e) == 0 or d.old & bit(b) != 0) acc |= @as(u64, 1) << @intCast(j);
+            }
+            var succ: std.ArrayList(u32) = .empty;
+            for (done.items, 0..) |d2, qj| if (std.mem.indexOfScalar(u32, d2.incoming.items, @intCast(qi)) != null) try succ.append(a, @intCast(qj));
+            if (std.mem.indexOfScalar(u32, d.incoming.items, init_mark) != null) try inits.append(a, @intCast(qi));
+            nd.* = .{ .lits = lits.items, .succ = succ.items, .acc = acc };
+        }
+        return .{ .nodes = nodes, .init = inits.items, .nacc = @intCast(evs.items.len) };
     }
 };
+
+/// A formula of a general property, in negation normal form.
+const Form = union(enum) {
+    tt,
+    ff,
+    lit: G.Lit,
+    and_: [2]u32,
+    or_: [2]u32,
+    always: u32,
+    eventually: u32,
+};
+
+/// Holds a temporal operator (as opposed to a state predicate or an action).
+fn isTemporal(a: std.mem.Allocator, n: *Node) !bool {
+    return scan(a, n, .temporal);
+}
 
 // --------------------------------------------------------------- AST queries
 
@@ -300,7 +635,7 @@ fn children(a: std.mem.Allocator, n: *Node, out: *std.ArrayList(*Node)) !void {
     }
 }
 
-const Scan = enum { state_pred, fairness };
+const Scan = enum { state_pred, fairness, temporal };
 
 fn scan(a: std.mem.Allocator, root: *Node, what: Scan) !bool {
     var arena = std.heap.ArenaAllocator.init(pa);
@@ -311,10 +646,16 @@ fn scan(a: std.mem.Allocator, root: *Node, what: Scan) !bool {
     try work.append(ta, root);
     while (work.pop()) |n| {
         switch (n.data) {
-            .prime, .action_sq, .action_angle => if (what == .state_pred) return false,
-            .unop => |u| if (what == .state_pred and (u.op == .box or u.op == .diamond or u.op == .enabled or u.op == .unchanged)) return false,
-            .binop => |b| if (what == .state_pred and b.op == .leadsto) return false,
-            .fairness => if (what == .state_pred) return false else return true,
+            .prime => if (what == .state_pred) return false,
+            .action_sq, .action_angle => if (what == .temporal) return true else if (what == .state_pred) return false,
+            // ENABLED A is a state predicate (the interpreter evaluates it; the compiler refuses it)
+            .unop => |u| if (u.op == .box or u.op == .diamond) {
+                if (what != .fairness) return what == .temporal;
+            } else if (u.op == .unchanged) {
+                if (what == .state_pred) return false;
+            } else if (u.op == .enabled) continue,
+            .binop => |b| if (b.op == .leadsto and what != .fairness) return what == .temporal,
+            .fairness => return what != .state_pred,
             .ident, .app => {
                 const r = Compiler.opRef(n);
                 if (r) |rr| if (!seen.contains(rr.d)) {

@@ -846,6 +846,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
                 else => return e,
             };
         }
+        if (lc.bitsUsed() > 64) return rep.fail("unsupported", 151, "{s}: the properties use more than 64 fairness conditions and actions", .{cpath});
         pr.live = lc.finish();
     }
     return 0;
@@ -857,6 +858,10 @@ const Emitted = struct { code: []const u8, blob: []const u8 };
 fn emitZig(a: std.mem.Allocator, pr: *Prep, why: *[]const u8) ?Emitted {
     if (pr.p.view != null or pr.p.sym.len > 0) {
         why.* = "VIEW and SYMMETRY are not supported by the compiler yet";
+        return null;
+    }
+    if (pr.live.auts.len > 0 or pr.live.atoms.len > 0 or pr.live.cond_mask != ~@as(u64, 0) and pr.live.fair.len > 0 and @popCount(pr.live.cond_mask) != pr.live.fair.len) {
+        why.* = "this temporal property is checked by the interpreter only";
         return null;
     }
     var comp = compile.Compiler.create(a, &pr.p) catch |e| {

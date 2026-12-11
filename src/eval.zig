@@ -1052,7 +1052,16 @@ pub const Ctx = struct {
                 for (x.updates) |u| f = try c.update(n, f, u.path, u.val, env);
                 return f;
             },
-            .action_sq, .action_angle, .fairness => return c.fail(n, "temporal formula in an expression", .{}),
+            // [A]_v is A \/ v' = v, <<A>>_v is A /\ v' # v: actions
+            .action_sq => |x| {
+                if (try c.evalBool(x.a, env)) return .{ .boolean = true };
+                return .{ .boolean = try c.subUnchanged(x.sub, env) };
+            },
+            .action_angle => |x| {
+                if (!try c.evalBool(x.a, env)) return .{ .boolean = false };
+                return .{ .boolean = !try c.subUnchanged(x.sub, env) };
+            },
+            .fairness => return c.fail(n, "temporal formula in an expression", .{}),
             .lambda => return c.fail(n, "a LAMBDA is not a value (it can only be an operator argument)", .{}),
         }
     }
@@ -1649,6 +1658,22 @@ pub const Ctx = struct {
         };
     }
 
+    /// v' = v (every variable of v assigned).
+    fn subUnchanged(c: *Ctx, sub: *Node, env: Env) Error!bool {
+        const before = try c.eval(sub, env);
+        const saved = c.primed;
+        c.primed = true;
+        defer c.primed = saved;
+        return V.eql(before, try c.eval(sub, env));
+    }
+
+    /// The node UNCHANGED v.
+    fn unchangedNode(c: *Ctx, line: u32, sub: *Node) Error!*Node {
+        const u = try c.a.create(Node);
+        u.* = .{ .line = line, .data = .{ .unop = .{ .op = .unchanged, .e = sub } } };
+        return u;
+    }
+
     /// Coverage: the branches of a disjunction, each under its own action label.
     fn actBranches(c: *Ctx, xs: []*Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
         const saved = c.cov_branch;
@@ -1808,6 +1833,21 @@ pub const Ctx = struct {
                 }
                 if (try c.evalBool(n, env)) return c.cont(rest, sink);
             },
+            .action_sq => |x| {
+                // [A]_v: the A steps, and the steps leaving v alone
+                try c.act(x.a, env, rest, sink);
+                const u = try c.a.create(Node);
+                u.* = .{ .line = n.line, .data = .{ .unop = .{ .op = .unchanged, .e = x.sub } } };
+                return c.act(u, env, rest, sink);
+            },
+            .action_angle => |x| {
+                // <<A>>_v: the A steps that change v
+                const k = try c.a.create(Cont);
+                const g = try c.a.create(Node);
+                g.* = .{ .line = n.line, .data = .{ .unop = .{ .op = .lnot, .e = try c.unchangedNode(n.line, x.sub) } } };
+                k.* = .{ .n = g, .env = env, .next = rest };
+                return c.act(x.a, env, k, sink);
+            },
             else => if (try c.evalBool(n, env)) return c.cont(rest, sink),
         }
     }
@@ -1908,7 +1948,7 @@ pub fn unchangedVars(a: std.mem.Allocator, e: *Node, out: *std.ArrayList(u32)) E
 /// assignment, no operator expansion.
 fn plainGuard(n: *const Node, env: Env) bool {
     return switch (n.data) {
-        .conj, .disj, .exists, .if_, .case_, .let => false,
+        .conj, .disj, .exists, .if_, .case_, .let, .action_sq, .action_angle => false,
         .binop => |x| if (x.op == .eq or x.op == .in) (x.l.data != .prime and !(x.l.data == .ident and switch (x.l.data.ident.ref) {
             .variable => true,
             // a parameter bound to x' by name: an assignment

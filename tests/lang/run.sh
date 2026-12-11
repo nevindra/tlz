@@ -98,4 +98,26 @@ jcheck "SYMMETRY: one state per orbit" 'r["status"] == "ok" and r["distinct"] ==
 jcheck "VIEW: states with the same view are one" 'r["status"] == "ok" and r["distinct"] == 16 and r["generated"] == 58' "$T" -json -config SymV.cfg Sym.tla
 jcheck "SYMMETRY and VIEW together" 'r["status"] == "ok" and r["distinct"] == 4' "$T" -json -config SymSV.cfg Sym.tla
 
+# --- general temporal properties (automaton x state graph), WF/SF in a property
+jcheck "P1 under Spec: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP1Spec.cfg Ltl.tla
+jcheck "P1 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP1SpecW.cfg Ltl.tla
+jcheck "P2 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP2Spec.cfg Ltl.tla
+jcheck "P2 under SpecW: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP2SpecW.cfg Ltl.tla
+jcheck "P3 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP3Spec.cfg Ltl.tla
+jcheck "P3 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP3SpecW.cfg Ltl.tla
+jcheck "P4 under Spec: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP4Spec.cfg Ltl.tla
+jcheck "P4 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP4SpecW.cfg Ltl.tla
+jcheck "P5 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP5Spec.cfg Ltl.tla
+jcheck "P5 under SpecW: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP5SpecW.cfg Ltl.tla
+jcheck "P6 under Spec: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP6Spec.cfg Ltl.tla
+jcheck "P6 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP6SpecW.cfg Ltl.tla
+jcheck "P7 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP7Spec.cfg Ltl.tla
+jcheck "P7 under SpecW: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP7SpecW.cfg Ltl.tla
+jcheck "P8 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP8Spec.cfg Ltl.tla
+jcheck "P8 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP8SpecW.cfg Ltl.tla
+jcheck "P9 under Spec: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP9Spec.cfg Ltl.tla
+jcheck "P9 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP9SpecW.cfg Ltl.tla
+jcheck "P10 under Spec: ok" 'r["status"] == "ok" and r["distinct"] == 8' "$T" -json -interp -config LtlP10Spec.cfg Ltl.tla
+jcheck "P10 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] == 8' "$T" -json -interp -config LtlP10SpecW.cfg Ltl.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi
