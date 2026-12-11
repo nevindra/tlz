@@ -91,28 +91,42 @@ an empty cache the 112 take 87.5 s, about everystate's 84.7 s.
 ## Memory
 
 Peak RSS of each model, one worker, tlz with its binary cache warm (for a compiled model, the
-larger of tlz and the checker it runs). Per-model data: `results/2026-12-11-corpus-memory.json`.
+larger of tlz and the checker it runs). Per-model data: `results/2026-12-11-corpus-memory.json`
+(with tlz's numbers before the memory work under `tlz_before`).
 
-On the 112 models both run correctly:
+On the 112 models both run correctly (tlz after commit 0d21f5f):
 
-| | everystate | tlz |
-|---|---:|---:|
-| median | 52.0 MB | 21.3 MB |
-| sum | 5.9 GB | 4.4 GB |
-| largest | 131 MB | 726 MB |
+| | everystate | tlz | tlz before the memory work |
+|---|---:|---:|---:|
+| median | 52.0 MB | 19.6 MB | 21.3 MB |
+| sum | 5.9 GB | 2.7 GB | 4.4 GB |
+| largest | 131 MB | 123 MB | 726 MB |
 
-tlz uses less on 104 of them (geometric mean of tlz / everystate: 0.44). everystate never goes
-below about 52 MB, even with no state; tlz starts at about 10 MB. But tlz's worst cases are far
-worse than everystate's:
+tlz uses less on 109 of them (geometric mean of tlz / everystate: 0.39). everystate never goes
+below about 52 MB, even with no state; tlz starts at about 10 MB. The worst cases, and what
+fixed them:
 
-| model | everystate | tlz |
-|---|---:|---:|
-| LoopInvariance/MCBinarySearch | 131 MB | 726 MB |
-| sums_even | 52 MB | 358 MB |
-| TransitiveClosure | 52 MB | 263 MB |
-| GameOfLife | 52 MB | 221 MB |
-| ewd426/TokenRing | 52 MB | 193 MB |
-| CarTalkPuzzle Model_2 | 52 MB | 160 MB |
+| model | everystate | tlz before | tlz now | fix |
+|---|---:|---:|---:|---|
+| LoopInvariance/MCBinarySearch | 131 MB | 726 MB | 123 MB | the filter building `SortedSeqs` (488k sequences) evaluates its predicate in scratch memory |
+| sums_even | 52 MB | 358 MB | 70 MB | `\A x \in 0..1000000` in scratch memory; the ASSUME no longer evaluated twice |
+| TransitiveClosure | 52 MB | 263 MB | 21 MB | ASSUMEs and constants evaluated in scratch memory, keeping only their values |
+| GameOfLife | 52 MB | 221 MB | 69 MB | the visited table sized by the successors per state seen, not 16 per state |
+| ewd426/TokenRing | 52 MB | 193 MB | 45 MB | `x \in [S -> T]` tested without building (and keeping) the set |
+| CarTalkPuzzle Model_2 | 52 MB | 160 MB | 11 MB | as TransitiveClosure |
+
+How: a quantifier, filter or CHOOSE over 64 values or more runs on a copy of the context with
+its own memory, freed every 64 values (what it returns is a Boolean or one of the values). A LET
+value of an enclosing scope first computed inside one is copied out to that scope's memory, so
+it is still computed once. The visited table now grows whenever it is half full, at any time:
+inserts pass a per-worker gate that the growing worker closes (before, a level that added more
+than its reserve would have filled the table).
+
+Three models still use more than in everystate: YoYoAllGraphs (77 MB vs 51), sums_even (70 vs
+52; `0..1000000` is a set of a million values) and GameOfLife (69 vs 52).
+
+Speed after this work: 41.9 s warm on the 112 (everystate 81.9 s in the same run), 85.6 s with
+an empty cache; tlz faster on 104.
 
 ## History
 
@@ -128,3 +142,4 @@ worse than everystate's:
 | 2026-12-11 | 96 | `SYMMETRY`, `VIEW`, `ALIAS`, SVG, `N = [M] v` |
 | 2026-12-11 | 112 | general temporal properties (tableau), `WF`/`SF` inside properties, `ENABLED` in properties, `[A]_v` in actions |
 | 2026-12-11 | 112 | profiling: per-state memo of definitions, calls and recursive functions, faster SYMMETRY, lazy huge constants; corpus 136.5 s → 45.4 s warm (everystate 84.7 s) |
+| 2026-12-11 | 112 | memory: scratch scopes, evaluation ahead of the search in scratch memory, a visited table that grows at any time; largest 726 MB → 123 MB (everystate 131 MB), sum 4.4 GB → 2.7 GB (5.9 GB) |

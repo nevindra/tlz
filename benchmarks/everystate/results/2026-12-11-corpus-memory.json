@@ -1,18 +1,25 @@
 {
  "date": "2026-12-11",
- "tlz": "0.1.0 after commit 0bb7122",
+ "tlz": "0.1.0 after commit 0d21f5f",
  "everystate": "0.4.6",
  "machine": "Linux, 4 cores",
  "workers": 1,
- "note": "peak RSS (/usr/bin/time %M) in KB; tlz with its binary cache warm (for a compiled model, the larger of tlz and the checker it runs)",
+ "note": "peak RSS (/usr/bin/time %M) in KB and wall seconds; tlz with its binary cache warm (for a compiled model, the larger of tlz and the checker it runs); tlz_before: before the memory work (commit 0bb7122)",
  "models": [
   {
    "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53144
+    "rss_kb": 53144,
+    "wall": 0.128
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 9968,
+    "path": "interp",
+    "wall": 0.009
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 9920,
     "path": "interp"
@@ -22,9 +29,16 @@
    "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_2/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53116
+    "rss_kb": 53116,
+    "wall": 0.382
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10720,
+    "path": "interp",
+    "wall": 0.171
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 163472,
     "path": "interp"
@@ -34,9 +48,16 @@
    "model": "Chameneos/Chameneos.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52680
+    "rss_kb": 52680,
+    "wall": 0.485
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 20156,
+    "path": "interp",
+    "wall": 0.302
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 20176,
     "path": "interp"
@@ -46,9 +67,16 @@
    "model": "CigaretteSmokers/CigaretteSmokers.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53472
+    "rss_kb": 53472,
+    "wall": 0.117
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10500,
+    "path": "interp",
+    "wall": 0.01
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10572,
     "path": "interp"
@@ -58,9 +86,16 @@
    "model": "CoffeeCan/CoffeeCan100Beans.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52432
+    "rss_kb": 52432,
+    "wall": 0.185
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 26468,
+    "path": "interp",
+    "wall": 0.079
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 27948,
     "path": "interp"
@@ -70,9 +105,16 @@
    "model": "DieHard/DieHard.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52468
+    "rss_kb": 52468,
+    "wall": 0.097
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.053
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -82,9 +124,16 @@
    "model": "DieHard/MCDieHarder.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 51948
+    "rss_kb": 51948,
+    "wall": 0.117
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.048
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -94,9 +143,16 @@
    "model": "DieHard/MCDieHardest.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52724
+    "rss_kb": 52724,
+    "wall": 0.391
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 20016,
+    "path": "interp",
+    "wall": 0.233
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 19852,
     "path": "interp"
@@ -106,9 +162,16 @@
    "model": "DiningPhilosophers/DiningPhilosophers.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53532
+    "rss_kb": 53532,
+    "wall": 0.139
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11140,
+    "path": "interp",
+    "wall": 0.024
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11340,
     "path": "interp"
@@ -118,9 +181,16 @@
    "model": "DiningPhilosophers/DiningPhilosophersPCal.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53636
+    "rss_kb": 53636,
+    "wall": 0.125
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11268,
+    "path": "interp",
+    "wall": 0.018
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11212,
     "path": "interp"
@@ -130,9 +200,16 @@
    "model": "DiningPhilosophers/DiningPhilosophers_anim.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53456
+    "rss_kb": 53456,
+    "wall": 0.139
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.064
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -142,9 +219,16 @@
    "model": "FiniteMonotonic/MCCRDT.cfg",
    "everystate": {
     "correct": false,
-    "rss_kb": 53228
+    "rss_kb": 53228,
+    "wall": 0.126
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1532,
+    "path": null,
+    "wall": 0.004
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1420,
     "path": null
@@ -154,9 +238,16 @@
    "model": "FiniteMonotonic/MCDistributedReplicatedLog.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53136
+    "rss_kb": 53136,
+    "wall": 0.12
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13876,
+    "path": "interp",
+    "wall": 0.054
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13620,
     "path": "interp"
@@ -166,9 +257,16 @@
    "model": "FiniteMonotonic/MCReplicatedLog.cfg",
    "everystate": {
     "correct": false,
-    "rss_kb": 53044
+    "rss_kb": 53044,
+    "wall": 0.123
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1660,
+    "path": null,
+    "wall": 0.003
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1548,
     "path": null
@@ -178,9 +276,16 @@
    "model": "FlashProtocol/MCFlashWithMutex.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53168
+    "rss_kb": 53168,
+    "wall": 0.187
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 16068,
+    "path": "interp",
+    "wall": 0.104
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 17040,
     "path": "interp"
@@ -190,9 +295,16 @@
    "model": "GameOfLife/GameOfLife.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53460
+    "rss_kb": 53460,
+    "wall": 17.941
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 71104,
+    "path": "interp",
+    "wall": 13.419
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 226072,
     "path": "interp"
@@ -202,9 +314,16 @@
    "model": "GermanProtocol/MCGermanCMPWithMutex.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53164
+    "rss_kb": 53164,
+    "wall": 0.153
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13568,
+    "path": "interp",
+    "wall": 0.038
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13584,
     "path": "interp"
@@ -214,9 +333,16 @@
    "model": "GermanProtocol/MCGermanControl.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53740
+    "rss_kb": 53740,
+    "wall": 0.132
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 14980,
+    "path": "interp",
+    "wall": 0.034
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 15120,
     "path": "interp"
@@ -226,9 +352,16 @@
    "model": "GermanProtocol/MCGermanData.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53276
+    "rss_kb": 53276,
+    "wall": 0.145
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 16072,
+    "path": "interp",
+    "wall": 0.095
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 16144,
     "path": "interp"
@@ -238,9 +371,16 @@
    "model": "LearnProofs/MCFindHighest.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53636
+    "rss_kb": 53636,
+    "wall": 0.222
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.07
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -250,9 +390,16 @@
    "model": "LeastCircularSubstring/MCLeastCircularSubstringSmall.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53260
+    "rss_kb": 53260,
+    "wall": 0.192
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 18868,
+    "path": "interp",
+    "wall": 0.097
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 18832,
     "path": "interp"
@@ -262,9 +409,16 @@
    "model": "LoopInvariance/MCBinarySearch.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 133920
+    "rss_kb": 133920,
+    "wall": 1.965
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 125948,
+    "path": "interp",
+    "wall": 1.197
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 743756,
     "path": "interp"
@@ -274,9 +428,16 @@
    "model": "LoopInvariance/MCQuicksort.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53292
+    "rss_kb": 53292,
+    "wall": 5.277
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 23996,
+    "path": "interp",
+    "wall": 2.516
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 32716,
     "path": "interp"
@@ -286,9 +447,16 @@
    "model": "Majority/MCMajority.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52656
+    "rss_kb": 52656,
+    "wall": 0.243
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.072
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -298,9 +466,16 @@
    "model": "MissionariesAndCannibals/MissionariesAndCannibals.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53316
+    "rss_kb": 53316,
+    "wall": 0.102
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.046
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -310,9 +485,16 @@
    "model": "Moving_Cat_Puzzle/CatEvenBoxes.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53256
+    "rss_kb": 53256,
+    "wall": 0.108
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 19584,
+    "path": "interp",
+    "wall": 0.022
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 19532,
     "path": "interp"
@@ -322,9 +504,16 @@
    "model": "Moving_Cat_Puzzle/CatOddBoxes.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53396
+    "rss_kb": 53396,
+    "wall": 0.113
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 19328,
+    "path": "interp",
+    "wall": 0.026
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 19276,
     "path": "interp"
@@ -334,9 +523,16 @@
    "model": "N-Queens/Queens.toolbox/FourQueens/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53004
+    "rss_kb": 53004,
+    "wall": 0.122
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.05
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -346,9 +542,16 @@
    "model": "N-Queens/QueensPluscal.toolbox/FourQueens/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53416
+    "rss_kb": 53416,
+    "wall": 0.109
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.051
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -358,9 +561,16 @@
    "model": "NanoBlockchain/MCNanoSmall.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53268
+    "rss_kb": 53268,
+    "wall": 0.222
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 18548,
+    "path": "interp",
+    "wall": 0.108
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 18396,
     "path": "interp"
@@ -370,9 +580,16 @@
    "model": "Paxos/MCConsensus.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52124
+    "rss_kb": 52124,
+    "wall": 0.103
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.041
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -382,9 +599,16 @@
    "model": "Paxos/MCPaxos.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52840
+    "rss_kb": 52840,
+    "wall": 0.118
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11268,
+    "path": "interp",
+    "wall": 0.013
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11212,
     "path": "interp"
@@ -394,9 +618,16 @@
    "model": "Paxos/MCVoting.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53076
+    "rss_kb": 53076,
+    "wall": 0.171
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11328,
+    "path": "interp",
+    "wall": 0.024
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11936,
     "path": "interp"
@@ -406,9 +637,16 @@
    "model": "PaxosHowToWinATuringAward/MCConsensus.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53352
+    "rss_kb": 53352,
+    "wall": 0.119
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.051
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -418,9 +656,16 @@
    "model": "PaxosHowToWinATuringAward/MCPaxosTiny.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53560
+    "rss_kb": 53560,
+    "wall": 1.434
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 22756,
+    "path": "interp",
+    "wall": 0.63
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 23308,
     "path": "interp"
@@ -430,9 +675,16 @@
    "model": "PaxosHowToWinATuringAward/MCVoting.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53544
+    "rss_kb": 53544,
+    "wall": 1.871
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 25120,
+    "path": "interp",
+    "wall": 1.326
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 25176,
     "path": "interp"
@@ -442,9 +694,16 @@
    "model": "Prisoners/Prisoners.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52352
+    "rss_kb": 52352,
+    "wall": 0.116
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.061
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -454,9 +713,16 @@
    "model": "Prisoners_Single_Switch/Prisoner.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53540
+    "rss_kb": 53540,
+    "wall": 0.123
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.054
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -466,9 +732,16 @@
    "model": "Prisoners_Single_Switch/PrisonerLightUnknown.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53216
+    "rss_kb": 53216,
+    "wall": 0.109
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.051
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -478,9 +751,16 @@
    "model": "Prisoners_Single_Switch/PrisonerSolo.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53564
+    "rss_kb": 53564,
+    "wall": 0.124
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10752,
+    "path": "interp",
+    "wall": 0.014
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10700,
     "path": "interp"
@@ -490,9 +770,16 @@
    "model": "Prisoners_Single_Switch/PrisonerSoloLightUnknown.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53292
+    "rss_kb": 53292,
+    "wall": 0.094
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10752,
+    "path": "interp",
+    "wall": 0.011
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10700,
     "path": "interp"
@@ -502,9 +789,16 @@
    "model": "ReadersWriters/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53520
+    "rss_kb": 53520,
+    "wall": 1.441
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 27048,
+    "path": "interp",
+    "wall": 0.725
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 26832,
     "path": "interp"
@@ -514,9 +808,16 @@
    "model": "SDP_Verification/SDP_Attack_New_Solution_Spec/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53408
+    "rss_kb": 53408,
+    "wall": 0.281
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 23624,
+    "path": "interp",
+    "wall": 0.274
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 23476,
     "path": "interp"
@@ -526,9 +827,16 @@
    "model": "SDP_Verification/SDP_Attack_Spec/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53424
+    "rss_kb": 53424,
+    "wall": 0.142
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 16896,
+    "path": "interp",
+    "wall": 0.041
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 16844,
     "path": "interp"
@@ -538,9 +846,16 @@
    "model": "SimplifiedFastPaxos/Paxos.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 60220
+    "rss_kb": 60220,
+    "wall": 1.43
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 19524,
+    "path": "interp",
+    "wall": 1.005
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 19676,
     "path": "interp"
@@ -550,9 +865,16 @@
    "model": "SlidingPuzzles/SlidingPuzzles.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53408
+    "rss_kb": 53408,
+    "wall": 2.291
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 32900,
+    "path": "interp",
+    "wall": 1.657
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 32896,
     "path": "interp"
@@ -562,9 +884,16 @@
    "model": "SpanningTree/SpanTree.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53176
+    "rss_kb": 53176,
+    "wall": 0.172
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 17604,
+    "path": "interp",
+    "wall": 0.089
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 18252,
     "path": "interp"
@@ -574,9 +903,16 @@
    "model": "SpanningTree/SpanTreeRandom.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 70116
+    "rss_kb": 70116,
+    "wall": 5.423
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 19012,
+    "path": "interp",
+    "wall": 0.107
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 28492,
     "path": "interp"
@@ -586,9 +922,16 @@
    "model": "SpanningTree/SpanTreeTest4Nodes.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53720
+    "rss_kb": 53720,
+    "wall": 0.317
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 22712,
+    "path": "interp",
+    "wall": 0.389
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 46188,
     "path": "interp"
@@ -598,9 +941,16 @@
    "model": "SpecificationRefinement/abstract.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53368
+    "rss_kb": 53368,
+    "wall": 0.099
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10624,
+    "path": "interp",
+    "wall": 0.019
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10572,
     "path": "interp"
@@ -610,9 +960,16 @@
    "model": "SpecificationRefinement/bad.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53300
+    "rss_kb": 53300,
+    "wall": 0.126
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10752,
+    "path": "interp",
+    "wall": 0.013
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10700,
     "path": "interp"
@@ -622,9 +979,16 @@
    "model": "SpecificationRefinement/good.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53376
+    "rss_kb": 53376,
+    "wall": 0.093
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10880,
+    "path": "interp",
+    "wall": 0.016
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10828,
     "path": "interp"
@@ -634,9 +998,16 @@
    "model": "SpecifyingSystems/AdvancedExamples/MCInnerSequential.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53548
+    "rss_kb": 53548,
+    "wall": 0.358
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1856,
+    "path": null,
+    "wall": 0.004
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1804,
     "path": null
@@ -646,9 +1017,16 @@
    "model": "SpecifyingSystems/AsynchronousInterface/AsynchInterface.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53480
+    "rss_kb": 53480,
+    "wall": 0.103
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.046
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -658,9 +1036,16 @@
    "model": "SpecifyingSystems/AsynchronousInterface/Channel.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53332
+    "rss_kb": 53332,
+    "wall": 0.108
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.045
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -670,9 +1055,16 @@
    "model": "SpecifyingSystems/AsynchronousInterface/PrintValues.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53616
+    "rss_kb": 53616,
+    "wall": 0.096
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10096,
+    "path": "interp",
+    "wall": 0.011
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10048,
     "path": "interp"
@@ -682,9 +1074,16 @@
    "model": "SpecifyingSystems/CachingMemory/MCInternalMemory.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53732
+    "rss_kb": 53732,
+    "wall": 0.169
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 17792,
+    "path": "interp",
+    "wall": 0.059
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 17996,
     "path": "interp"
@@ -694,9 +1093,16 @@
    "model": "SpecifyingSystems/CachingMemory/MCWriteThroughCache.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53352
+    "rss_kb": 53352,
+    "wall": 0.62
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 23424,
+    "path": "interp",
+    "wall": 0.308
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 23372,
     "path": "interp"
@@ -706,9 +1112,16 @@
    "model": "SpecifyingSystems/FIFO/MCInnerFIFO.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53292
+    "rss_kb": 53292,
+    "wall": 0.127
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.074
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -718,9 +1131,16 @@
    "model": "SpecifyingSystems/HourClock/HourClock.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53500
+    "rss_kb": 53500,
+    "wall": 0.097
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.044
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -730,9 +1150,16 @@
    "model": "SpecifyingSystems/HourClock/HourClock2.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53372
+    "rss_kb": 53372,
+    "wall": 0.086
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10752,
+    "path": "interp",
+    "wall": 0.015
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10700,
     "path": "interp"
@@ -742,9 +1169,16 @@
    "model": "SpecifyingSystems/Liveness/LiveHourClock.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53004
+    "rss_kb": 53004,
+    "wall": 0.099
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10492,
+    "path": "interp",
+    "wall": 0.015
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10384,
     "path": "interp"
@@ -754,9 +1188,16 @@
    "model": "SpecifyingSystems/Liveness/MCLiveInternalMemory.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53168
+    "rss_kb": 53168,
+    "wall": 0.273
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 27064,
+    "path": "interp",
+    "wall": 0.213
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 27128,
     "path": "interp"
@@ -766,9 +1207,16 @@
    "model": "SpecifyingSystems/Liveness/MCLiveWriteThroughCache.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53452
+    "rss_kb": 53452,
+    "wall": 1.101
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 29200,
+    "path": "interp",
+    "wall": 0.579
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 29396,
     "path": "interp"
@@ -778,9 +1226,16 @@
    "model": "SpecifyingSystems/RealTime/MCRealTimeHourClock.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53136
+    "rss_kb": 53136,
+    "wall": 0.113
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 12028,
+    "path": "interp",
+    "wall": 0.015
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11920,
     "path": "interp"
@@ -790,9 +1245,16 @@
    "model": "SpecifyingSystems/SimpleMath/SimpleMath.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53592
+    "rss_kb": 53592,
+    "wall": 0.092
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 9904,
+    "path": "interp",
+    "wall": 0.012
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10128,
     "path": "interp"
@@ -802,9 +1264,16 @@
    "model": "SpecifyingSystems/TLC/ABCorrectness.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53540
+    "rss_kb": 53540,
+    "wall": 0.101
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.045
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -814,9 +1283,16 @@
    "model": "SpecifyingSystems/TLC/MCAlternatingBit.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53204
+    "rss_kb": 53204,
+    "wall": 0.105
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1792,
+    "path": null,
+    "wall": 0.005
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1676,
     "path": null
@@ -826,9 +1302,16 @@
    "model": "StaleViewShrink/StaleShrink.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53268
+    "rss_kb": 53268,
+    "wall": 0.306
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 20084,
+    "path": "interp",
+    "wall": 0.208
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 19884,
     "path": "interp"
@@ -838,9 +1321,16 @@
    "model": "StaleViewShrink/StaleShrinkV6Wait2x.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53416
+    "rss_kb": 53416,
+    "wall": 0.615
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 22264,
+    "path": "interp",
+    "wall": 0.442
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 22060,
     "path": "interp"
@@ -850,9 +1340,16 @@
    "model": "StaleViewShrink/StaleShrinkV3Cascade.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53348
+    "rss_kb": 53348,
+    "wall": 0.5
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 21876,
+    "path": "interp",
+    "wall": 0.34
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 21664,
     "path": "interp"
@@ -862,9 +1359,16 @@
    "model": "StaleViewShrink/StaleShrinkV6TooShort.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53296
+    "rss_kb": 53296,
+    "wall": 0.139
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 16512,
+    "path": "interp",
+    "wall": 0.036
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 16460,
     "path": "interp"
@@ -874,9 +1378,16 @@
    "model": "Stones/Stones.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52528
+    "rss_kb": 52528,
+    "wall": 0.174
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10404,
+    "path": "interp",
+    "wall": 0.049
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 29248,
     "path": "interp"
@@ -886,9 +1397,16 @@
    "model": "TLC/TestGraphs.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52128
+    "rss_kb": 52128,
+    "wall": 0.377
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 2304,
+    "path": null,
+    "wall": 0.005
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 2316,
     "path": null
@@ -898,9 +1416,16 @@
    "model": "TeachingConcurrency/Simple.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53136
+    "rss_kb": 53136,
+    "wall": 0.109
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.049
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -910,9 +1435,16 @@
    "model": "TeachingConcurrency/SimpleRegular.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 57728
+    "rss_kb": 57728,
+    "wall": 4.508
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 52348,
+    "path": "compiled",
+    "wall": 1.211
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 52468,
     "path": "compiled"
@@ -922,9 +1454,16 @@
    "model": "TransitiveClosure/TransitiveClosure.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53280
+    "rss_kb": 53280,
+    "wall": 0.657
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 20648,
+    "path": "interp",
+    "wall": 0.45
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 269772,
     "path": "interp"
@@ -934,9 +1473,16 @@
    "model": "TwoPhase/MCTwoPhase.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52684
+    "rss_kb": 52684,
+    "wall": 0.132
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10432,
+    "path": "interp",
+    "wall": 0.016
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10444,
     "path": "interp"
@@ -946,9 +1492,16 @@
    "model": "YoYo/MCYoYoNoPruning.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52532
+    "rss_kb": 52532,
+    "wall": 0.114
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11396,
+    "path": "interp",
+    "wall": 0.03
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11596,
     "path": "interp"
@@ -958,9 +1511,16 @@
    "model": "YoYo/MCYoYoPruning.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52700
+    "rss_kb": 52700,
+    "wall": 0.14
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11908,
+    "path": "interp",
+    "wall": 0.027
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11980,
     "path": "interp"
@@ -970,9 +1530,16 @@
    "model": "YoYo/YoYoAllGraphs.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52560
+    "rss_kb": 52560,
+    "wall": 4.173
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 78980,
+    "path": "interp",
+    "wall": 2.911
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 75724,
     "path": "interp"
@@ -982,9 +1549,16 @@
    "model": "acp/ACP_NB_TLC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52704
+    "rss_kb": 52704,
+    "wall": 0.254
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 22656,
+    "path": "interp",
+    "wall": 0.225
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 24224,
     "path": "interp"
@@ -994,9 +1568,16 @@
    "model": "acp/ACP_NB_WRONG_TLC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52500
+    "rss_kb": 52500,
+    "wall": 0.253
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 21032,
+    "path": "interp",
+    "wall": 0.388
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1006,9 +1587,16 @@
    "model": "acp/ACP_SB_TLC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52940
+    "rss_kb": 52940,
+    "wall": 0.555
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 21064,
+    "path": "interp",
+    "wall": 0.665
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 58832,
     "path": "interp"
@@ -1018,9 +1606,16 @@
    "model": "allocator/AllocatorRefinement.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52600
+    "rss_kb": 52600,
+    "wall": 0.477
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 28804,
+    "path": "interp",
+    "wall": 0.317
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 28868,
     "path": "interp"
@@ -1030,9 +1625,16 @@
    "model": "allocator/SimpleAllocator.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52736
+    "rss_kb": 52736,
+    "wall": 0.154
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13444,
+    "path": "interp",
+    "wall": 0.034
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13516,
     "path": "interp"
@@ -1042,9 +1644,16 @@
    "model": "barriers/Barrier.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52540
+    "rss_kb": 52540,
+    "wall": 0.101
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11136,
+    "path": "interp",
+    "wall": 0.018
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11084,
     "path": "interp"
@@ -1054,9 +1663,16 @@
    "model": "barriers/Barriers.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52296
+    "rss_kb": 52296,
+    "wall": 3.291
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 28504,
+    "path": "interp",
+    "wall": 2.104
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 28564,
     "path": "interp"
@@ -1066,9 +1682,16 @@
    "model": "bcastByz/bcastByzNoBcast.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52288
+    "rss_kb": 52288,
+    "wall": 0.169
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11300,
+    "path": "interp",
+    "wall": 0.027
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11920,
     "path": "interp"
@@ -1078,9 +1701,16 @@
    "model": "btree/kvstore.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52408
+    "rss_kb": 52408,
+    "wall": 0.143
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 16516,
+    "path": "interp",
+    "wall": 0.059
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 16588,
     "path": "interp"
@@ -1090,9 +1720,16 @@
    "model": "byihive/VoucherCancel.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 51876
+    "rss_kb": 51876,
+    "wall": 0.209
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.31
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1102,9 +1739,16 @@
    "model": "byihive/VoucherIssue.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52492
+    "rss_kb": 52492,
+    "wall": 0.38
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 22788,
+    "path": "interp",
+    "wall": 0.272
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 22732,
     "path": "interp"
@@ -1114,9 +1758,16 @@
    "model": "byihive/VoucherLifeCycle.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52784
+    "rss_kb": 52784,
+    "wall": 0.124
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.04
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1126,9 +1777,16 @@
    "model": "byihive/VoucherRedeem.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 51932
+    "rss_kb": 51932,
+    "wall": 0.208
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.293
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1138,9 +1796,16 @@
    "model": "byihive/VoucherTransfer.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52408
+    "rss_kb": 52408,
+    "wall": 0.202
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.286
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1150,9 +1815,16 @@
    "model": "byzpaxos/Consensus.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52864
+    "rss_kb": 52864,
+    "wall": 0.137
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.051
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1162,9 +1834,16 @@
    "model": "byzpaxos/VoteProof.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52716
+    "rss_kb": 52716,
+    "wall": 10.226
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 26732,
+    "path": "interp",
+    "wall": 1.503
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 26488,
     "path": "interp"
@@ -1174,9 +1853,16 @@
    "model": "chang_roberts/MCChangRoberts.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53180
+    "rss_kb": 53180,
+    "wall": 0.129
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11456,
+    "path": "interp",
+    "wall": 0.02
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11536,
     "path": "interp"
@@ -1186,9 +1872,16 @@
    "model": "echo/MCEcho.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52544
+    "rss_kb": 52544,
+    "wall": 0.109
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11136,
+    "path": "interp",
+    "wall": 0.014
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11260,
     "path": "interp"
@@ -1198,9 +1891,16 @@
    "model": "ewd426/TokenRing.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53028
+    "rss_kb": 53028,
+    "wall": 1.19
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 45952,
+    "path": "interp",
+    "wall": 0.761
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 197964,
     "path": "interp"
@@ -1210,9 +1910,16 @@
    "model": "ewd840/EWD840.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52696
+    "rss_kb": 52696,
+    "wall": 0.107
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13048,
+    "path": "interp",
+    "wall": 0.022
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13004,
     "path": "interp"
@@ -1222,9 +1929,16 @@
    "model": "ewd840/EWD840_json.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52524
+    "rss_kb": 52524,
+    "wall": 0.105
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 15032,
+    "path": "interp",
+    "wall": 0.034
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 15156,
     "path": "interp"
@@ -1234,9 +1948,16 @@
    "model": "ewd840/SyncTerminationDetection.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52616
+    "rss_kb": 52616,
+    "wall": 0.116
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11456,
+    "path": "interp",
+    "wall": 0.019
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11408,
     "path": "interp"
@@ -1246,9 +1967,16 @@
    "model": "ewd998/AsyncTerminationDetection.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53088
+    "rss_kb": 53088,
+    "wall": 0.234
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1596,
+    "path": null,
+    "wall": 0.003
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1548,
     "path": null
@@ -1258,9 +1986,16 @@
    "model": "ewd998/EWD998ChanID.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52204
+    "rss_kb": 52204,
+    "wall": 0.148
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1660,
+    "path": null,
+    "wall": 0.005
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1548,
     "path": null
@@ -1270,9 +2005,16 @@
    "model": "ewd998/EWD998ChanTrace.cfg",
    "everystate": {
     "correct": false,
-    "rss_kb": 52556
+    "rss_kb": 52556,
+    "wall": 0.122
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1784,
+    "path": null,
+    "wall": 0.006
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1804,
     "path": null
@@ -1282,9 +2024,16 @@
    "model": "glowingRaccoon/clean.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52868
+    "rss_kb": 52868,
+    "wall": 0.12
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11068,
+    "path": "interp",
+    "wall": 0.013
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10956,
     "path": "interp"
@@ -1294,9 +2043,16 @@
    "model": "glowingRaccoon/product.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53288
+    "rss_kb": 53288,
+    "wall": 0.137
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13372,
+    "path": "interp",
+    "wall": 0.033
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13236,
     "path": "interp"
@@ -1306,9 +2062,16 @@
    "model": "glowingRaccoon/stages.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53336
+    "rss_kb": 53336,
+    "wall": 0.111
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11452,
+    "path": "interp",
+    "wall": 0.02
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11340,
     "path": "interp"
@@ -1318,9 +2081,16 @@
    "model": "locks_auxiliary_vars/Lock.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53276
+    "rss_kb": 53276,
+    "wall": 0.138
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10752,
+    "path": "interp",
+    "wall": 0.015
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10444,
     "path": "interp"
@@ -1330,9 +2100,16 @@
    "model": "locks_auxiliary_vars/LockHS.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53168
+    "rss_kb": 53168,
+    "wall": 0.119
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 11312,
+    "path": "interp",
+    "wall": 0.013
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 11212,
     "path": "interp"
@@ -1342,9 +2119,16 @@
    "model": "locks_auxiliary_vars/Peterson.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53600
+    "rss_kb": 53600,
+    "wall": 0.108
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 11140,
+    "path": "interp",
+    "wall": 0.013
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 11212,
     "path": "interp"
@@ -1354,9 +2138,16 @@
    "model": "nbacc_ray97/nbacc_ray97.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53488
+    "rss_kb": 53488,
+    "wall": 0.246
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 17024,
+    "path": "interp",
+    "wall": 0.132
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 17100,
     "path": "interp"
@@ -1366,9 +2157,16 @@
    "model": "nbacg_guer01/nbacg_guer01.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53676
+    "rss_kb": 53676,
+    "wall": 0.504
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 30008,
+    "path": "interp",
+    "wall": 0.661
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 30040,
     "path": "interp"
@@ -1378,9 +2176,16 @@
    "model": "spanning/MC_spanning.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52936
+    "rss_kb": 52936,
+    "wall": 0.114
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 10752,
+    "path": "interp",
+    "wall": 0.012
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 10700,
     "path": "interp"
@@ -1390,9 +2195,16 @@
    "model": "sums_even/MC_sums_even.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 52708
+    "rss_kb": 52708,
+    "wall": 0.387
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 72128,
+    "path": "interp",
+    "wall": 0.429
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 366096,
     "path": "interp"
@@ -1402,9 +2214,16 @@
    "model": "tcp/MCtcp.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53128
+    "rss_kb": 53128,
+    "wall": 0.212
    },
    "tlz": {
+    "correct": false,
+    "rss_kb": 1704,
+    "path": null,
+    "wall": 0.005
+   },
+   "tlz_before": {
     "correct": false,
     "rss_kb": 1676,
     "path": null
@@ -1414,9 +2233,16 @@
    "model": "tower_of_hanoi/Hanoi.toolbox/Model_1/MC.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53300
+    "rss_kb": 53300,
+    "wall": 0.239
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13836,
+    "path": "interp",
+    "wall": 0.06
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13964,
     "path": "interp"
@@ -1426,9 +2252,16 @@
    "model": "tower_of_hanoi/Hanoi_anim.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53080
+    "rss_kb": 53080,
+    "wall": 0.138
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 13108,
+    "path": "interp",
+    "wall": 0.022
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 13116,
     "path": "interp"
@@ -1438,9 +2271,16 @@
    "model": "transaction_commit/2PCwithBTM.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53036
+    "rss_kb": 53036,
+    "wall": 0.136
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 14340,
+    "path": "interp",
+    "wall": 0.038
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 14412,
     "path": "interp"
@@ -1450,9 +2290,16 @@
    "model": "transaction_commit/TCommit.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53312
+    "rss_kb": 53312,
+    "wall": 0.132
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.054
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
@@ -1462,9 +2309,16 @@
    "model": "transaction_commit/TwoPhase.cfg",
    "everystate": {
     "correct": true,
-    "rss_kb": 53052
+    "rss_kb": 53052,
+    "wall": 0.127
    },
    "tlz": {
+    "correct": true,
+    "rss_kb": 36940,
+    "path": "interp",
+    "wall": 0.06
+   },
+   "tlz_before": {
     "correct": true,
     "rss_kb": 36940,
     "path": "interp"
