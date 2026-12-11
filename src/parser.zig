@@ -86,6 +86,7 @@ pub const Parser = struct {
         var vars: std.ArrayList([]const u8) = .empty;
         var defs: std.ArrayList(*ast.Def) = .empty;
         var assumes: std.ArrayList(ast.Assume) = .empty;
+        var instances: std.ArrayList(ast.Instance) = .empty;
 
         while (true) {
             const t = p.raw();
@@ -108,7 +109,15 @@ pub const Parser = struct {
                     _ = p.advance();
                     try p.assume(&assumes);
                 },
-                .ident => if (std.mem.eql(u8, t.text, "RECURSIVE")) {
+                .ident => if (std.mem.eql(u8, t.text, "LOCAL")) {
+                    _ = p.advance(); // LOCAL D == ..., LOCAL INSTANCE M: visible here all the same
+                } else if (std.mem.eql(u8, t.text, "INSTANCE")) {
+                    try instances.append(p.a, try p.parseInstance(null));
+                } else if (p.rawAt(1).tag == .def_eq and p.rawAt(2).tag == .ident and std.mem.eql(u8, p.rawAt(2).text, "INSTANCE")) {
+                    const iname = p.advance().text;
+                    _ = p.advance();
+                    try instances.append(p.a, try p.parseInstance(iname));
+                } else if (std.mem.eql(u8, t.text, "RECURSIVE")) {
                     try p.skipRecursive();
                 } else if (isProofWord(t.text)) {
                     // theorems and proofs: TLC does not check them, and neither does tlz
@@ -123,6 +132,7 @@ pub const Parser = struct {
         return .{
             .name = name,
             .assumes = try assumes.toOwnedSlice(p.a),
+            .instances = try instances.toOwnedSlice(p.a),
             .extends = try extends.toOwnedSlice(p.a),
             .constants = try consts.toOwnedSlice(p.a),
             .variables = try vars.toOwnedSlice(p.a),
@@ -141,6 +151,25 @@ pub const Parser = struct {
         const e = try p.parseExpr(0);
         const last = p.toks[p.pos - 1];
         try assumes.append(p.a, .{ .node = e, .name = aname, .l1 = first.line, .c1 = first.col, .l2 = last.line, .c2 = last.col + @as(u32, @intCast(last.text.len)) - 1 });
+    }
+
+    /// INSTANCE M [WITH p <- e, ...], the INSTANCE keyword at pos.
+    fn parseInstance(p: *Parser, name: ?[]const u8) Error!ast.Instance {
+        const kw = p.advance();
+        const mod = try p.expect(.ident, "expected a module name after INSTANCE");
+        var substs: std.ArrayList(ast.InstSubst) = .empty;
+        if (p.raw().tag == .ident and std.mem.eql(u8, p.raw().text, "WITH")) {
+            _ = p.advance();
+            while (true) {
+                const param = try p.expect(.ident, "expected a parameter of the instantiated module");
+                const lt = try p.expect(.lt, "expected <-");
+                const mi = try p.expect(.minus, "expected <-");
+                if (mi.line != lt.line or mi.col != lt.col + 1) return p.fail("expected <-");
+                try substs.append(p.a, .{ .param = param.text, .e = try p.parseExpr(0) });
+                if (!p.accept(.comma)) break;
+            }
+        }
+        return .{ .name = name, .module = mod.text, .substs = try substs.toOwnedSlice(p.a), .line = kw.line, .col = kw.col };
     }
 
     /// RECURSIVE F(_, _), G(_): only a forward declaration, and tlz resolves
@@ -437,6 +466,19 @@ pub const Parser = struct {
             },
             .ident => {
                 _ = p.advance();
+                // N!Op (an operator of the instance N): one name
+                var name = t.text;
+                while (p.peekTag() == .bang and p.rawAt(1).tag == .ident) {
+                    _ = p.advance();
+                    name = try std.fmt.allocPrint(p.a, "{s}!{s}", .{ name, p.advance().text });
+                }
+                if (name.len != t.text.len) {
+                    if (p.peekTag() == .lparen) {
+                        const args = try p.parseArgs();
+                        return p.node(t.line, .{ .app = .{ .name = name, .args = args } });
+                    }
+                    return p.node(t.line, .{ .ident = .{ .name = name } });
+                }
                 const is_wf = std.mem.startsWith(u8, t.text, "WF_");
                 const is_sf = std.mem.startsWith(u8, t.text, "SF_");
                 if (is_wf or is_sf) {

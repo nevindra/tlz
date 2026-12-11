@@ -28,7 +28,8 @@ pub const Config = struct {
     unsupported_col: u32 = 0,
 };
 
-pub const Subst = struct { name: []const u8, def: []const u8, line: u32, col: u32 };
+/// module: N <- [M] Def, a substitution for N in module M only.
+pub const Subst = struct { name: []const u8, def: []const u8, line: u32, col: u32, module: ?[]const u8 = null };
 
 /// Where and why a cfg could not be read.
 pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0 };
@@ -119,16 +120,24 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
             .constants => {
                 // N <- Def (the lexer reads <- as < -)
                 if (t.tag == .ident and ts[i + 1].tag == .lt and ts[i + 2].tag == .minus and ts[i + 2].line == ts[i + 1].line and ts[i + 2].col == ts[i + 1].col + 1) {
-                    const dn = ts[i + 3];
+                    var dn = ts[i + 3];
+                    var smod: ?[]const u8 = null;
                     if (dn.tag == .lbrack) {
-                        err.* = "N <- [Module] Def (a substitution in another module) is not supported";
-                        return error.CfgError;
+                        // N <- [M] Def: N of module M; tlz has merged the modules, so
+                        // it is the same N (unless two modules declare one each)
+                        if (ts[i + 4].tag != .ident or ts[i + 5].tag != .rbrack) {
+                            err.* = "expected N <- [Module] Def";
+                            return error.CfgError;
+                        }
+                        smod = ts[i + 4].text;
+                        i += 3;
+                        dn = ts[i + 3];
                     }
                     if (dn.tag != .ident) {
                         err.* = "expected a definition's name after <-";
                         return error.CfgError;
                     }
-                    try c.substs.append(a, .{ .name = word, .def = dn.text, .line = t.line, .col = t.col });
+                    try c.substs.append(a, .{ .name = word, .def = dn.text, .line = t.line, .col = t.col, .module = smod });
                     i += 4;
                     continue;
                 }

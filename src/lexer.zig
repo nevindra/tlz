@@ -233,7 +233,10 @@ pub const Lexer = struct {
             }
             return tok(l, .number, j - l.i, start, line, c0);
         }
-        if (std.ascii.isAlphabetic(c)) {
+        // _x is an identifier, except right after ] or >> ([A]_vars, <<A>>_v)
+        const ident_us = c == '_' and l.i + 1 < s.len and isIdentChar(s[l.i + 1]) and
+            !(l.i > 0 and (s[l.i - 1] == ']' or s[l.i - 1] == '>'));
+        if (std.ascii.isAlphabetic(c) or ident_us) {
             var j = l.i;
             while (j < s.len and isIdentChar(s[j])) j += 1;
             const word = s[l.i..j];

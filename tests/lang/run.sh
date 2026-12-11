@@ -68,4 +68,15 @@ jcheck "the same, hybrid (falls back: Down is recursive)" 'r["status"] == "ok" a
 jcheck "an unbounded CHOOSE is an error, as in TLC" 'r["status"] == "error" and "unbounded CHOOSE" in r["message"] and r["line"] == 7' "$T" -json -interp -config MiscChoose.cfg Misc.tla
 jcheck "a cfg without INIT/NEXT checks only the ASSUMEs" 'r["status"] == "ok" and r["distinct"] == 0 and code == 0' "$T" -json -config MiscAssumeOnly.cfg Misc.tla
 
+# --- INSTANCE: named (N!Op, a refinement checked as a property) and unnamed, WITH, _names
+jcheck "INSTANCE WITH: the refinement holds" 'r["status"] == "ok" and r["distinct"] == 7' "$T" -json -interp -config Impl.cfg Impl.tla
+jcheck "INSTANCE WITH: a step that breaks it" 'r["status"] == "action-property" and r["name"] == "Refines" and code == 13 and r["trace"][-1]["action"] == "Jump"' "$T" -json -interp -config ImplBad.cfg Impl.tla
+jcheck "unnamed INSTANCE, parameters from here, LOCAL" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json -interp -config Uses.cfg Uses.tla
+jcheck "unnamed INSTANCE, compiled" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json -compiled -config Uses.cfg Uses.tla
+
+# --- ENABLED in an invariant (interpreter), N <- [M] Def
+jcheck "ENABLED in an invariant" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json -config MiscEnabled.cfg Misc.tla
+jcheck "ENABLED in an invariant: violated" 'r["status"] == "invariant-init" and r["name"] == "CanGive"' "$T" -json -interp -config MiscEnabledBad.cfg Misc.tla
+jcheck "N <- [Module] Def" 'r["status"] == "ok" and r["distinct"] == 7' "$T" -json -interp -config MCBaseQual.cfg MCBase.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

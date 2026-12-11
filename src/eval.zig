@@ -616,6 +616,34 @@ pub const Ctx = struct {
     /// coverage: the arguments the labelled action operator was called with
     cov_args: []const Value = &.{},
 
+    /// ENABLED A in the current state: A has a step from it (a variable A
+    /// leaves unassigned may take any value).
+    fn enabled(c: *Ctx, n: *const Node, e: *Node, env: Env) Error!bool {
+        if (c.init_mode or c.primed or c.cur.len == 0) return c.fail(n, "ENABLED where there is no current state", .{});
+        const nv = c.p.var_names.len;
+        var sub = Ctx{ .p = c.p, .a = c.a, .cur = c.cur, .level = c.level, .next = try c.a.alloc(?Value, nv) };
+        @memset(sub.next, null);
+        sub.trail = try c.a.alloc(u32, nv + 1);
+        sub.same = try c.a.alloc(bool, nv);
+        @memset(sub.same, false);
+        const Stop = struct {
+            fn emit(_: *anyopaque, _: *Ctx) anyerror!void {
+                return error.ActionEnabled;
+            }
+        };
+        sub.act(e, env, null, .{ .ctx = undefined, .emit = Stop.emit }) catch |err| switch (err) {
+            error.ActionEnabled => return true,
+            error.EvalFailed => {
+                c.err_msg = sub.err_msg;
+                c.err_line = sub.err_line;
+                return error.EvalFailed;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail(n, "ENABLED: {s}", .{@errorName(err)}),
+        };
+        return false;
+    }
+
     pub fn fail(c: *Ctx, n: *const Node, comptime fmt: []const u8, args: anytype) Error {
         c.err_msg = std.fmt.allocPrint(c.a, fmt, args) catch "evaluation failed";
         c.err_line = n.line;
@@ -1076,7 +1104,8 @@ pub const Ctx = struct {
                 defer c.primed = saved;
                 return .{ .boolean = V.eql(before, try c.eval(e, env)) };
             },
-            .box, .diamond, .enabled => return c.fail(n, "temporal operator in an expression", .{}),
+            .enabled => return .{ .boolean = try c.enabled(n, e, env) },
+            .box, .diamond => return c.fail(n, "temporal operator in an expression", .{}),
         }
     }
 

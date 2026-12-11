@@ -7,6 +7,7 @@ const V = @import("value.zig");
 const check = @import("check.zig");
 const compile = @import("compile.zig");
 const L = @import("liveness.zig");
+const modules = @import("modules.zig");
 const rt = @import("rt.zig");
 const conform = @import("conform.zig");
 const hint = @import("hint.zig");
@@ -337,7 +338,7 @@ fn isWordChar(ch: u8) bool {
 }
 
 /// Words of TLA+ that tlz does not parse yet (a parse error near one is "unsupported").
-const unsupported_words = [_][]const u8{ "INSTANCE", "LOCAL", "LAMBDA" };
+const unsupported_words = [_][]const u8{"LAMBDA"};
 
 fn parseUnsupported(near: []const u8) bool {
     for (unsupported_words) |w| if (std.mem.eql(u8, near, w)) return true;
@@ -453,73 +454,44 @@ fn exists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+/// Op <- Def in a cfg: the definition Op becomes Def (Def(params) for an operator).
+fn overrideDef(a: std.mem.Allocator, d: *ast.Def, def: []const u8) !void {
+    if (d.params.len == 0) d.body = try identNode(a, def) else {
+        const args = try a.alloc(*ast.Node, d.params.len);
+        for (args, d.params) |*x, pn| x.* = try identNode(a, pn);
+        const n = try a.create(ast.Node);
+        n.* = .{ .line = d.line, .data = .{ .app = .{ .name = def, .args = args } } };
+        d.body = n;
+    }
+    d.fn_binds = null;
+}
+
 fn indexOfName(xs: []const []const u8, name: []const u8) ?usize {
     for (xs, 0..) |x, i| if (std.mem.eql(u8, x, name)) return i;
     return null;
 }
 
-/// Standard modules, built into tlz: never read from a file.
-const builtin_modules = [_][]const u8{ "Naturals", "Integers", "Sequences", "FiniteSets", "TLC", "Reals", "Bags", "TLCExt", "Randomization" };
-
-/// The modules the spec EXTENDS that are files next to it (A.tla for EXTENDS
-/// A), and the ones they extend, are merged into the spec, theirs first (as
-/// TLC orders the variables). Their lines are numbered from k * line_stride.
-fn loadExtends(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, m: *ast.Module, files: *std.ArrayList(ast.SrcFile)) !u8 {
-    const Loader = struct {
-        a: std.mem.Allocator,
-        io: std.Io,
-        rep: Rep,
-        dir: ?[]const u8,
-        files: *std.ArrayList(ast.SrcFile),
-        seen: std.ArrayList([]const u8) = .empty,
-        order: std.ArrayList(ast.Module) = .empty,
-
-        fn visit(l: *@This(), names: []const []const u8) !u8 {
-            for (names) |name| {
-                if (indexOfName(&builtin_modules, name) != null or indexOfName(l.seen.items, name) != null) continue;
-                try l.seen.append(l.a, name);
-                const fname = try std.fmt.allocPrint(l.a, "{s}.tla", .{name});
-                const path = if (l.dir) |d| try std.fs.path.join(l.a, &.{ d, fname }) else fname;
-                const src = std.Io.Dir.cwd().readFileAlloc(l.io, path, l.a, .limited(1 << 26)) catch continue;
-                const k: u32 = @intCast(l.files.items.len);
-                try l.files.append(l.a, .{ .path = path, .module = name, .src = src });
-                var diag: parser.Diag = .{};
-                const mod = parser.parseAt(l.a, src, k * ast.line_stride, &diag) catch {
-                    const from = if (diag.line > 1) diag.line - 1 else 1;
-                    for (unsupported_words) |w| if (findWord(src, w, from)) |pos| if (pos.line <= diag.line) {
-                        return l.rep.failAt("unsupported", 150, .{ .file = path, .line = pos.line, .col = pos.col, .hint = unsupportedHint(w) }, "{s}:{d}:{d}: {s} is not supported yet", .{ path, pos.line, pos.col, w });
-                    };
-                    return l.rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = path, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ path, diag.line, diag.col, diag.msg, diag.near });
-                };
-                const code = try l.visit(mod.extends);
-                if (code != 0) return code;
-                try l.order.append(l.a, mod);
-            }
-            return 0;
-        }
+/// The modules the spec EXTENDS and INSTANCEs (files next to it), merged into
+/// it; see modules.zig. 0, or the exit code of the reported failure.
+fn loadModules(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, m: *ast.Module, files: *std.ArrayList(ast.SrcFile)) !u8 {
+    var l = modules.Loader{ .a = a, .io = io, .dir = std.fs.path.dirname(spath), .files = files };
+    l.flatten(m) catch |e| switch (e) {
+        error.ParseFailed => {
+            const path = l.parse_path;
+            const src = l.parse_src;
+            const diag = l.parse_diag;
+            const from = if (diag.line > 1) diag.line - 1 else 1;
+            for (unsupported_words) |w| if (findWord(src, w, from)) |pos| if (pos.line <= diag.line) {
+                return rep.failAt("unsupported", 150, .{ .file = path, .line = pos.line, .col = pos.col, .hint = unsupportedHint(w) }, "{s}:{d}:{d}: {s} is not supported yet", .{ path, pos.line, pos.col, w });
+            };
+            return rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = path, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ path, diag.line, diag.col, diag.msg, diag.near });
+        },
+        error.Failed => {
+            const f = l.failure;
+            return rep.failAt(f.kind, 150, .{ .file = f.file, .line = f.line, .col = f.col, .hint = f.hint }, "{s}:{d}: {s}", .{ f.file, f.line, f.msg });
+        },
+        else => |x| return x,
     };
-    var l = Loader{ .a = a, .io = io, .rep = rep, .dir = std.fs.path.dirname(spath), .files = files };
-    try l.seen.append(a, m.name);
-    const code = try l.visit(m.extends);
-    if (code != 0 or l.order.items.len == 0) return code;
-    var consts: std.ArrayList([]const u8) = .empty;
-    var vars: std.ArrayList([]const u8) = .empty;
-    var defs: std.ArrayList(*ast.Def) = .empty;
-    var assumes: std.ArrayList(ast.Assume) = .empty;
-    for (l.order.items) |x| {
-        try consts.appendSlice(a, x.constants);
-        try vars.appendSlice(a, x.variables);
-        try defs.appendSlice(a, x.defs);
-        try assumes.appendSlice(a, x.assumes);
-    }
-    try consts.appendSlice(a, m.constants);
-    try vars.appendSlice(a, m.variables);
-    try defs.appendSlice(a, m.defs);
-    try assumes.appendSlice(a, m.assumes);
-    m.constants = consts.items;
-    m.variables = vars.items;
-    m.defs = defs.items;
-    m.assumes = assumes.items;
     return 0;
 }
 
@@ -583,7 +555,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     {
         var files: std.ArrayList(ast.SrcFile) = .empty;
         try files.append(a, .{ .path = spath, .module = module.name, .src = src });
-        const code = try loadExtends(a, io, rep, spath, &module_m, &files);
+        const code = try loadModules(a, io, rep, spath, &module_m, &files);
         ast.files = files.items;
         if (code != 0) return code;
     }
@@ -605,6 +577,19 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             break :blk hint.didYouMean(a, sb.def, names.items);
         } }, "{s}: {s} <- {s}: {s} is not defined in the specification", .{ cpath, sb.name, sb.def, sb.def });
         const target = try identNode(a, sb.def);
+        // N <- [M] Def: the definition N of module M, which tlz has merged into
+        // the spec (EXTENDS: N from M's file) or copied (N2 == INSTANCE M: N2!N)
+        if (sb.module) |mn| if (!std.mem.eql(u8, mn, module_m.name)) {
+            const suffix = try std.fmt.allocPrint(a, "!{s}", .{sb.name});
+            var hit = false;
+            for (module_m.defs) |d| {
+                const from_m = std.mem.eql(u8, d.name, sb.name) and if (ast.fileOf(d.line)) |f| std.mem.eql(u8, f.module, mn) else false;
+                if (!from_m and !std.mem.endsWith(u8, d.name, suffix)) continue;
+                try overrideDef(a, d, sb.def);
+                hit = true;
+            }
+            if (hit) continue;
+        };
         if (indexOfName(module_m.constants, sb.name)) |ci| {
             var cs: std.ArrayList([]const u8) = .empty;
             try cs.appendSlice(a, module_m.constants[0..ci]);
@@ -617,15 +602,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             try ds.append(a, d);
             module_m.defs = try ds.toOwnedSlice(a);
         } else if (module_m.findDef(sb.name)) |d| {
-            // an operator with parameters becomes Def(params)
-            if (d.params.len == 0) d.body = target else {
-                const args = try a.alloc(*ast.Node, d.params.len);
-                for (args, d.params) |*x, pn| x.* = try identNode(a, pn);
-                const n = try a.create(ast.Node);
-                n.* = .{ .line = d.line, .data = .{ .app = .{ .name = sb.def, .args = args } } };
-                d.body = n;
-            }
-            d.fn_binds = null;
+            try overrideDef(a, d, sb.def);
         } else if (E.isBuiltin(sb.name)) {
             // a standard operator (Nat <- MCNat, Seq <- MCSeq): a definition of
             // that name, with the parameters of the one it stands for, hides it
@@ -952,7 +929,8 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
         .ok => try w.writeAll("\"ok\""),
         .invariant => try w.writeAll(if (trace != null and trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
         .deadlock => try w.writeAll("\"deadlock\""),
-        .property => try w.writeAll("\"liveness\""),
+        // [][A]_v broken by a step: as TLC and everystate call it
+        .property => try w.writeAll(if (res.prop_kind == .action_box) "\"action-property\"" else "\"liveness\""),
         .eval_error => try w.writeAll("\"error\""),
         .budget, .bound => try w.writeAll("\"incomplete\""),
     }

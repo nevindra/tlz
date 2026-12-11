@@ -19,4 +19,6 @@ Inv == /\ Lab:: owner \in Procs \cup {NoProc}
               Down(n) == IF n = 0 THEN 0 ELSE Down(n - 1)
           IN Down(x) = 0
 Released == owner # NoProc ~> owner = NoProc
+AlwaysMoves == ENABLED Next
+CanGive == ENABLED Give
 ====

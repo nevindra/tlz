@@ -105,7 +105,7 @@ pub const Compiler = struct {
     }
 
     fn statePred(c: *Compiler, n: *Node, env: E.Env) CompileError!u32 {
-        if (!try isStatePred(c.p.a, n)) return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, n.line });
+        if (!try isStatePred(c.p.a, n)) return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) });
         return c.predIndex(n, env);
     }
 
@@ -124,7 +124,7 @@ pub const Compiler = struct {
         switch (n.data) {
             .conj => |xs| for (xs) |x| try c.prop(x, env),
             .ident, .app => {
-                const r = opRef(n) orelse return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, n.line });
+                const r = opRef(n) orelse return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) });
                 const e2 = try c.callEnv(r.d, r.args, env, n.line);
                 try c.prop(r.d.body, e2);
             },
@@ -136,7 +136,7 @@ pub const Compiler = struct {
             },
             .binop => |x| switch (x.op) {
                 .leadsto => try c.addProp(.{ .name = c.name, .kind = .leadsto, .p = try c.statePred(x.l, env), .q = try c.statePred(x.r, env) }),
-                else => return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, n.line }),
+                else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
             },
             .unop => |u| switch (u.op) {
                 .box => try c.box(n, u.e, env),
@@ -144,12 +144,12 @@ pub const Compiler = struct {
                     .unop => |ub| if (ub.op == .box)
                         try c.addProp(.{ .name = c.name, .kind = .eventually_always, .p = try c.statePred(ub.e, env) })
                     else
-                        return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, n.line }),
+                        return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
                     else => try c.addProp(.{ .name = c.name, .kind = .eventually, .q = try c.statePred(u.e, env) }),
                 },
-                else => return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, n.line }),
+                else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
             },
-            else => return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, n.line }),
+            else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) }),
         }
     }
 
@@ -163,12 +163,12 @@ pub const Compiler = struct {
             .unop => |u| if (u.op == .diamond)
                 try c.addProp(.{ .name = c.name, .kind = .inf_often, .q = try c.statePred(u.e, env) })
             else
-                return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, whole.line }),
+                return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(whole.line), ast.localLine(whole.line) }),
             .binop => |b| if (b.op == .implies and b.r.data == .unop and b.r.data.unop.op == .diamond)
                 try c.addProp(.{ .name = c.name, .kind = .leadsto, .p = try c.statePred(b.l, env), .q = try c.statePred(b.r.data.unop.e, env) })
             else
-                return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, whole.line }),
-            else => return c.fail("{s}: unsupported temporal formula at line {d}", .{ c.name, whole.line }),
+                return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(whole.line), ast.localLine(whole.line) }),
+            else => return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(whole.line), ast.localLine(whole.line) }),
         }
     }
 
@@ -339,4 +339,10 @@ pub fn isStatePred(a: std.mem.Allocator, n: *Node) !bool {
 
 fn hasFairness(a: std.mem.Allocator, n: *Node) !bool {
     return scan(a, n, .fairness);
+}
+
+/// "File.tla " for a line in a module the spec extends or instantiates.
+fn fileNote(line: u32) []const u8 {
+    const f = ast.fileOf(line) orelse return "";
+    return std.fmt.allocPrint(std.heap.page_allocator, "{s} ", .{f.path}) catch "";
 }

@@ -149,9 +149,21 @@ pub const Assume = struct {
     c2: u32,
 };
 
+/// INSTANCE M WITH p <- e, ... (named: N == INSTANCE M ...; its definitions are N!D).
+pub const Instance = struct {
+    name: ?[]const u8,
+    module: []const u8,
+    substs: []const InstSubst,
+    line: u32,
+    col: u32,
+};
+
+pub const InstSubst = struct { param: []const u8, e: *Node };
+
 pub const Module = struct {
     name: []const u8,
     assumes: []const Assume = &.{},
+    instances: []const Instance = &.{},
     extends: []const []const u8,
     constants: []const []const u8,
     variables: []const []const u8,

@@ -95,10 +95,10 @@ workers: tlz 4, everystate 1 (single runs, not medians).
 | MCBakery | 655,200 | 4 / 1* | **2.6 s** | 12.9 s | 5.0×* |
 | MCLamportMutex | 724,274 | 4 / 1* | **1.3 s** | 18.1 s | 13.5×* |
 
-Coverage is the gap: of the 122 tlaplus/Examples models everystate counts, tlz runs 51 to the
-expected result (everystate: 119). The rest stop with an error that says why, mostly `INSTANCE`
-(25), operators passed as arguments, `LAMBDA`, CommunityModules operators and some temporal
-formulas; none gives a wrong verdict or state count. The running scoreboard, with what is still missing and where
+Coverage is the gap: of the 122 tlaplus/Examples models everystate counts, tlz runs 69 to the
+expected result (everystate: 119). The rest stop with an error that says why, mostly temporal
+formulas (fairness inside a property), operators passed as arguments, CommunityModules,
+`SYMMETRY` and `LAMBDA`; none gives a wrong verdict or state count. The running scoreboard, with what is still missing and where
 everystate is still faster, is [benchmarks/everystate/RESULTS.md](benchmarks/everystate/RESULTS.md).
 
 ## How it works
@@ -175,12 +175,12 @@ These are the same as TLC's, plus 98 and 99 for runs that stopped early.
 
 | | |
 |---|---|
-| **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records (also records with different fields in one set, compiled too), functions and EXCEPT, `\X`, sequences and `\o`, user-defined infix operators (`a \prec b == ...`), recursive operators and functions (`RECURSIVE` declarations are accepted), `^`, labels (`P0:: e`), `WF_<<x, y>>(A)`, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `TLCGet("level")`), and of your own modules (`EXTENDS Spec` reads `Spec.tla` next to the spec). `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does |
+| **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records (also records with different fields in one set, compiled too), functions and EXCEPT, `\X`, sequences and `\o`, user-defined infix operators (`a \prec b == ...`), recursive operators and functions (`RECURSIVE` declarations are accepted), `^`, labels (`P0:: e`), `WF_<<x, y>>(A)`, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `TLCGet("level")`), and of your own modules (`EXTENDS Spec` reads `Spec.tla` next to the spec); `INSTANCE` of your own modules, named (`N == INSTANCE M WITH p <- e`, then `N!Op`) or not, `LOCAL`; `ENABLED` in invariants (interpreter). `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does |
 | **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values; `Def = value` gives a definition a value, as `Faded = Faded` for `Faded == CHOOSE c : c \notin Color`; and `N <- Def` substitutions, also for operators with parameters and for `Nat` or `Seq`), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`; `ASSUME` / `AXIOM` in the spec (a cfg without `INIT`/`NEXT` checks only them) |
 | **Semantics** | TLC's rules for splitting an action into branches, so that the generated count matches: `\/` and `\E` branch, `IF` and `CASE` pick one branch, and `P => Q` inside an action branches on `P`. A definition may be used before it is defined. |
 | **Temporal** | `[]P`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`, with `WF_v` and `SF_v` fairness |
 | **Simulation** | `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES) |
-| **Not yet** | `SYMMETRY`, `VIEW`, `INSTANCE`, `LAMBDA`, operators as arguments (`F(<, S)`), CommunityModules (`FiniteSetsExt`, `Functions`, ...), `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
+| **Not yet** | `SYMMETRY`, `VIEW`, `LAMBDA`, `WF`/`SF` inside a property, operators as arguments (`F(<, S)`), CommunityModules (`FiniteSetsExt`, `Functions`, ...), `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
 
 ## Conformance checking
 
@@ -247,7 +247,8 @@ log conforms and a note says so. Invariants are not checked on states reached by
 - [x] Liveness in the compiled path
 - [x] Agent-first interface: structured traces, bounded runs, located errors with hints, `tlz eval`, simulation, `tlz mcp`
 - [ ] `[][A]_v` action properties in the compiled path (the compiler refuses them and the interpreter checks them)
-- [ ] `INSTANCE`, `LAMBDA` and operators as arguments (what most of the tlaplus/Examples models tlz cannot run yet need)
+- [x] `INSTANCE` (named and unnamed, `WITH`, `N!Op`), with refinement checked as an action property
+- [ ] `WF`/`SF` inside properties, `LAMBDA` and operators as arguments (what most of the tlaplus/Examples models tlz cannot run yet need)
 - [ ] `SYMMETRY` and `VIEW`
 - [ ] Distributed checking across machines
 
