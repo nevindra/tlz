@@ -249,6 +249,16 @@ pub fn setUnion(a: std.mem.Allocator, x: []const Value, y: []const Value) ![]con
 
 pub fn setMinus(a: std.mem.Allocator, x: []const Value, y: []const Value) ![]const Value {
     if (y.len == 0 or x.len == 0) return x;
+    if (y.len == 1) {
+        // S \ {e}: a slice of S when e is absent, first or last
+        const i = indexOf(x, y[0]) orelse return x;
+        if (i == 0) return x[1..];
+        if (i == x.len - 1) return x[0..i];
+        const out = try a.alloc(Value, x.len - 1);
+        @memcpy(out[0..i], x[0..i]);
+        @memcpy(out[i..], x[i + 1 ..]);
+        return out;
+    }
     const out = try a.alloc(Value, x.len);
     var k: usize = 0;
     for (x) |v| if (!member(y, v)) {

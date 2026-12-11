@@ -123,4 +123,6 @@ jcheck "P10 under SpecW: liveness" 'r["status"] == "liveness" and r["distinct"] 
 # --- LET values kept per instance, except those reading the next state
 jcheck "LET memo follows each branch when it reads x'" 'r["status"] == "ok" and r["distinct"] == 3 and r["generated"] == 10' "$T" -json -interp Memo.tla
 
+jcheck "per-state memo: definitions, calls, recursive functions; primed ones evaluated anew" 'r["status"] == "deadlock" and r["distinct"] == 4' "$T" -json -interp Memo2.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

@@ -655,6 +655,21 @@ fn lookup(env: Env, i: u32) *Frame {
     return f;
 }
 
+const CallMemo = struct { d: *ast.Def, env: Env = null, args: [max_memo_args]Value, v: Value };
+const max_memo_args = 4;
+
+/// An argument cheap enough to hash and compare on every call: a scalar or a
+/// short tuple of scalars.
+fn smallArg(v: Value) bool {
+    return switch (v) {
+        .boolean, .int, .str, .model => true,
+        .seq => |xs| xs.len <= 4 and for (xs) |x| {
+            if (x != .boolean and x != .int and x != .str and x != .model) break false;
+        } else true,
+        else => false,
+    };
+}
+
 pub const Ctx = struct {
     p: *const Program,
     a: std.mem.Allocator, // scratch: reset by the caller between states
@@ -689,6 +704,11 @@ pub const Ctx = struct {
     /// past precompute_max elements is left to be built (or only tested for
     /// membership, as SUBSET usually is) when the search needs it
     precompute: bool = false,
+    /// definitions without parameters already evaluated in this state (a Ctx
+    /// belongs to one state); only those that read nothing of the next state
+    memo: std.AutoHashMapUnmanaged(*ast.Def, Value) = .empty,
+    /// the same for calls Op(a, b) with small arguments, by a hash of the call
+    call_memo: std.AutoHashMapUnmanaged(u64, CallMemo) = .empty,
 
     /// ENABLED A in the current state: A has a step from it (a variable A
     /// leaves unassigned may take any value).
@@ -763,6 +783,34 @@ pub const Ctx = struct {
         return c.cur[i];
     }
 
+    /// Op(args) for a top-level Op: kept for this state when every argument
+    /// is small and the call read nothing of the next state.
+    fn callMemo(c: *Ctx, n: *Node, d: *ast.Def, args: []*Node, env: Env) Error!Value {
+        if (c.primed or d.cached != null or args.len == 0 or args.len > max_memo_args or args.len != d.params.len or d.higherOrder())
+            return c.callOp(n, d, null, args, env);
+        for (args) |arg| switch (arg.data) {
+            .lambda => return c.callOp(n, d, null, args, env),
+            .ident => |x| if (x.ref == .local and lookup(env, x.ref.local).b == .expr) return c.callOp(n, d, null, args, env),
+            else => {},
+        };
+        var vals: [max_memo_args]Value = undefined;
+        var small = true;
+        var h: u64 = @intFromPtr(d);
+        for (args, 0..) |arg, i| {
+            vals[i] = try c.eval(arg, env);
+            if (small and smallArg(vals[i])) h = V.hash(h, vals[i]) else small = false;
+        }
+        if (small) if (c.call_memo.get(h)) |m| if (m.d == d and for (0..args.len) |i| {
+            if (!V.eql(m.args[i], vals[i])) break false;
+        } else true) return m.v;
+        var e: Env = null;
+        for (0..args.len) |i| e = try c.push(e, .{ .val = vals[i] });
+        const before = c.next_reads;
+        const v = if (d.fn_binds) |bs| try c.buildFunc(bs, d.body, e) else try c.eval(d.body, e);
+        if (small and c.next_reads == before) try c.call_memo.put(c.a, h, .{ .d = d, .args = vals, .v = v });
+        return v;
+    }
+
     fn callOp(c: *Ctx, n: *Node, d: *ast.Def, closure_env: Env, args: []*Node, env: Env) Error!Value {
         if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
         if (args.len != d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
@@ -826,7 +874,14 @@ pub const Ctx = struct {
             .ident => |x| switch (x.ref) {
                 .variable => |i| return c.readVar(n, i),
                 .constant => |i| return c.p.consts[i],
-                .op => |d| return c.callOp(n, d, null, &.{}, env),
+                .op => |d| {
+                    if (d.cached != null or d.params.len != 0 or c.primed) return c.callOp(n, d, null, &.{}, env);
+                    if (c.memo.get(d)) |v| return v;
+                    const before = c.next_reads;
+                    const v = try c.callOp(n, d, null, &.{}, env);
+                    if (c.next_reads == before) try c.memo.put(c.a, d, v);
+                    return v;
+                },
                 .local => |i| {
                     const f = lookup(env, i);
                     return switch (f.b) {
@@ -851,7 +906,7 @@ pub const Ctx = struct {
                 .unresolved => unreachable,
             },
             .app => |x| switch (x.ref) {
-                .op => |d| return c.callOp(n, d, null, x.args, env),
+                .op => |d| return c.callMemo(n, d, x.args, env),
                 .local => |i| {
                     const f = lookup(env, i);
                     if (f.b != .op) return c.fail(n, "'{s}' is not an operator", .{x.name});
@@ -904,6 +959,10 @@ pub const Ctx = struct {
                 return .{ .boolean = !is_e };
             },
             .choose => |x| {
+                if (x.body.data == .boolean and x.body.data.boolean) {
+                    const s = try c.evalSet(x.set, env);
+                    if (s.len > 0) return s[0];
+                }
                 for (try c.evalSet(x.set, env)) |v| {
                     if (try c.evalBool(x.body, try c.push(env, .{ .val = v }))) return v;
                 }
@@ -1014,10 +1073,10 @@ pub const Ctx = struct {
                     if (c.precompute and total > precompute_max) return c.fail(n, "not precomputed: {d}+ functions", .{total});
                     if (total > 1_000_000) return c.fail(n, "function set too large to enumerate", .{});
                 }
-                var out: std.ArrayList(Value) = .empty;
+                if (rng.len == 0 and dom.len > 0) return Value.empty_set;
+                var out = try std.ArrayList(Value).initCapacity(c.a, total);
                 const idx = try c.a.alloc(usize, dom.len);
                 @memset(idx, 0);
-                if (rng.len == 0 and dom.len > 0) return Value.empty_set;
                 const did = V.shapes.intern(dom);
                 const dkeys = if (did != 0) V.shapes.get(did).keys else dom;
                 const as_seq = isOneToN(dom); // [1..n -> R]: sequences
@@ -1031,13 +1090,15 @@ pub const Ctx = struct {
                         f.* = .{ .keys = dkeys, .vals = vs, .shape = did };
                         try out.append(c.a, .{ .func = f });
                     }
-                    var j: usize = 0;
-                    while (j < dom.len) : (j += 1) {
+                    // the last argument varies fastest: the functions come
+                    // out in order (sorted keys, then values), no sort needed
+                    var j = dom.len;
+                    while (j > 0) {
+                        j -= 1;
                         idx[j] += 1;
                         if (idx[j] < rng.len) break;
                         idx[j] = 0;
-                    }
-                    if (j == dom.len) break;
+                    } else break;
                 }
                 return .{ .set = V.normalize(out.items) };
             },
@@ -1056,7 +1117,21 @@ pub const Ctx = struct {
                     if (fd) |r| {
                         var e = r.env;
                         if (x.args.len == 1 and countNames(r.d.fn_binds.?) == 1) {
-                            e = try c.push(e, .{ .val = try c.eval(x.args[0], env) });
+                            const a = try c.eval(x.args[0], env);
+                            // f[a] kept for this state: a recursive definition
+                            // such as f[n] == .. f[n-1] .. f[n-1] .. would
+                            // otherwise take exponential time
+                            if (c.primed or !smallArg(a)) return c.eval(r.d.body, try c.push(e, .{ .val = a }));
+                            const h = V.hash(@intFromPtr(r.d) +% @intFromPtr(r.env), a);
+                            if (c.call_memo.get(h)) |m| if (m.d == r.d and m.env == r.env and V.eql(m.args[0], a)) return m.v;
+                            const before = c.next_reads;
+                            const v = try c.eval(r.d.body, try c.push(e, .{ .val = a }));
+                            if (c.next_reads == before) {
+                                var args: [max_memo_args]Value = undefined;
+                                args[0] = a;
+                                try c.call_memo.put(c.a, h, .{ .d = r.d, .env = r.env, .args = args, .v = v });
+                            }
+                            return v;
                         } else {
                             for (x.args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
                         }
@@ -1500,6 +1575,7 @@ pub const Ctx = struct {
             },
             .nat, .int, .seq_set => return c.fail(n, "infinite set used as a value", .{}),
             .print => {
+                c.next_reads +%= 1; // a side effect: never memoized
                 const out = try c.eval(args[0], env);
                 const v = try c.eval(args[1], env);
                 const s = try c.render(out, null);
@@ -1508,6 +1584,7 @@ pub const Ctx = struct {
                 return v;
             },
             .print_t => {
+                c.next_reads +%= 1;
                 const s = try c.render(try c.eval(args[0], env), null);
                 std.debug.print("{s}\n", .{s});
                 return .{ .boolean = true };
@@ -1531,6 +1608,7 @@ pub const Ctx = struct {
                 const v = try c.eval(args[0], env);
                 if (v == .int) {
                     // a register TLCSet(i, v) wrote
+                    c.next_reads +%= 1;
                     regs_lock.lock();
                     defer regs_lock.unlock();
                     if (v.int >= 0 and v.int < regs.len) if (regs[@intCast(v.int)]) |r| return r;
@@ -1569,6 +1647,7 @@ pub const Ctx = struct {
                 return s[random_gen.random().uintLessThan(usize, s.len)];
             },
             .tlc_set => {
+                c.next_reads +%= 1;
                 const i = try c.evalInt(args[0], env);
                 const v = try c.eval(args[1], env);
                 if (i < 0 or i >= regs.len) return c.fail(n, "TLCSet({d}, ...): tlz has registers 0 to {d}", .{ i, regs.len - 1 });

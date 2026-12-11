@@ -863,6 +863,8 @@ const Emitted = struct { code: []const u8, blob: []const u8 };
 /// Why the compiler cannot take a prepared spec although it parses it (the
 /// checks it does not do itself), or null.
 fn notCompilable(pr: *const Prep) ?[]const u8 {
+    // no INIT or NEXT: only the ASSUMEs, already evaluated
+    if (pr.p.init.data == .boolean and !pr.p.init.data.boolean) return "nothing to search";
     if (pr.p.view != null or pr.p.sym.len > 0) return "VIEW and SYMMETRY are not supported by the compiler yet";
     for (pr.live.fair) |f| if (!f.cond) return "WF/SF inside a property is checked by the interpreter only";
     if (pr.live.auts.len > 0 or pr.live.atoms.len > 0) return "this temporal property is checked by the interpreter only";
