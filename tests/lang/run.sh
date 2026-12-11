@@ -127,4 +127,6 @@ jcheck "per-state memo: definitions, calls, recursive functions; primed ones eva
 
 jcheck "a constant too big to precompute is computed once, when needed" 'r["status"] == "ok" and r["distinct"] == 4' "$T" -json -interp Deferred.tla
 
+jcheck "a LET value read unprimed, then primed (and in UNCHANGED), is evaluated in the next state" 'r["status"] == "deadlock" and r["distinct"] == 4' "$T" -json -interp MemoPrime.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

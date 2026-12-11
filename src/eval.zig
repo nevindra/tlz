@@ -911,6 +911,8 @@ pub const Ctx = struct {
                         .val => |v| v,
                         .op => |o| blk: {
                             // a LET definition is one value per instance of the LET
+                            // (its value in the current state: primed, it is evaluated anew)
+                            if (c.primed) break :blk try c.callOp(n, o.def, o.env, &.{}, env);
                             if (f.memo) |v| break :blk v;
                             const before = c.next_reads;
                             const v = try c.callOp(n, o.def, o.env, &.{}, env);
