@@ -11,7 +11,7 @@ const std = @import("std");
 const G = @import("graph.zig");
 
 /// The tlz version, and the version of the JSON result format (`schema`).
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 pub const schema = 2;
 
 pub const Str = enum(u32) { _ };
