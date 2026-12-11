@@ -80,6 +80,8 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "TLCGet", .tlc_get },
     .{ "Permutations", .permutations },
     .{ "SortSeq", .sort_seq },
+    .{ "SelectSeq", .select_seq },
+    .{ ast.unbounded_set, .unbounded },
     .{ "\\o", .concat },
     .{ "\\circ", .concat },
     .{ "CHOOSE x : x \\notin", .none_of },
@@ -271,6 +273,7 @@ pub const Resolver = struct {
                 try r.node(x.a);
                 try r.node(x.sub);
             },
+            .lambda => |d| try r.def(d),
         }
     }
 };
@@ -355,6 +358,7 @@ pub fn readsState(n: *const Node) bool {
             break :blk false;
         },
         .action_sq, .action_angle, .fairness => true,
+        .lambda => |d| readsState(d.body),
     };
 }
 
@@ -413,6 +417,7 @@ pub fn closed(n: *const Node, inner: u32) bool {
             break :blk true;
         },
         .action_sq, .action_angle, .fairness => false,
+        .lambda => |d| closed(d.body, inner + @as(u32, @intCast(d.params.len))),
     };
 }
 
@@ -540,6 +545,7 @@ fn forChildren(p: *Program, n: *Node) void {
         },
         .action_sq, .action_angle => |x| fold(p, x.a),
         .fairness => |x| fold(p, x.a),
+        .lambda => |d| fold(p, d.body),
     }
 }
 
@@ -578,7 +584,31 @@ fn defReadsState(d: *ast.Def) bool {
 pub const Binding = union(enum) {
     val: Value,
     op: struct { def: *ast.Def, env: Env },
+    /// an argument evaluated where it is used (call by name, as TLC does), for
+    /// an action operator given x' (or, in Init, a variable) before it is assigned
+    expr: struct { n: *Node, env: Env },
 };
+
+/// Contains a prime (x' or an action of its own).
+pub fn hasPrime(n: *const Node) bool {
+    return switch (n.data) {
+        .num, .str, .boolean, .boolean_set, .at, .ident => false,
+        .prime, .action_sq, .action_angle, .fairness => true,
+        .unop => |x| x.op == .unchanged or hasPrime(x.e),
+        .binop => |x| hasPrime(x.l) or hasPrime(x.r),
+        .app => |x| for (x.args) |e| {
+            if (hasPrime(e)) break true;
+        } else false,
+        .tuple, .set_enum, .conj, .disj => |xs| for (xs) |e| {
+            if (hasPrime(e)) break true;
+        } else false,
+        .dot => |x| hasPrime(x.e),
+        .apply => |x| hasPrime(x.f) or for (x.args) |e| {
+            if (hasPrime(e)) break true;
+        } else false,
+        else => true, // conservative: evaluated where used
+    };
+}
 pub const Frame = struct { b: Binding, next: Env };
 pub const Env = ?*Frame;
 
@@ -689,9 +719,49 @@ pub const Ctx = struct {
         if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
         if (args.len != d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
         var e = closure_env;
-        for (args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+        for (args, 0..) |arg, i| e = try c.push(e, try c.argBinding(n, d, i, arg, env, false));
         if (d.fn_binds != null) return c.buildFunc(d.fn_binds.?, d.body, e);
         return c.eval(d.body, e);
+    }
+
+    /// What parameter i of d is bound to for argument arg: its value, the
+    /// operator it names (P(_) parameters), or (lazy) arg itself.
+    fn argBinding(c: *Ctx, n: *const Node, d: *const ast.Def, i: usize, arg: *Node, env: Env, lazy: bool) Error!Binding {
+        if (d.opParam(i)) return c.opBinding(n, arg, env);
+        if (arg.data == .ident and arg.data.ident.ref == .local) {
+            const f = lookup(env, arg.data.ident.ref.local);
+            if (f.b == .expr) return f.b; // passed on, still by name
+        }
+        if (lazy and (hasPrime(arg) or (c.init_mode and readsState(arg)))) return .{ .expr = .{ .n = arg, .env = env } };
+        if (arg.data == .lambda) return c.opBinding(n, arg, env);
+        return .{ .val = try c.eval(arg, env) };
+    }
+
+    /// The operator an argument names: a definition, an operator parameter,
+    /// or a LAMBDA.
+    pub fn opBinding(c: *Ctx, n: *const Node, arg: *Node, env: Env) Error!Binding {
+        switch (arg.data) {
+            .lambda => |d| return .{ .op = .{ .def = d, .env = env } },
+            .ident => |x| switch (x.ref) {
+                .op => |d| return .{ .op = .{ .def = d, .env = null } },
+                .local => |i| {
+                    const f = lookup(env, i);
+                    if (f.b == .op) return f.b;
+                },
+                else => {},
+            },
+            else => {},
+        }
+        return c.fail(n, "expected an operator (a name or a LAMBDA) as argument", .{});
+    }
+
+    /// Op(vals) for an operator binding.
+    pub fn applyOp(c: *Ctx, n: *const Node, b: Binding, vals: []const Value) Error!Value {
+        const o = b.op;
+        if (o.def.params.len != vals.len) return c.fail(n, "'{s}' takes {d} arguments", .{ o.def.name, o.def.params.len });
+        var e = o.env;
+        for (vals) |v| e = try c.push(e, .{ .val = v });
+        return c.eval(o.def.body, e);
     }
 
     pub fn eval(c: *Ctx, n: *Node, env: Env) Error!Value {
@@ -711,9 +781,13 @@ pub const Ctx = struct {
                     return switch (f.b) {
                         .val => |v| v,
                         .op => |o| c.callOp(n, o.def, o.env, &.{}, env),
+                        .expr => |t| c.eval(t.n, t.env),
                     };
                 },
-                .builtin => return c.fail(n, "'{s}' is not a finite value", .{x.name}),
+                .builtin => |b| return if (b == .unbounded)
+                    c.fail(n, "TLC cannot handle an unbounded quantifier (\\A x : P); bound it: \\A x \\in S : P", .{})
+                else
+                    c.fail(n, "'{s}' is not a finite value", .{x.name}),
                 .unresolved => unreachable,
             },
             .app => |x| switch (x.ref) {
@@ -951,6 +1025,7 @@ pub const Ctx = struct {
                 return f;
             },
             .action_sq, .action_angle, .fairness => return c.fail(n, "temporal formula in an expression", .{}),
+            .lambda => return c.fail(n, "a LAMBDA is not a value (it can only be an operator argument)", .{}),
         }
     }
 
@@ -1304,6 +1379,7 @@ pub const Ctx = struct {
             },
             // TLC does not evaluate an unbounded CHOOSE either; a cfg gives such a
             // definition a model value instead (Faded = Faded)
+            .unbounded => return c.fail(n, "an unbounded quantifier is not an operator", .{}),
             .none_of => return c.fail(n, "TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x), or give the definition a model value in the cfg (NAME = NAME).", .{}),
             .concat => {
                 const s = try c.seqOf(n, try c.eval(args[0], env));
@@ -1391,22 +1467,29 @@ pub const Ctx = struct {
                 }
                 return .{ .set = V.normalize(out) };
             },
+            .select_seq => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                const op = try c.opBinding(n, args[1], env);
+                var out: std.ArrayList(Value) = .empty;
+                for (s) |v| {
+                    const keep = try c.applyOp(n, op, &.{v});
+                    if (keep != .boolean) return c.fail(n, "SelectSeq: the test must give a Boolean", .{});
+                    if (keep.boolean) try out.append(c.a, v);
+                }
+                return .{ .seq = out.items };
+            },
             .sort_seq => {
                 const s = try c.seqOf(n, try c.eval(args[0], env));
-                const d: *ast.Def = switch (args[1].data) {
-                    .ident => |x| if (x.ref == .op and x.ref.op.params.len == 2) x.ref.op else return c.fail(n, "SortSeq: the second argument must be a two-argument operator", .{}),
-                    else => return c.fail(n, "SortSeq: the second argument must be a two-argument operator", .{}),
-                };
+                const op = try c.opBinding(n, args[1], env);
                 // stable insertion sort; Op(a, b) = a may precede b
                 const xs = try c.a.dupe(Value, s);
                 var i: usize = 1;
                 while (i < xs.len) : (i += 1) {
                     var j = i;
                     while (j > 0) : (j -= 1) {
-                        var e = try c.push(null, .{ .val = xs[j - 1] });
-                        e = try c.push(e, .{ .val = xs[j] });
-                        const before = try c.evalBool(d.body, e); // xs[j-1] precedes xs[j]?
-                        if (before) break;
+                        const before = try c.applyOp(n, op, &.{ xs[j - 1], xs[j] }); // xs[j-1] precedes xs[j]?
+                        if (before != .boolean) return c.fail(n, "SortSeq: the operator must give a Boolean", .{});
+                        if (before.boolean) break;
                         std.mem.swap(Value, &xs[j - 1], &xs[j]);
                     }
                 }
@@ -1469,7 +1552,12 @@ pub const Ctx = struct {
     }
 
     /// The variable an action assigns with `x' = ...` (or `x = ...` in Init).
-    fn assignTarget(c: *Ctx, l: *Node) ?u32 {
+    fn assignTarget(c: *Ctx, l: *Node, env: Env) ?u32 {
+        if (l.data == .ident and l.data.ident.ref == .local) {
+            // a parameter bound to x' (call by name)
+            const f = lookup(env, l.data.ident.ref.local);
+            return if (f.b == .expr) c.assignTarget(f.b.expr.n, f.b.expr.env) else null;
+        }
         const id = switch (l.data) {
             .prime => |e| if (c.init_mode) return null else e,
             .ident => if (c.init_mode) l else return null,
@@ -1568,7 +1656,7 @@ pub const Ctx = struct {
                 if (target) |t| if (t.d.fn_binds == null) {
                     if (args.len != t.d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ t.d.name, t.d.params.len });
                     var e = t.env;
-                    for (args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+                    for (args, 0..) |arg, ai| e = try c.push(e, try c.argBinding(n, t.d, ai, arg, env, true));
                     if (c.cov_on and c.cov_label == 0 and c.cov_branch and t.d != c.cov_root) {
                         // the operator a disjunct of Next calls names the action
                         c.cov_label = defLabel(t.d);
@@ -1577,7 +1665,11 @@ pub const Ctx = struct {
                         var fr = e;
                         var ai = args.len;
                         while (ai > 0) : (ai -= 1) {
-                            av[ai - 1] = fr.?.b.val;
+                            av[ai - 1] = switch (fr.?.b) {
+                                .val => |v| v,
+                                .expr => |t2| c.eval(t2.n, t2.env) catch .{ .boolean = false },
+                                .op => .{ .boolean = false },
+                            };
                             fr = fr.?.next;
                         }
                         c.cov_args = av;
@@ -1598,7 +1690,7 @@ pub const Ctx = struct {
                     if (!try c.evalBool(x.l, env)) return c.cont(rest, sink);
                     return c.act(x.r, env, rest, sink);
                 }
-                if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l)) |i| {
+                if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l, env)) |i| {
                     const mark = c.trail_len;
                     if (x.op == .eq) {
                         c.assign(i, try c.eval(x.r, env), false);

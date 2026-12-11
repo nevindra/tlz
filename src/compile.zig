@@ -725,6 +725,8 @@ pub const Compiler = struct {
     }
 
     fn callOp(c: *Compiler, n: *Node, d: *ast.Def, cenv: Env, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
+        if (d.higherOrder()) return c.fail(n.line, "operator parameters ('{s}') are not supported by the compiler yet", .{d.name});
+        for (args) |arg| if (arg.data == .lambda) return c.fail(n.line, "LAMBDA is not supported by the compiler yet", .{});
         if (d.cached) |ptr| if (d.params.len == 0) {
             const v = @as(*const Value, @ptrCast(@alignCast(ptr))).*;
             const G = struct {
@@ -1185,6 +1187,7 @@ pub const Compiler = struct {
                 return f;
             },
             .action_sq, .action_angle, .fairness => return c.fail(n.line, "temporal formula in an expression", .{}),
+            .lambda => return c.fail(n.line, "LAMBDA is not supported by the compiler yet", .{}),
         }
     }
 
@@ -1682,7 +1685,7 @@ pub const Compiler = struct {
                 return .{ .code = try c.pr("@as(i64, @intCast({s}.len))", .{s.code}), .ty = t_int };
             },
             .is_finite_set => return .{ .code = "true", .ty = t_bool },
-            .print, .print_t, .assert, .to_string, .tlc_get, .permutations, .sort_seq, .none_of => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .print, .print_t, .assert, .to_string, .tlc_get, .permutations, .sort_seq, .select_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
             .concat => {
                 const s1 = try c.expr(args[0], env, path, expect);
                 const s2 = try c.expr(args[1], env, path, try c.joinOpt(n.line, s1.ty, expect));
@@ -1861,6 +1864,8 @@ pub const Compiler = struct {
                 };
                 if (target) |t| if (t.d.fn_binds == null) {
                     if (args.len != t.d.params.len) return c.fail(n.line, "'{s}' takes {d} arguments", .{ t.d.name, t.d.params.len });
+                    if (t.d.higherOrder()) return c.fail(n.line, "operator parameters ('{s}') are not supported by the compiler yet", .{t.d.name});
+                    for (args) |arg| if (E.hasPrime(arg) or arg.data == .lambda) return c.fail(n.line, "an action argument with a prime ('{s}') is not supported by the compiler yet", .{t.d.name});
                     if (c.depth > 64) return c.fail(n.line, "action '{s}' is recursive", .{t.d.name});
                     c.depth += 1;
                     defer c.depth -= 1;
@@ -1970,7 +1975,7 @@ pub const Compiler = struct {
                 const x = (try c.constEx(v, null)) orelse return c.fail(0, "a value bound in a temporal formula has no inferable type", .{});
                 return c.push(rest, .{ .val = x });
             },
-            .op => return c.fail(0, "an operator bound in a temporal formula is not supported when compiling", .{}),
+            .op, .expr => return c.fail(0, "an operator bound in a temporal formula is not supported when compiling", .{}),
         }
     }
 

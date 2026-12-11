@@ -175,12 +175,12 @@ These are the same as TLC's, plus 98 and 99 for runs that stopped early.
 
 | | |
 |---|---|
-| **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records (also records with different fields in one set, compiled too), functions and EXCEPT, `\X`, sequences and `\o`, user-defined infix operators (`a \prec b == ...`), recursive operators and functions (`RECURSIVE` declarations are accepted), `^`, labels (`P0:: e`), `WF_<<x, y>>(A)`, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `TLCGet("level")`), and of your own modules (`EXTENDS Spec` reads `Spec.tla` next to the spec); `INSTANCE` of your own modules, named (`N == INSTANCE M WITH p <- e`, then `N!Op`) or not, `LOCAL`; `ENABLED` in invariants (interpreter). `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does |
+| **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records (also records with different fields in one set, compiled too), functions and EXCEPT, `\X`, sequences and `\o`, user-defined infix operators (`a \prec b == ...`), recursive operators and functions (`RECURSIVE` declarations are accepted), operators as arguments (`ChooseOne(S, P(_))`, `LAMBDA x : e`, `SelectSeq`) and `CONSTANT Op(_, _)` set by `Op <- Def` (interpreter), bound tuples (`\E <<a, b>> \in S`, `{<<a, b>> \in S : P}`), `^`, labels (`P0:: e`), `WF_<<x, y>>(A)`, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `TLCGet("level")`), and of your own modules (`EXTENDS Spec` reads `Spec.tla` next to the spec); `INSTANCE` of your own modules, named (`N == INSTANCE M WITH p <- e`, then `N!Op`) or not, `LOCAL`; `ENABLED` in invariants (interpreter). `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does |
 | **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values; `Def = value` gives a definition a value, as `Faded = Faded` for `Faded == CHOOSE c : c \notin Color`; and `N <- Def` substitutions, also for operators with parameters and for `Nat` or `Seq`), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`; `ASSUME` / `AXIOM` in the spec (a cfg without `INIT`/`NEXT` checks only them) |
 | **Semantics** | TLC's rules for splitting an action into branches, so that the generated count matches: `\/` and `\E` branch, `IF` and `CASE` pick one branch, and `P => Q` inside an action branches on `P`. A definition may be used before it is defined. |
 | **Temporal** | `[]P`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`, with `WF_v` and `SF_v` fairness |
 | **Simulation** | `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES) |
-| **Not yet** | `SYMMETRY`, `VIEW`, `LAMBDA`, `WF`/`SF` inside a property, operators as arguments (`F(<, S)`), CommunityModules (`FiniteSetsExt`, `Functions`, ...), `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
+| **Not yet** | `SYMMETRY`, `VIEW`, `WF`/`SF` inside a property, built-in operators as arguments (`F(<, S)`), CommunityModules (`FiniteSetsExt`, `Functions`, ...), `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
 
 ## Conformance checking
 
@@ -248,7 +248,8 @@ log conforms and a note says so. Invariants are not checked on states reached by
 - [x] Agent-first interface: structured traces, bounded runs, located errors with hints, `tlz eval`, simulation, `tlz mcp`
 - [ ] `[][A]_v` action properties in the compiled path (the compiler refuses them and the interpreter checks them)
 - [x] `INSTANCE` (named and unnamed, `WITH`, `N!Op`), with refinement checked as an action property
-- [ ] `WF`/`SF` inside properties, `LAMBDA` and operators as arguments (what most of the tlaplus/Examples models tlz cannot run yet need)
+- [x] `LAMBDA` and operators as arguments (interpreter)
+- [ ] `WF`/`SF` inside properties (what most of the tlaplus/Examples models tlz cannot run yet need)
 - [ ] `SYMMETRY` and `VIEW`
 - [ ] Distributed checking across machines
 

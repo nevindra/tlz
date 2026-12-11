@@ -13,11 +13,16 @@ const Tag = lx.Tag;
 
 pub const Error = error{ ParseError, OutOfMemory };
 
+/// The set of an unbounded \\A x : P; see ast.Builtin.unbounded.
+const unbounded_set = ast.unbounded_set;
+
 pub const Parser = struct {
     a: std.mem.Allocator,
     toks: []const lx.Token,
     pos: usize = 0,
     limit: u32 = 0,
+    /// bound tuples named so far (see tupleName)
+    tuples: u32 = 0,
     err_msg: []const u8 = "",
     err_tok: lx.Token = undefined,
 
@@ -234,8 +239,23 @@ pub const Parser = struct {
         while (true) {
             const t = try p.expect(.ident, "expected identifier");
             try out.append(p.a, t.text);
+            _ = try p.opArity(); // CONSTANT Op(_, _): an operator the cfg substitutes
             if (!p.accept(.comma)) break;
         }
+    }
+
+    /// `(_, _, ..)` after an operator parameter's name: its arity (0: none).
+    fn opArity(p: *Parser) Error!u8 {
+        if (p.peekTag() != .lparen or p.rawAt(1).tag != .underscore) return 0;
+        _ = p.advance();
+        var k: u8 = 0;
+        while (true) {
+            _ = try p.expect(.underscore, "expected _");
+            k += 1;
+            if (!p.accept(.comma)) break;
+        }
+        _ = try p.expect(.rparen, "expected )");
+        return k;
     }
 
     /// The precedence of an infix \op, as in the TLA+ book (most user operators: 5).
@@ -266,9 +286,14 @@ pub const Parser = struct {
             return d;
         }
         var params: std.ArrayList([]const u8) = .empty;
+        var arity: std.ArrayList(u8) = .empty;
+        var higher = false;
         if (p.accept(.lparen)) {
             while (true) {
                 try params.append(p.a, (try p.expect(.ident, "expected parameter")).text);
+                const k = try p.opArity();
+                if (k > 0) higher = true;
+                try arity.append(p.a, k);
                 if (!p.accept(.comma)) break;
             }
             _ = try p.expect(.rparen, "expected )");
@@ -279,9 +304,10 @@ pub const Parser = struct {
             _ = try p.expect(.rbrack, "expected ]");
         }
         _ = try p.expect(.def_eq, "expected ==");
-        const body = try p.parseExpr(0);
+        var body = try p.parseExpr(0);
+        if (fn_binds) |bs| body = try p.unpack(bs, body);
         const d = try p.a.create(ast.Def);
-        d.* = .{ .name = name_tok.text, .params = try params.toOwnedSlice(p.a), .body = body, .line = name_tok.line, .fn_binds = fn_binds };
+        d.* = .{ .name = name_tok.text, .params = try params.toOwnedSlice(p.a), .body = body, .line = name_tok.line, .fn_binds = fn_binds, .arity = if (higher) arity.items else &.{} };
         return d;
     }
 
@@ -414,16 +440,60 @@ pub const Parser = struct {
         var binds: std.ArrayList(ast.Bind) = .empty;
         while (true) {
             var names: std.ArrayList([]const u8) = .empty;
-            while (true) {
+            var pattern: ?[]const []const u8 = null;
+            if (p.peekTag() == .langle) {
+                // <<x, y>> \in S: one bound tuple, taken apart (see unpack)
+                _ = p.advance();
+                var parts: std.ArrayList([]const u8) = .empty;
+                while (true) {
+                    try parts.append(p.a, (try p.expect(.ident, "expected bound variable")).text);
+                    if (!p.accept(.comma)) break;
+                }
+                _ = try p.expect(.rangle, "expected >>");
+                pattern = parts.items;
+                try names.append(p.a, try p.tupleName());
+            } else while (true) {
                 try names.append(p.a, (try p.expect(.ident, "expected bound variable")).text);
                 if (!p.accept(.comma)) break;
             }
+            if (pattern == null and p.peekTag() == .colon) {
+                // \A x, y : P (unbounded): evaluating it is an error, as in TLC
+                try binds.append(p.a, .{ .names = try names.toOwnedSlice(p.a), .set = try p.node(p.peek().line, .{ .ident = .{ .name = unbounded_set } }) });
+                break;
+            }
             _ = try p.expect(.in, "expected \\in");
             const set = try p.parseExpr(6); // stop before , and :
-            try binds.append(p.a, .{ .names = try names.toOwnedSlice(p.a), .set = set });
+            try binds.append(p.a, .{ .names = try names.toOwnedSlice(p.a), .set = set, .pattern = pattern });
             if (!p.accept(.comma)) break;
         }
         return binds.toOwnedSlice(p.a);
+    }
+
+    /// The name a bound tuple <<x, y>> gets; not an identifier, so no clash.
+    fn tupleName(p: *Parser) Error![]const u8 {
+        p.tuples += 1;
+        return std.fmt.allocPrint(p.a, "<<tuple {d}>>", .{p.tuples});
+    }
+
+    /// body under bound tuples <<x, y>> (named t): LET x == t[1] y == t[2] IN body.
+    fn unpack(p: *Parser, binds: []const ast.Bind, body: *Node) Error!*Node {
+        var out = body;
+        for (binds) |b| if (b.pattern) |parts| {
+            out = try p.unpackOne(b.names[0], parts, out);
+        };
+        return out;
+    }
+
+    fn unpackOne(p: *Parser, tname: []const u8, parts: []const []const u8, body: *Node) Error!*Node {
+        const defs = try p.a.alloc(*ast.Def, parts.len);
+        for (parts, defs, 0..) |x, *d, i| {
+            const args = try p.a.alloc(*Node, 1);
+            args[0] = try p.node(body.line, .{ .num = @intCast(i + 1) });
+            const t = try p.node(body.line, .{ .ident = .{ .name = tname } });
+            d.* = try p.a.create(ast.Def);
+            d.*.* = .{ .name = x, .params = &.{}, .body = try p.node(body.line, .{ .apply = .{ .f = t, .args = args } }), .line = body.line };
+        }
+        return p.node(body.line, .{ .let = .{ .defs = defs, .body = body } });
     }
 
     fn parseArgs(p: *Parser) Error![]*Node {
@@ -466,6 +536,19 @@ pub const Parser = struct {
             },
             .ident => {
                 _ = p.advance();
+                if (std.mem.eql(u8, t.text, "LAMBDA")) {
+                    // LAMBDA x, y : e
+                    var ps: std.ArrayList([]const u8) = .empty;
+                    while (true) {
+                        try ps.append(p.a, (try p.expect(.ident, "expected a LAMBDA parameter")).text);
+                        if (!p.accept(.comma)) break;
+                    }
+                    _ = try p.expect(.colon, "expected :");
+                    const body = try p.parseExpr(0);
+                    const d = try p.a.create(ast.Def);
+                    d.* = .{ .name = "LAMBDA", .params = try ps.toOwnedSlice(p.a), .body = body, .line = t.line };
+                    return p.node(t.line, .{ .lambda = d });
+                }
                 // N!Op (an operator of the instance N): one name
                 var name = t.text;
                 while (p.peekTag() == .bang and p.rawAt(1).tag == .ident) {
@@ -615,7 +698,7 @@ pub const Parser = struct {
                 _ = p.advance();
                 const binds = try p.parseBinds();
                 _ = try p.expect(.colon, "expected :");
-                const body = try p.parseExpr(0);
+                const body = try p.unpack(binds, try p.parseExpr(0));
                 return p.node(t.line, if (t.tag == .exists) .{ .exists = .{ .binds = binds, .body = body } } else .{ .forall = .{ .binds = binds, .body = body } });
             },
             .lbrace => return p.parseSet(),
@@ -659,9 +742,24 @@ pub const Parser = struct {
                 _ = try p.expect(.rbrace, "expected }");
                 return p.node(t.line, .{ .set_filter = .{ .name = first.data.binop.l.data.ident.name, .set = first.data.binop.r, .pred = pred } });
             }
+            if (first.data == .binop and first.data.binop.op == .in and first.data.binop.l.data == .tuple and first.data.binop.l.data.tuple.len > 0) {
+                // {<<x, y>> \in S : P}
+                const tup = first.data.binop.l.data.tuple;
+                const parts = try p.a.alloc([]const u8, tup.len);
+                const all_idents = for (tup, parts) |e, *x| {
+                    if (e.data != .ident) break false;
+                    x.* = e.data.ident.name;
+                } else true;
+                if (all_idents) {
+                    const tname = try p.tupleName();
+                    const pred = try p.unpackOne(tname, parts, try p.parseExpr(0));
+                    _ = try p.expect(.rbrace, "expected }");
+                    return p.node(t.line, .{ .set_filter = .{ .name = tname, .set = first.data.binop.r, .pred = pred } });
+                }
+            }
             const binds = try p.parseBinds();
             _ = try p.expect(.rbrace, "expected }");
-            return p.node(t.line, .{ .set_map = .{ .e = first, .binds = binds } });
+            return p.node(t.line, .{ .set_map = .{ .e = try p.unpack(binds, first), .binds = binds } });
         }
         var items: std.ArrayList(*Node) = .empty;
         try items.append(p.a, first);
@@ -692,11 +790,11 @@ pub const Parser = struct {
         }
 
         // function constructor [x \in S |-> e]: try binds, else backtrack
-        if (p.peekTag() == .ident) {
+        if (p.peekTag() == .ident or p.peekTag() == .langle) {
             const save = p.pos;
             if (p.parseBinds()) |binds| {
                 if (p.accept(.mapsto)) {
-                    const body = try p.parseExpr(0);
+                    const body = try p.unpack(binds, try p.parseExpr(0));
                     _ = try p.expect(.rbrack, "expected ]");
                     return p.node(t.line, .{ .func = .{ .binds = binds, .body = body } });
                 }

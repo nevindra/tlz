@@ -22,6 +22,8 @@ pub const Builtin = enum {
     tlc_get,
     permutations,
     sort_seq,
+    select_seq, // SelectSeq(s, Test)
+    unbounded, // the set of \A x : P (evaluating it is an error, as in TLC)
     concat, // s \o t
     none_of, // CHOOSE x : x \notin S (unbounded): a value not in S
 };
@@ -38,7 +40,12 @@ pub const Ref = union(enum) {
 pub const Bind = struct {
     names: []const []const u8,
     set: *Node,
+    /// <<x, y>> \in S: the parts of the one bound tuple (names[0] names the tuple)
+    pattern: ?[]const []const u8 = null,
 };
+
+/// The name the parser gives the set of an unbounded quantifier \A x : P.
+pub const unbounded_set = "(unbounded)";
 
 pub const Def = struct {
     name: []const u8,
@@ -58,6 +65,18 @@ pub const Def = struct {
     /// reachable from what the cfg checks (see eval.markUsed): only these are
     /// evaluated ahead of the search, as TLC evaluates definitions only when used
     used: bool = false,
+    /// arity[i] > 0: parameter i is an operator P(_, ..) (a higher-order
+    /// definition); empty when every parameter is an ordinary value
+    arity: []const u8 = &.{},
+
+    pub fn opParam(d: *const Def, i: usize) bool {
+        return d.arity.len > i and d.arity[i] > 0;
+    }
+
+    pub fn higherOrder(d: *const Def) bool {
+        for (d.arity) |k| if (k > 0) return true;
+        return false;
+    }
 };
 
 pub const PathElem = union(enum) {
@@ -136,6 +155,8 @@ pub const Node = struct {
         action_sq: ActionSub,
         action_angle: ActionSub,
         fairness: struct { strong: bool, sub: *Node, a: *Node },
+        /// LAMBDA x, y : e (only as an operator argument); a Def named LAMBDA
+        lambda: *Def,
     };
 };
 

@@ -2,7 +2,8 @@
 # Language coverage: theorems and proofs skipped, EXTENDS of modules next to the
 # spec, CONSTANT N <- Def substitutions, \o and user-defined infix operators,
 # records with different fields in one set (compiled as variants), fairness
-# actions that assign only some variables, and x \in Nat \ {0}.
+# actions that assign only some variables, x \in Nat \ {0}, operator parameters
+# and LAMBDA, and bound tuples.
 # Usage: tests/lang/run.sh   (needs zig-out/bin/tlz, python3; zig for the compiled path)
 D="$(cd "$(dirname "$0")" && pwd)"
 T="${TLZ:-$D/../../zig-out/bin/tlz}"
@@ -78,5 +79,10 @@ jcheck "unnamed INSTANCE, compiled" 'r["status"] == "ok" and r["distinct"] == 5'
 jcheck "ENABLED in an invariant" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json -config MiscEnabled.cfg Misc.tla
 jcheck "ENABLED in an invariant: violated" 'r["status"] == "invariant-init" and r["name"] == "CanGive"' "$T" -json -interp -config MiscEnabledBad.cfg Misc.tla
 jcheck "N <- [Module] Def" 'r["status"] == "ok" and r["distinct"] == 7' "$T" -json -interp -config MCBaseQual.cfg MCBase.tla
+
+# --- operator parameters, LAMBDA, CONSTANT Op(_) <- Def, x' as an argument, SelectSeq, <<a, b>> binders
+jcheck "higher-order operators (interp)" 'r["status"] == "ok" and r["distinct"] == 5 and r["generated"] == 9' "$T" -json -interp HigherOrder.tla
+jcheck "higher-order operators (hybrid falls back)" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json HigherOrder.tla
+jcheck "an unbounded quantifier is an error when evaluated" 'r["status"] == "error" and "unbounded quantifier" in r["message"]' "$T" eval -json HigherOrder.tla 'Unused'
 
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

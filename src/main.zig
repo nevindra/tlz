@@ -338,7 +338,7 @@ fn isWordChar(ch: u8) bool {
 }
 
 /// Words of TLA+ that tlz does not parse yet (a parse error near one is "unsupported").
-const unsupported_words = [_][]const u8{"LAMBDA"};
+const unsupported_words = [_][]const u8{};
 
 fn parseUnsupported(near: []const u8) bool {
     for (unsupported_words) |w| if (std.mem.eql(u8, near, w)) return true;
@@ -466,6 +466,20 @@ fn overrideDef(a: std.mem.Allocator, d: *ast.Def, def: []const u8) !void {
     d.fn_binds = null;
 }
 
+/// name(params) == def(params), with the parameters of td (the definition def).
+fn aliasDef(a: std.mem.Allocator, name: []const u8, td: *const ast.Def, def: []const u8) !*ast.Def {
+    const d = try a.create(ast.Def);
+    var body = try identNode(a, def);
+    if (td.params.len > 0) {
+        const args = try a.alloc(*ast.Node, td.params.len);
+        for (args, td.params) |*x, pn| x.* = try identNode(a, pn);
+        body = try a.create(ast.Node);
+        body.* = .{ .line = 0, .data = .{ .app = .{ .name = def, .args = args } } };
+    }
+    d.* = .{ .name = name, .params = td.params, .body = body, .line = 0, .arity = td.arity };
+    return d;
+}
+
 fn indexOfName(xs: []const []const u8, name: []const u8) ?usize {
     for (xs, 0..) |x, i| if (std.mem.eql(u8, x, name)) return i;
     return null;
@@ -576,7 +590,6 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             for (module_m.defs) |d| try names.append(a, d.name);
             break :blk hint.didYouMean(a, sb.def, names.items);
         } }, "{s}: {s} <- {s}: {s} is not defined in the specification", .{ cpath, sb.name, sb.def, sb.def });
-        const target = try identNode(a, sb.def);
         // N <- [M] Def: the definition N of module M, which tlz has merged into
         // the spec (EXTENDS: N from M's file) or copied (N2 == INSTANCE M: N2!N)
         if (sb.module) |mn| if (!std.mem.eql(u8, mn, module_m.name)) {
@@ -595,8 +608,8 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             try cs.appendSlice(a, module_m.constants[0..ci]);
             try cs.appendSlice(a, module_m.constants[ci + 1 ..]);
             module_m.constants = try cs.toOwnedSlice(a);
-            const d = try a.create(ast.Def);
-            d.* = .{ .name = sb.name, .params = &.{}, .body = target, .line = 0 };
+            // CONSTANT Op(_, _) <- Def: Op(a, b) is Def(a, b)
+            const d = try aliasDef(a, sb.name, module_m.findDef(sb.def).?, sb.def);
             var ds: std.ArrayList(*ast.Def) = .empty;
             try ds.appendSlice(a, module_m.defs);
             try ds.append(a, d);
@@ -606,16 +619,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         } else if (E.isBuiltin(sb.name)) {
             // a standard operator (Nat <- MCNat, Seq <- MCSeq): a definition of
             // that name, with the parameters of the one it stands for, hides it
-            const td = module_m.findDef(sb.def).?;
-            const d = try a.create(ast.Def);
-            var body = target;
-            if (td.params.len > 0) {
-                const args = try a.alloc(*ast.Node, td.params.len);
-                for (args, td.params) |*x, pn| x.* = try identNode(a, pn);
-                body = try a.create(ast.Node);
-                body.* = .{ .line = 0, .data = .{ .app = .{ .name = sb.def, .args = args } } };
-            }
-            d.* = .{ .name = sb.name, .params = td.params, .body = body, .line = 0 };
+            const d = try aliasDef(a, sb.name, module_m.findDef(sb.def).?, sb.def);
             var ds: std.ArrayList(*ast.Def) = .empty;
             try ds.appendSlice(a, module_m.defs);
             try ds.append(a, d);
