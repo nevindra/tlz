@@ -655,8 +655,15 @@ fn lookup(env: Env, i: u32) *Frame {
     return f;
 }
 
+pub const not_precomputed = "not precomputed";
+var lazy_lock: SpinLock = .{};
+var lazy_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+
 const CallMemo = struct { d: *ast.Def, env: Env = null, args: [max_memo_args]Value, v: Value };
 const max_memo_args = 4;
+/// calls kept per state: past this, a quantifier over a big set is calling
+/// the operator with ever new arguments, and keeping them costs more than it saves
+const max_call_memo = 4096;
 
 /// An argument cheap enough to hash and compare on every call: a scalar or a
 /// short tuple of scalars.
@@ -783,6 +790,21 @@ pub const Ctx = struct {
         return c.cur[i];
     }
 
+    /// A constant definition too big to compute ahead of the search: computed
+    /// once, when first needed, and kept for the rest of the run.
+    fn lazyConst(c: *Ctx, d: *ast.Def) Error!Value {
+        if (@atomicLoad(?*anyopaque, &d.cached, .acquire)) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
+        const v = try c.eval(d.body, null);
+        lazy_lock.lock();
+        defer lazy_lock.unlock();
+        if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
+        const a = lazy_arena.allocator();
+        const slot = a.create(Value) catch return error.OutOfMemory;
+        slot.* = V.copyTo(a, v) catch return error.OutOfMemory;
+        @atomicStore(?*anyopaque, &d.cached, @ptrCast(slot), .release);
+        return slot.*;
+    }
+
     /// Op(args) for a top-level Op: kept for this state when every argument
     /// is small and the call read nothing of the next state.
     fn callMemo(c: *Ctx, n: *Node, d: *ast.Def, args: []*Node, env: Env) Error!Value {
@@ -807,11 +829,12 @@ pub const Ctx = struct {
         for (0..args.len) |i| e = try c.push(e, .{ .val = vals[i] });
         const before = c.next_reads;
         const v = if (d.fn_binds) |bs| try c.buildFunc(bs, d.body, e) else try c.eval(d.body, e);
-        if (small and c.next_reads == before) try c.call_memo.put(c.a, h, .{ .d = d, .args = vals, .v = v });
+        if (small and c.next_reads == before and c.call_memo.count() < max_call_memo) try c.call_memo.put(c.a, h, .{ .d = d, .args = vals, .v = v });
         return v;
     }
 
     fn callOp(c: *Ctx, n: *Node, d: *ast.Def, closure_env: Env, args: []*Node, env: Env) Error!Value {
+        if (d.deferred) return c.lazyConst(d);
         if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
         if (args.len != d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
         var e = closure_env;
@@ -1070,7 +1093,7 @@ pub const Ctx = struct {
                 var total: usize = 1;
                 for (dom) |_| {
                     total = std.math.mul(usize, total, rng.len) catch return c.fail(n, "function set too large", .{});
-                    if (c.precompute and total > precompute_max) return c.fail(n, "not precomputed: {d}+ functions", .{total});
+                    if (c.precompute and total > precompute_max) return c.fail(n, not_precomputed ++ ": {d}+ functions", .{total});
                     if (total > 1_000_000) return c.fail(n, "function set too large to enumerate", .{});
                 }
                 if (rng.len == 0 and dom.len > 0) return Value.empty_set;
@@ -1126,7 +1149,7 @@ pub const Ctx = struct {
                             if (c.call_memo.get(h)) |m| if (m.d == r.d and m.env == r.env and V.eql(m.args[0], a)) return m.v;
                             const before = c.next_reads;
                             const v = try c.eval(r.d.body, try c.push(e, .{ .val = a }));
-                            if (c.next_reads == before) {
+                            if (c.next_reads == before and c.call_memo.count() < max_call_memo) {
                                 var args: [max_memo_args]Value = undefined;
                                 args[0] = a;
                                 try c.call_memo.put(c.a, h, .{ .d = r.d, .env = r.env, .args = args, .v = v });
@@ -1296,7 +1319,7 @@ pub const Ctx = struct {
             .subset => {
                 const s = try c.evalSet(e, env);
                 if (s.len > 20) return c.fail(n, "SUBSET of a set with {d} elements", .{s.len});
-                if (c.precompute and (@as(usize, 1) << @intCast(s.len)) > precompute_max) return c.fail(n, "not precomputed: SUBSET of {d} elements", .{s.len});
+                if (c.precompute and (@as(usize, 1) << @intCast(s.len)) > precompute_max) return c.fail(n, not_precomputed ++ ": SUBSET of {d} elements", .{s.len});
                 const total = @as(usize, 1) << @intCast(s.len);
                 const out = try c.a.alloc(Value, total);
                 for (out, 0..) |*o, mask| {

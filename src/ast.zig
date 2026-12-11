@@ -60,6 +60,9 @@ pub const Def = struct {
     /// zero-arity definition can be evaluated once).
     constant_level: bool = false,
     cached: ?*anyopaque = null, // *Value once computed (zero-arity, constant level)
+    /// too big to compute ahead of the search (see eval.precompute_max): computed
+    /// (and cached) the first time the search needs its value
+    deferred: bool = false,
     analysing: bool = false,
     analysed: bool = false,
     /// coverage label: 1 + index in the module's definitions (0: none)

@@ -81,20 +81,28 @@ pub const shapes = struct {
 /// v with everything it points at copied to the page allocator (values
 /// otherwise live in a scratch arena).
 pub fn deepCopy(v: Value) !Value {
-    const pa = std.heap.page_allocator;
+    return copyTo(std.heap.page_allocator, v);
+}
+
+/// v with everything it points at copied to a.
+pub fn copyTo(a: std.mem.Allocator, v: Value) !Value {
     return switch (v) {
         .boolean, .int, .str, .model => v,
         .set, .seq => |xs| blk: {
-            const ys = try pa.alloc(Value, xs.len);
-            for (ys, xs) |*y, x| y.* = try deepCopy(x);
+            const ys = try a.alloc(Value, xs.len);
+            for (ys, xs) |*y, x| y.* = try copyTo(a, x);
             break :blk if (v == .set) .{ .set = ys } else .{ .seq = ys };
         },
         .func => |f| blk: {
-            const g = try pa.create(Func);
-            const ks = try pa.alloc(Value, f.keys.len);
-            const vs = try pa.alloc(Value, f.vals.len);
-            for (ks, f.keys) |*y, x| y.* = try deepCopy(x);
-            for (vs, f.vals) |*y, x| y.* = try deepCopy(x);
+            const g = try a.create(Func);
+            // interned keys are shared and live as long as the program
+            const ks = if (f.shape != 0) f.keys else ks: {
+                const k = try a.alloc(Value, f.keys.len);
+                for (k, f.keys) |*y, x| y.* = try copyTo(a, x);
+                break :ks k;
+            };
+            const vs = try a.alloc(Value, f.vals.len);
+            for (vs, f.vals) |*y, x| y.* = try copyTo(a, x);
             g.* = .{ .keys = ks, .vals = vs, .shape = f.shape };
             break :blk .{ .func = g };
         },
