@@ -21,14 +21,12 @@ Model checking completed. No error has been found.
 Finished in 10.0s
 ```
 
-The same model takes 36.5 s in everystate.
-
 ## Why tlz
 
 - **Fast where it counts.** Small specs finish in the interpreter before a JVM would have
-  started. Big ones are compiled to typed, monomorphised Zig and run on every core: 3–10× faster
-  than everystate on real specs, and about twice as fast over everystate's own 112-model corpus.
-- **Light on memory.** A median of 20 MB per model on that corpus, against everystate's 52 MB.
+  started. Big ones are compiled to typed, monomorphised Zig and run on every core.
+- **Light on memory.** About 20 MB for a typical model: scratch memory is freed as the search
+  goes.
 - **Exactly TLC's answers.** The generated, distinct and depth counts match TLC state for state,
   and so do the exit codes. CI scripts written for TLC keep working.
 - **Drop-in command line.** `tlz -workers 8 -config X.cfg X.tla` takes TLC's flags and ignores
@@ -60,61 +58,34 @@ tlz -simulate num=1000 -seed 1 MySpec.tla           # random behaviours, for big
 
 ## Benchmarks
 
-### everystate's corpus
+Against everystate 0.4.6, another fast TLA+ checker.
 
-The 122 tlaplus/Examples models everystate counts (exhaustive search, at most 5 s in TLC), one
-worker each, on a 4-core Linux machine. tlz runs 112 of them to the expected result, everystate
-119. None of the other 10 gives a wrong verdict or state count: they stop with an error that says
-why (PROPERTY together with CONSTRAINT, action composition `\cdot`, `IOEnv`).
+**Production specs.** 14 specs and 142 configs from a private project (records, nested
+functions, recursive operators, liveness), on an M1 Pro with 8 cores, run time after the binary
+is built:
 
-On the 112 both run correctly:
-
-| | everystate 0.4.6 | tlz |
-|---|---:|---:|
-| wall time, all 112 | 81.9 s | **41.9 s** (85.6 s with an empty binary cache) |
-| models where it is faster | 8 | **104** |
-| peak memory, median | 52.0 MB | **19.6 MB** |
-| peak memory, largest | 131 MB | **123 MB** |
-| peak memory, all 112 | 5.9 GB | **2.7 GB** |
-| models where it uses less memory | 3 | **109** |
-
-The running scoreboard, with per-model data, what is still missing and where everystate still
-wins, is [benchmarks/everystate/RESULTS.md](benchmarks/everystate/RESULTS.md).
-
-### everystate's README models
-
-The models everystate's own README benchmarks, on the same machine: wall time of the whole
-process, median of 3, with the binary already built. State counts are the same in both tools.
-`benchmarks/everystate/run.py` reproduces this and the corpus run.
-\*Each tool's default workers: tlz 4, everystate 1 (single runs, not medians).
-
-| model | distinct states | workers | tlz | everystate 0.4.6 | speed-up |
-|---|---:|---:|---:|---:|---:|
-| Commit | 282,251 | 1 | **0.94 s** | 4.75 s | 5.1× |
-| Commit | | 4 | **0.37 s** | 2.06 s | 5.6× |
-| Philosophers | 128,889 | 1 | **0.28 s** | 1.05 s | 3.8× |
-| Philosophers | | 4 | **0.20 s** | 0.56 s | 2.8× |
-| Queue | 44,044 | 4 | **0.05 s** | 0.19 s | 3.8× |
-| MCBakery | 655,200 | 4 / 1\* | **2.6 s** | 12.9 s | 5.0×\* |
-| MCLamportMutex | 724,274 | 4 / 1\* | **1.3 s** | 18.1 s | 13.5×\* |
-
-### A production suite
-
-14 specs and 142 configs from a private production project, on an M1 Pro with 8 cores. The
-specs use records, nested functions, recursive operators and liveness properties. Times are run
-time, after the binary has been built.
-
-| model | tlz | everystate 0.4.6 | speed-up |
+| model | tlz | everystate | speed-up |
 |---|---:|---:|---:|
 | Model A | **22.4 s** | 135.5 s | 6.0× |
 | Model B | **10.0 s** | 36.5 s | 3.7× |
 | Model C | **3.1 s** | 30.6 s | 9.9× |
 | Model D | **4.8 s** | 20.9 s | 4.4× |
 | Model C with a liveness property | **3.9 s** | 32.7 s | 8.4× |
+| all 142 configs | **79 s** (246 s with an empty cache) | 393 s | 5.0× |
 
-All 142 configs, including the ones expected to fail: everystate 393 s, tlz 246 s with an empty
-cache (compiling the specs included) and **79 s** with a warm one. Every config exits with the
-same code as in everystate, and every passing one has identical state counts.
+**tlaplus/Examples.** 122 models (exhaustive search, at most 5 s in TLC), one worker each, on a
+4-core Linux machine. tlz runs 112 of them to the expected result; the others stop with an
+error that says why (PROPERTY together with CONSTRAINT, action composition `\cdot`, `IOEnv`).
+On the 112:
+
+| | tlz | everystate |
+|---|---:|---:|
+| wall time, all 112 | **41.9 s** | 81.9 s |
+| peak memory, median | **19.6 MB** | 52.0 MB |
+| peak memory, largest | **123 MB** | 131 MB |
+
+State counts and exit codes are the same in both tools. Per-model data and the script that
+produces it are in [benchmarks/](benchmarks/everystate/RESULTS.md).
 
 ## How it works
 
@@ -238,7 +209,7 @@ The same as TLC's, plus 98 and 99 for runs that stopped early.
   `Faded = Faded` for `Faded == CHOOSE c : c \notin Color`); `N <- Def` substitutions, also for
   operators with parameters and for `Nat` or `Seq`; `N = [M] value`.
 - `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, with TLC's semantics.
-- `SYMMETRY` (one state per orbit of the group the permutations generate, as everystate counts),
+- `SYMMETRY` (one state per orbit of the group the permutations generate),
   `VIEW`, and `ALIAS` (accepted; traces stay plain states).
 - `ASSUME` / `AXIOM` in the spec. A cfg without `INIT`/`NEXT` checks only those.
 
@@ -266,9 +237,8 @@ as `kind: "unsupported"` where it can tell.
 
 ## Conformance checking
 
-`tlz conform` checks that a run recorded from a real system is a behaviour of the spec. It takes
-the same input and gives the same verdicts and exit codes as `everystate conform`. It uses the
-interpreter only.
+`tlz conform` checks that a run recorded from a real system is a behaviour of the spec. It uses
+the interpreter only.
 
 ```sh
 tlz conform -trace run.jsonl Queue.tla          # uses Queue.cfg
@@ -319,8 +289,7 @@ the `state` of each trace step can be read back as an observation.
 
 Invariants fail with 12 only when every candidate state at some observation violates one. If only
 some do, the log conforms and a note says so. Invariants are not checked on states reached by
-unlogged (`-hidden`) steps. `tests/conform/run.sh` runs a set of logs through both tools and
-compares the results.
+unlogged (`-hidden`) steps.
 
 ## Roadmap
 
@@ -372,8 +341,8 @@ Next:
 
 ## Acknowledgements
 
-TLA+ and TLC are the work of Leslie Lamport and the TLA+ community. tlz is tested against
-everystate, and it takes ideas from warpspec.
+TLA+ and TLC are the work of Leslie Lamport and the TLA+ community. tlz takes ideas from
+warpspec.
 
 ## License
 
