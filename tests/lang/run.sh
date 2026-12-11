@@ -85,4 +85,9 @@ jcheck "higher-order operators (interp)" 'r["status"] == "ok" and r["distinct"] 
 jcheck "higher-order operators (hybrid falls back)" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json HigherOrder.tla
 jcheck "an unbounded quantifier is an error when evaluated" 'r["status"] == "error" and "unbounded quantifier" in r["message"]' "$T" eval -json HigherOrder.tla 'Unused'
 
+# --- CommunityModules operators built in (src/stdlib.zig), TLC registers
+jcheck "CommunityModules operators" 'r["status"] == "ok" and r["value"] is True' "$T" eval -json Community.tla Checks
+jcheck "TLCSet / TLCGet(i) and TLCGet(\"config\")" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json -workers 1 Regs.tla
+jcheck "TLCGet(\"config\").worker is the worker count" 'r["status"] == "assumption"' "$T" -json -workers 2 Regs.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

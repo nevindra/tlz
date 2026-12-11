@@ -20,6 +20,7 @@ pub const Builtin = enum {
     assert, // Assert(cond, msg)
     to_string,
     tlc_get,
+    tlc_set, // TLCSet(i, v): a register
     permutations,
     sort_seq,
     select_seq, // SelectSeq(s, Test)

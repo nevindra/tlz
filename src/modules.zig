@@ -13,6 +13,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
+const stdlib = @import("stdlib.zig");
 const Node = ast.Node;
 
 /// Standard modules, built into tlz: never read from a file.
@@ -85,14 +86,20 @@ pub const Loader = struct {
     /// The module `name` from the file next to the spec, flattened; null if
     /// it is a standard module or there is no such file.
     fn load(l: *Loader, name: []const u8) Error!?ast.Module {
-        if (indexOf(&builtin_modules, name) != null) return null;
         if (l.cache.get(name)) |m| return m;
         if (indexOf(l.loading.items, name) != null) return l.fail(.{ .kind = "semantic", .file = name, .msg = try std.fmt.allocPrint(l.a, "module {s} extends or instantiates itself", .{name}) });
         const fname = try std.fmt.allocPrint(l.a, "{s}.tla", .{name});
-        const path = if (l.dir) |d| try std.fs.path.join(l.a, &.{ d, fname }) else fname;
-        const src = std.Io.Dir.cwd().readFileAlloc(l.io, path, l.a, .limited(1 << 26)) catch {
-            try l.cache.put(l.a, name, null);
-            return null;
+        var path = if (l.dir) |d| try std.fs.path.join(l.a, &.{ d, fname }) else fname;
+        // a standard module is never read from a file; a CommunityModules one
+        // is, if the spec ships its own
+        const file = if (indexOf(&builtin_modules, name) != null) null else std.Io.Dir.cwd().readFileAlloc(l.io, path, l.a, .limited(1 << 26)) catch null;
+        const src = file orelse blk: {
+            const s = stdlib.source(name) orelse {
+                try l.cache.put(l.a, name, null);
+                return null;
+            };
+            path = try std.fmt.allocPrint(l.a, "(tlz)/{s}", .{fname});
+            break :blk s;
         };
         const k: u32 = @intCast(l.files.items.len);
         try l.files.append(l.a, .{ .path = path, .module = name, .src = src });

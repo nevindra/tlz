@@ -259,8 +259,16 @@ pub const Parser = struct {
     }
 
     /// The precedence of an infix \op, as in the TLA+ book (most user operators: 5).
+    /// One name for the two spellings of an infix operator ((+) is \oplus).
+    fn canonOp(op: []const u8) []const u8 {
+        if (std.mem.eql(u8, op, "(+)")) return "\\oplus";
+        if (std.mem.eql(u8, op, "(-)")) return "\\ominus";
+        return op;
+    }
+
     fn userInfixBp(op: []const u8) u8 {
         const tbl = [_]struct { []const u8, u8 }{
+            .{ "^^", 14 }, .{ "**", 13 }, .{ "&", 13 },
             .{ "\\o", 13 },     .{ "\\circ", 13 },   .{ "\\cdot", 13 },  .{ "\\star", 13 },
             .{ "\\bullet", 13 }, .{ "\\bigcirc", 13 }, .{ "\\otimes", 13 }, .{ "\\odot", 13 },
             .{ "\\oslash", 13 }, .{ "\\uplus", 9 },     .{ "\\sqcap", 9 },   .{ "\\sqcup", 9 },
@@ -282,7 +290,7 @@ pub const Parser = struct {
             ps[0] = name_tok.text;
             ps[1] = rhs.text;
             const d = try p.a.create(ast.Def);
-            d.* = .{ .name = op.text, .params = ps, .body = body, .line = name_tok.line };
+            d.* = .{ .name = canonOp(op.text), .params = ps, .body = body, .line = name_tok.line };
             return d;
         }
         var params: std.ArrayList([]const u8) = .empty;
@@ -387,7 +395,7 @@ pub const Parser = struct {
                 const args = try p.a.alloc(*Node, 2);
                 args[0] = lhs;
                 args[1] = rhs;
-                lhs = try p.node(t.line, .{ .app = .{ .name = t.text, .args = args } });
+                lhs = try p.node(t.line, .{ .app = .{ .name = canonOp(t.text), .args = args } });
                 continue;
             }
             const inf = infixOf(t.tag) orelse break;

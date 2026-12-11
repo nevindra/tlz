@@ -54,6 +54,9 @@ pub const Program = struct {
     /// the unknown name of an "unknown identifier" error, and a suggestion
     err_name: []const u8 = "",
     err_hint: ?[]const u8 = null,
+    /// TLCGet("config"): how the run searches
+    workers: u32 = 1,
+    simulate: bool = false,
 
     pub fn failAt(p: *Program, line: u32, comptime fmt: []const u8, args: anytype) error{ResolveFailed} {
         p.err_msg = std.fmt.allocPrint(p.a, fmt, args) catch "out of memory";
@@ -78,6 +81,7 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "Assert", .assert },
     .{ "ToString", .to_string },
     .{ "TLCGet", .tlc_get },
+    .{ "TLCSet", .tlc_set },
     .{ "Permutations", .permutations },
     .{ "SortSeq", .sort_seq },
     .{ "SelectSeq", .select_seq },
@@ -560,7 +564,7 @@ fn refReadsState(r: ast.Ref) bool {
         .op => |d| defReadsState(d),
         // output and the level depend on when/where they are evaluated: never fold them
         .builtin => |b| switch (b) {
-            .print, .print_t, .assert, .tlc_get => true,
+            .print, .print_t, .assert, .tlc_get, .tlc_set => true,
             else => false,
         },
         else => false,
@@ -1435,12 +1439,40 @@ pub const Ctx = struct {
             },
             .tlc_get => {
                 const v = try c.eval(args[0], env);
+                if (v == .int) {
+                    // a register TLCSet(i, v) wrote
+                    regs_lock.lock();
+                    defer regs_lock.unlock();
+                    if (v.int >= 0 and v.int < regs.len) if (regs[@intCast(v.int)]) |r| return r;
+                    return c.fail(n, "TLCGet({d}): no value was set with TLCSet({d}, ...)", .{ v.int, v.int });
+                }
                 if (v == .str) {
                     intern_lock.lock();
                     defer intern_lock.unlock();
-                    if (std.mem.eql(u8, c.p.intern.names.items[v.str], "level")) return .{ .int = c.level };
+                    const name = c.p.intern.names.items[v.str];
+                    if (std.mem.eql(u8, name, "level")) return .{ .int = c.level };
+                    if (std.mem.eql(u8, name, "config")) {
+                        // the fields specs test: mode and worker
+                        const p: *Program = @constCast(c.p);
+                        const ks = try c.a.alloc(Value, 2);
+                        const vs = try c.a.alloc(Value, 2);
+                        ks[0] = .{ .str = try p.intern.id(p.a, "mode") };
+                        vs[0] = .{ .str = try p.intern.id(p.a, if (c.p.simulate) "simulate" else "bfs") };
+                        ks[1] = .{ .str = try p.intern.id(p.a, "worker") };
+                        vs[1] = .{ .int = c.p.workers };
+                        return c.makeFunc(ks, vs);
+                    }
                 }
-                return c.fail(n, "TLCGet: only \"level\" is supported", .{});
+                return c.fail(n, "TLCGet: only \"level\", \"config\" and registers (TLCGet(i)) are supported", .{});
+            },
+            .tlc_set => {
+                const i = try c.evalInt(args[0], env);
+                const v = try c.eval(args[1], env);
+                if (i < 0 or i >= regs.len) return c.fail(n, "TLCSet({d}, ...): tlz has registers 0 to {d}", .{ i, regs.len - 1 });
+                regs_lock.lock();
+                defer regs_lock.unlock();
+                regs[@intCast(i)] = try V.deepCopy(v);
+                return .{ .boolean = true };
             },
             .permutations => {
                 const s = try c.evalSet(args[0], env);
@@ -1849,6 +1881,10 @@ const SpinLock = struct {
     }
 };
 var intern_lock: SpinLock = .{};
+
+/// TLC's registers (TLCSet/TLCGet(i)): shared by the workers, as in TLC.
+var regs: [256]?Value = @splat(null);
+var regs_lock: SpinLock = .{};
 
 const bool_set = [_]Value{ .{ .boolean = false }, .{ .boolean = true } };
 

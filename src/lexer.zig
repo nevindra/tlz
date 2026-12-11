@@ -277,6 +277,11 @@ pub const Lexer = struct {
         const Multi = struct { s: []const u8, t: Tag };
         const multis = [_]Multi{
             .{ .s = "<=>", .t = .equiv },
+            .{ .s = "(+)", .t = .infix_op }, // bags: \oplus
+            .{ .s = "(-)", .t = .infix_op }, // bags: \ominus
+            .{ .s = "^^", .t = .infix_op },
+            .{ .s = "**", .t = .infix_op },
+            .{ .s = "&", .t = .infix_op },
             .{ .s = "|->", .t = .mapsto },
             .{ .s = "==", .t = .def_eq },
             .{ .s = "/\\", .t = .land },

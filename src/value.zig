@@ -78,7 +78,9 @@ pub const shapes = struct {
     }
 };
 
-fn deepCopy(v: Value) !Value {
+/// v with everything it points at copied to the page allocator (values
+/// otherwise live in a scratch arena).
+pub fn deepCopy(v: Value) !Value {
     const pa = std.heap.page_allocator;
     return switch (v) {
         .boolean, .int, .str, .model => v,

@@ -643,7 +643,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         module_m.constants = try cs.toOwnedSlice(a);
     }
 
-    pr.p = E.Program{ .a = a, .m = module_m, .var_names = module_m.variables };
+    pr.p = E.Program{ .a = a, .m = module_m, .var_names = module_m.variables, .workers = @intCast(o.workers), .simulate = o.simulate };
     const p = &pr.p;
     // resolve every definition
     var r = E.Resolver{ .p = p };
@@ -672,6 +672,9 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     var next_node: *ast.Node = undefined;
     if (o.eval_mode and cfg.specification == null and (cfg.init == null or cfg.next == null)) {
         // tlz eval needs neither
+        init_node = try a.create(ast.Node);
+        init_node.* = .{ .line = 0, .data = .{ .boolean = false } };
+        next_node = init_node;
     } else if (cfg.specification) |spec_name| {
         const sd = p.m.findDef(spec_name) orelse return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, spec_name, p), "The specification {s} specified in the configuration file\nis not defined in the specification.", .{spec_name});
         var parts: std.ArrayList(*ast.Node) = .empty;
