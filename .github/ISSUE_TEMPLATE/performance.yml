@@ -1,0 +1,70 @@
+name: Slow or memory-hungry
+description: tlz takes much longer or much more memory than everystate or TLC on the same spec.
+title: "[perf] "
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An agent usually picks these up. Compare on the same machine, one run at a time. This repository
+        is public: if the spec is private, cut it down to a small spec that is slow in the same way, or
+        describe its shape (variables, actions, quantifiers over large sets) without its names.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`tlz -version`"
+      placeholder: tlz 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Machine
+      description: CPU, cores and threads, memory, OS, `zig version` (or "no zig")
+      placeholder: Ryzen 7 9700X, 8 cores / 16 threads, 32 GB, Linux, zig 0.17.1
+    validations:
+      required: true
+  - type: textarea
+    id: spec
+    attributes:
+      label: Spec and config
+      description: The spec and cfg, or a smaller spec that is slow in the same way.
+      render: tla
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Command and result
+      description: The command and the last JSON line. Its `path` says whether it ran compiled; its `elapsed`, `generated` and `distinct` the size of the run.
+      render: shell
+      placeholder: |
+        $ tlz -json -workers 12 -config Spec.cfg Spec.tla | tail -1
+        {"status":"ok","generated":30447429,"distinct":7688745,"path":"interp","elapsed":233.1,...}
+    validations:
+      required: true
+  - type: textarea
+    id: compare
+    attributes:
+      label: everystate or TLC on the same machine
+      description: The command, its wall time, its peak memory, and its distinct count (it must be the same).
+    validations:
+      required: true
+  - type: textarea
+    id: profile
+    attributes:
+      label: Where the time goes
+      description: |
+        Whatever you have: `tlz --stats` (time per BFS level on stderr), `tlz -json -coverage` (successors per
+        action), or how the time grows with `-maxstates`.
+      render: text
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      value: |
+        - [ ] The run above takes at most ... s (or ... GB), with the same distinct count
+        - [ ] The tests still pass, and the change has a test that shows the same answer
+    validations:
+      required: true

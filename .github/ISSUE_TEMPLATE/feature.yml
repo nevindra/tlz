@@ -1,0 +1,29 @@
+name: Feature or command-line change
+description: Something tlz should do that is not about a wrong answer, missing TLA+ or speed.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what gets in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The behaviour you want. For the command line or the JSON, show the command and the output you expect.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      value: |
+        - [ ] ...
+        - [ ] Documented in README.md (and AGENTS.md when it changes the JSON or the exit codes), with a test in `tests/`
+    validations:
+      required: true

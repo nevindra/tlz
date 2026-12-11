@@ -1,0 +1,87 @@
+name: Wrong result or crash
+description: tlz answers differently from TLC or everystate, crashes, or reports an internal error.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An agent usually picks these up. Paste commands and output as they are, so the problem can be
+        reproduced without asking. This repository is public: if the spec is private, cut it down to a
+        small spec that shows the same thing.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`tlz -version`"
+      placeholder: tlz 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: path
+    attributes:
+      label: Path
+      description: Which checker gives the wrong answer? Try `-interp` and `-compiled` (the last JSON line names the `path`).
+      options:
+        - interpreter (-interp)
+        - compiled (-compiled)
+        - both
+        - not checked
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS and architecture, and `zig version` (or "no zig")
+      placeholder: Linux x86_64, zig 0.17.1
+  - type: textarea
+    id: spec
+    attributes:
+      label: Spec
+      description: The smallest .tla that shows the problem, and any module it EXTENDS that is not standard.
+      render: tla
+    validations:
+      required: true
+  - type: textarea
+    id: cfg
+    attributes:
+      label: Config
+      description: The .cfg
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: Exactly what you ran. Use `-json` and bound it (`-timeout 120`).
+      render: shell
+      placeholder: tlz -json -timeout 120 -workers 1 -config Spec.cfg Spec.tla
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What tlz gives
+      description: The last line of stdout (one JSON object), or the crash output.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What it should give
+      description: What TLC or everystate reports for the same spec and cfg (status, the invariant or property, generated and distinct counts), and the command you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      description: How to tell it is fixed.
+      value: |
+        - [ ] The command above gives the same status and counts as TLC/everystate, on `-interp` and `-compiled`
+        - [ ] A test in `tests/` that fails before the fix
+    validations:
+      required: true

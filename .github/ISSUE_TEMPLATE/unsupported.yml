@@ -1,0 +1,75 @@
+name: TLA+ tlz does not handle
+description: Valid TLA+ that tlz refuses, or that the compiler refuses so the spec stays in the interpreter.
+title: "[unsupported] "
+labels: ["unsupported"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        An agent usually picks these up. This repository is public: if the spec is private, cut it down
+        to a small spec that shows the same construct.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`tlz -version`"
+      placeholder: tlz 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where it is refused
+      options:
+        - "interpreter: setup-error, kind unsupported"
+        - "compiler: refused, the spec falls back to the interpreter"
+        - "parser: parse error on valid TLA+"
+    validations:
+      required: true
+  - type: textarea
+    id: spec
+    attributes:
+      label: Spec
+      description: The smallest .tla that shows the construct.
+      render: tla
+    validations:
+      required: true
+  - type: textarea
+    id: cfg
+    attributes:
+      label: Config
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and message
+      description: |
+        The command and what it prints. For the compiler, `tlz --emit-zig OUTDIR Spec.tla` prints the reason,
+        and so does `tlz -v` (`path=interp (not compiled: ...)`).
+      render: shell
+      placeholder: |
+        $ tlz --emit-zig /tmp/out T.tla
+        Error: T.tla:5: tuple index must be a constant
+    validations:
+      required: true
+  - type: textarea
+    id: tlc
+    attributes:
+      label: What TLC or everystate does
+      description: Their result for the same spec (status, distinct and generated counts).
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact
+      description: How many specs or configs it blocks, their state counts and run times. Leaves out names from private projects.
+  - type: textarea
+    id: done
+    attributes:
+      label: Done when
+      value: |
+        - [ ] The spec above runs on the path that refused it, with the counts TLC/everystate give
+        - [ ] A test in `tests/` (the interpreter and the compiled path agree: `cmp_paths` in `tests/lang/run.sh`)
+    validations:
+      required: true
