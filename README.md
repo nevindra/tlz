@@ -80,6 +80,25 @@ All 142 configs exit with the same code as in everystate. Every passing config a
 
 Specs with `PROPERTIES` are compiled too. The compiled search records the state graph while it searches (each state's successors, which fairness actions step along each edge or are enabled, and the truth of the property's state predicates), then looks for a fair violation with the same SCC search as the interpreter. Each time the stored states have doubled it also looks among the states already fully expanded, and stops at once if it finds a violation. Model C with a liveness property (2.4 million states, the property holds) takes 3.9 s compiled against 9.4 s in the interpreter. The five configs of that spec that fail liveness stop after 0.1 to 0.8 s once their binary is built.
 
+**Public models.** The models everystate's own README benchmarks, on a 4-core Linux machine:
+wall time of the whole process, median of 3, with the binary already built. State counts are the
+same in both tools. `benchmarks/everystate/run.py` reproduces this. *Each tool's default
+workers: tlz 4, everystate 1 (single runs, not medians).
+
+| model | distinct states | workers | tlz | everystate 0.4.6 | speed-up |
+|---|---:|---:|---:|---:|---:|
+| Commit | 282,251 | 1 | **0.94 s** | 4.75 s | 5.1× |
+| Commit | | 4 | **0.37 s** | 2.06 s | 5.6× |
+| Philosophers | 128,889 | 1 | **0.28 s** | 1.05 s | 3.8× |
+| Philosophers | | 4 | **0.20 s** | 0.56 s | 2.8× |
+| Queue | 44,044 | 4 | **0.05 s** | 0.19 s | 3.8× |
+| MCBakery | 655,200 | 4 / 1* | **2.6 s** | 12.9 s | 5.0×* |
+| MCLamportMutex | 724,274 | 4 / 1* | **1.3 s** | 18.1 s | 13.5×* |
+
+Coverage is the gap: of the 122 tlaplus/Examples models everystate counts, tlz runs 41 to the
+expected result (everystate: 119). The rest stop with a setup error, mostly `INSTANCE`,
+`RECURSIVE`, `LAMBDA` and operators passed as arguments; none gives a wrong result.
+
 ## How it works
 
 ```
@@ -154,12 +173,12 @@ These are the same as TLC's, plus 98 and 99 for runs that stopped early.
 
 | | |
 |---|---|
-| **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records, functions and EXCEPT, `\X`, sequences, recursive operators and functions, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `TLCGet("level")`) |
-| **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`; `ASSUME` in the spec |
+| **Language** | operators, LET, IF and CASE, CHOOSE, set comprehension and set map, records (also records with different fields in one set, compiled too), functions and EXCEPT, `\X`, sequences and `\o`, user-defined infix operators (`a \prec b == ...`), recursive operators and functions, `EXTENDS` of Naturals, Integers, Sequences, FiniteSets and TLC (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `TLCGet("level")`), and of your own modules (`EXTENDS Spec` reads `Spec.tla` next to the spec). `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does |
+| **Config** | `INIT`/`NEXT`, `SPECIFICATION`, `CONSTANTS` (including model values, and `N <- Def` substitutions, also for operators with parameters and for `Nat` or `Seq`), `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `CHECK_DEADLOCK`; `ASSUME` / `AXIOM` in the spec |
 | **Semantics** | TLC's rules for splitting an action into branches, so that the generated count matches: `\/` and `\E` branch, `IF` and `CASE` pick one branch, and `P => Q` inside an action branches on `P`. A definition may be used before it is defined. |
 | **Temporal** | `[]P`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`, with `WF_v` and `SF_v` fairness |
 | **Simulation** | `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES) |
-| **Not yet** | `SYMMETRY`, `VIEW`, `INSTANCE` (reported as `kind: "unsupported"`) |
+| **Not yet** | `SYMMETRY`, `VIEW`, `INSTANCE`, `RECURSIVE`, `LAMBDA`, operators as arguments (`F(<, S)`), `ENABLED` in invariants (reported as `kind: "unsupported"` where tlz can tell) |
 
 ## Conformance checking
 
@@ -226,6 +245,7 @@ log conforms and a note says so. Invariants are not checked on states reached by
 - [x] Liveness in the compiled path
 - [x] Agent-first interface: structured traces, bounded runs, located errors with hints, `tlz eval`, simulation, `tlz mcp`
 - [ ] `[][A]_v` action properties in the compiled path (the compiler refuses them and the interpreter checks them)
+- [ ] `INSTANCE`, `RECURSIVE`, `LAMBDA` and operators as arguments (what most of the tlaplus/Examples models tlz cannot run yet need)
 - [ ] `SYMMETRY` and `VIEW`
 - [ ] Distributed checking across machines
 

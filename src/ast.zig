@@ -22,6 +22,7 @@ pub const Builtin = enum {
     tlc_get,
     permutations,
     sort_seq,
+    concat, // s \o t
 };
 
 pub const Ref = union(enum) {
@@ -162,3 +163,25 @@ pub const Module = struct {
         return null;
     }
 };
+
+/// Modules a spec EXTENDS (other than the standard ones) are read from their
+/// own files; the lines of the k-th such file are numbered from k * line_stride,
+/// so a node's line also says which file it is in.
+pub const line_stride: u32 = 1_000_000;
+
+pub const SrcFile = struct { path: []const u8, module: []const u8, src: []const u8 };
+
+/// files[0] is the spec itself; set once by main before the spec is resolved.
+pub var files: []const SrcFile = &.{};
+
+/// The file a line is in, when it is not the spec's own.
+pub fn fileOf(line: u32) ?SrcFile {
+    const k = line / line_stride;
+    if (k == 0 or k >= files.len) return null;
+    return files[k];
+}
+
+/// The line within its own file.
+pub fn localLine(line: u32) u32 {
+    return line % line_stride;
+}

@@ -106,18 +106,15 @@ pub const Parser = struct {
                 },
                 .kw_assume => {
                     _ = p.advance();
-                    var aname: ?[]const u8 = null;
-                    if (p.raw().tag == .ident and p.rawAt(1).tag == .def_eq) {
-                        aname = p.raw().text;
-                        _ = p.advance();
-                        _ = p.advance();
-                    }
-                    const first = p.raw();
-                    const e = try p.parseExpr(0);
-                    const last = p.toks[p.pos - 1];
-                    try assumes.append(p.a, .{ .node = e, .name = aname, .l1 = first.line, .c1 = first.col, .l2 = last.line, .c2 = last.col + @as(u32, @intCast(last.text.len)) - 1 });
+                    try p.assume(&assumes);
                 },
-                .ident => try defs.append(p.a, try p.parseDef()),
+                .ident => if (isProofWord(t.text)) {
+                    // theorems and proofs: TLC does not check them, and neither does tlz
+                    p.skipProof();
+                } else if (std.mem.eql(u8, t.text, "AXIOM") or std.mem.eql(u8, t.text, "ASSUMPTION")) {
+                    _ = p.advance();
+                    try p.assume(&assumes);
+                } else try defs.append(p.a, try p.parseDef()),
                 else => return p.fail("expected a definition"),
             }
         }
@@ -131,6 +128,63 @@ pub const Parser = struct {
         };
     }
 
+    fn assume(p: *Parser, assumes: *std.ArrayList(ast.Assume)) Error!void {
+        var aname: ?[]const u8 = null;
+        if (p.raw().tag == .ident and p.rawAt(1).tag == .def_eq) {
+            aname = p.raw().text;
+            _ = p.advance();
+            _ = p.advance();
+        }
+        const first = p.raw();
+        const e = try p.parseExpr(0);
+        const last = p.toks[p.pos - 1];
+        try assumes.append(p.a, .{ .node = e, .name = aname, .l1 = first.line, .c1 = first.col, .l2 = last.line, .c2 = last.col + @as(u32, @intCast(last.text.len)) - 1 });
+    }
+
+    const proof_words = [_][]const u8{ "THEOREM", "LEMMA", "PROPOSITION", "COROLLARY", "USE", "HIDE", "PROOF", "BY", "OBVIOUS", "OMITTED", "QED" };
+
+    fn isProofWord(w: []const u8) bool {
+        for (proof_words) |x| if (std.mem.eql(u8, w, x)) return true;
+        return false;
+    }
+
+    /// Skips a theorem (or USE / HIDE) and its proof: everything up to the next
+    /// unit of the module, which starts in column 1.
+    fn skipProof(p: *Parser) void {
+        _ = p.advance();
+        while (true) {
+            const t = p.raw();
+            if (t.tag == .eof) return;
+            if (t.col == 1) switch (t.tag) {
+                .sep, .end_module, .kw_extends, .kw_constant, .kw_variable, .kw_assume => return,
+                .ident => if (isProofWord(t.text) or p.startsDef()) return,
+                else => {},
+            };
+            _ = p.advance();
+        }
+    }
+
+    /// The identifier at pos starts a definition: Name ==, Name(..) ==, f[..] ==.
+    fn startsDef(p: *Parser) bool {
+        var i = p.pos + 1;
+        if (i >= p.toks.len) return false;
+        const open = p.toks[i].tag;
+        if (open == .def_eq) return true;
+        if (open != .lparen and open != .lbrack) return false;
+        const close: Tag = if (open == .lparen) .rparen else .rbrack;
+        var depth: u32 = 0;
+        while (i < p.toks.len) : (i += 1) {
+            const tg = p.toks[i].tag;
+            if (tg == open) depth += 1;
+            if (tg == close) {
+                depth -= 1;
+                if (depth == 0) return i + 1 < p.toks.len and p.toks[i + 1].tag == .def_eq;
+            }
+            if (tg == .eof) return false;
+        }
+        return false;
+    }
+
     fn identList(p: *Parser, out: *std.ArrayList([]const u8)) Error!void {
         while (true) {
             const t = try p.expect(.ident, "expected identifier");
@@ -139,8 +193,33 @@ pub const Parser = struct {
         }
     }
 
+    /// The precedence of an infix \op, as in the TLA+ book (most user operators: 5).
+    fn userInfixBp(op: []const u8) u8 {
+        const tbl = [_]struct { []const u8, u8 }{
+            .{ "\\o", 13 },     .{ "\\circ", 13 },   .{ "\\cdot", 13 },  .{ "\\star", 13 },
+            .{ "\\bullet", 13 }, .{ "\\bigcirc", 13 }, .{ "\\otimes", 13 }, .{ "\\odot", 13 },
+            .{ "\\oslash", 13 }, .{ "\\uplus", 9 },     .{ "\\sqcap", 9 },   .{ "\\sqcup", 9 },
+            .{ "\\oplus", 10 },  .{ "\\ominus", 11 },
+        };
+        for (tbl) |e| if (std.mem.eql(u8, e[0], op)) return e[1];
+        return 5;
+    }
+
     fn parseDef(p: *Parser) Error!*ast.Def {
         const name_tok = try p.expect(.ident, "expected definition name");
+        if (p.peekTag() == .infix_op) {
+            // a \op b == body
+            const op = p.advance();
+            const rhs = try p.expect(.ident, "expected the right operand's name");
+            _ = try p.expect(.def_eq, "expected ==");
+            const body = try p.parseExpr(0);
+            const ps = try p.a.alloc([]const u8, 2);
+            ps[0] = name_tok.text;
+            ps[1] = rhs.text;
+            const d = try p.a.create(ast.Def);
+            d.* = .{ .name = op.text, .params = ps, .body = body, .line = name_tok.line };
+            return d;
+        }
         var params: std.ArrayList([]const u8) = .empty;
         if (p.accept(.lparen)) {
             while (true) {
@@ -226,6 +305,18 @@ pub const Parser = struct {
                     continue;
                 },
                 else => {},
+            }
+            if (t.tag == .infix_op) {
+                // a \op b: an application of the (user-defined or standard) operator \op
+                const bp = userInfixBp(t.text);
+                if (bp < min_bp) break;
+                _ = p.advance();
+                const rhs = try p.parseExpr(bp + 1);
+                const args = try p.a.alloc(*Node, 2);
+                args[0] = lhs;
+                args[1] = rhs;
+                lhs = try p.node(t.line, .{ .app = .{ .name = t.text, .args = args } });
+                continue;
             }
             const inf = infixOf(t.tag) orelse break;
             if (inf.bp < min_bp) break;
@@ -571,6 +662,12 @@ pub const Parser = struct {
 };
 
 pub fn parse(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ast.Module {
+    return parseAt(a, src, 0, diag);
+}
+
+/// parse, numbering the lines from `base` (see ast.line_stride); the diag's
+/// line is the one in the file.
+pub fn parseAt(a: std.mem.Allocator, src: []const u8, base: u32, diag: *Diag) Error!ast.Module {
     var lex_msg: []const u8 = "";
     var lex_line: u32 = 0;
     const toks = lx.tokenize(a, src, &lex_msg, &lex_line) catch |e| switch (e) {
@@ -580,9 +677,12 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ast.Modul
         },
         else => |x| return x,
     };
+    if (base > 0) for (toks) |*t| {
+        t.line += base;
+    };
     var p = Parser{ .a = a, .toks = toks };
     return p.parseModule() catch |e| {
-        if (e == error.ParseError) diag.* = .{ .msg = p.err_msg, .line = p.err_tok.line, .col = p.err_tok.col, .near = p.err_tok.text };
+        if (e == error.ParseError) diag.* = .{ .msg = p.err_msg, .line = p.err_tok.line - base, .col = p.err_tok.col, .near = p.err_tok.text };
         return e;
     };
 }

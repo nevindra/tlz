@@ -101,6 +101,33 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
     }
 }
 
+/// A value of type T with nothing in it: the fields a variant record lacks.
+/// Lines of modules the spec extends are numbered from k * line_stride (k: the
+/// k-th -file); see ast.line_stride.
+const line_stride: u32 = 1_000_000;
+
+pub fn zero(comptime T: type) T {
+    switch (@typeInfo(T)) {
+        .bool => return false,
+        .int => return 0,
+        .@"enum" => return @enumFromInt(0),
+        .pointer => return &.{},
+        .@"struct" => |s| {
+            var v: T = undefined;
+            inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = zero(FT);
+            return v;
+        },
+        else => @compileError("no zero of " ++ @typeName(T)),
+    }
+}
+
+/// Field i of a record is there: always, except in a variant (a struct with
+/// the mask `__has` first, whose bit i-1 is field i).
+inline fn present(comptime T: type, v: T, comptime i: usize) bool {
+    if (comptime !@hasField(T, "__has")) return true;
+    return v.__has & (@as(i64, 1) << @intCast(i - 1)) != 0;
+}
+
 fn lessThan(comptime T: type) fn (void, T, T) bool {
     return struct {
         fn lt(_: void, x: T, y: T) bool {
@@ -440,8 +467,12 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                 try w.writeAll(">>");
             } else {
                 try w.writeAll("[");
+                var first = true;
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
-                    if (i > 0) try w.writeAll(", ");
+                    if (comptime std.mem.eql(u8, f, "__has")) continue;
+                    if (!present(T, v, i)) continue;
+                    if (!first) try w.writeAll(", ");
+                    first = false;
                     try w.print("{s} |-> ", .{f});
                     try print(FT, @field(v, f), names, w);
                 }
@@ -517,12 +548,17 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
             }
             try w.writeAll(if (s.is_tuple) "<<" else "[");
             comptime var off: usize = 1;
+            var first = true;
             inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                if (comptime std.mem.eql(u8, f, "__has")) continue;
                 const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
                 off += fsh.len;
-                if (i > 0) try w.writeAll(", ");
-                if (!s.is_tuple) try w.print("{s} |-> ", .{f});
-                try printS(FT, fsh, @field(v, f), names, w);
+                if (present(T, v, i)) {
+                    if (!first) try w.writeAll(", ");
+                    first = false;
+                    if (!s.is_tuple) try w.print("{s} |-> ", .{f});
+                    try printS(FT, fsh, @field(v, f), names, w);
+                }
             }
             try w.writeAll(if (s.is_tuple) ">>" else "]");
         },
@@ -596,11 +632,16 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                 try w.writeByte(']');
             } else {
                 try w.writeByte('{');
+                var first = true;
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
-                    if (i > 0) try w.writeByte(',');
-                    try jsonStr(w, f);
-                    try w.writeByte(':');
-                    try printJson(FT, @field(v, f), names, w);
+                    if (comptime std.mem.eql(u8, f, "__has")) continue;
+                    if (present(T, v, i)) {
+                        if (!first) try w.writeByte(',');
+                        first = false;
+                        try jsonStr(w, f);
+                        try w.writeByte(':');
+                        try printJson(FT, @field(v, f), names, w);
+                    }
                 }
                 try w.writeByte('}');
             }
@@ -1342,7 +1383,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     var json = false;
     var no_deadlock = false;
     var ro = RunOpts{ .threads = 1, .io = io };
-    var spec_file: ?[]const u8 = null;
+    // -file, once per file: the spec, then the modules it extends (their
+    // lines are numbered from k * line_stride)
+    var spec_files: [64][]const u8 = undefined;
+    var nfiles: usize = 0;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const x = args[i];
@@ -1360,7 +1404,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             no_deadlock = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-file")) {
             i += 1;
-            spec_file = args[i];
+            if (nfiles < spec_files.len) {
+                spec_files[nfiles] = args[i];
+                nfiles += 1;
+            }
         } else if (std.mem.eql(u8, x, "-progress")) {
             ro.progress = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-maxstates")) {
@@ -1421,10 +1468,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             if (json) {
                 try w.print("{{\"status\":\"error\",\"message\":", .{});
                 try jsonStr(w, c.err_msg);
-                if (c.err_line > 0) try w.print(",\"line\":{d}", .{c.err_line});
+                if (c.err_line > 0) try w.print(",\"line\":{d}", .{c.err_line % line_stride});
                 try w.print(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ version, schema });
                 try w.flush();
-            } else std.debug.print("Error: line {d}: {s}\n", .{ c.err_line, c.err_msg });
+            } else std.debug.print("Error: line {d}: {s}\n", .{ c.err_line % line_stride, c.err_msg });
             return 255;
         };
     }
@@ -1456,11 +1503,12 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
         if (res.outcome == .eval_error) {
             try w.writeAll(",\"message\":");
             try jsonStr(w, res.err_msg);
-            if (spec_file) |f| {
+            const k = res.err_line / line_stride;
+            if (k < nfiles) {
                 try w.writeAll(",\"file\":");
-                try jsonStr(w, f);
+                try jsonStr(w, spec_files[k]);
             }
-            if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line});
+            if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line % line_stride});
             if (res.trace != null) try w.writeAll(",\"hint\":\"the error happened while expanding the last state of the trace (computing its successors or checking them)\"");
         }
         if (res.outcome == .bound) {
@@ -1565,7 +1613,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             if (res.stutter) try w.print("Stuttering\n\n", .{});
         },
         .eval_error => {
-            try w.print("Error: line {d}: {s}\n", .{ res.err_line, res.err_msg });
+            try w.print("Error: line {d}: {s}\n", .{ res.err_line % line_stride, res.err_msg });
             if (res.trace) |trace| {
                 try w.print("Error: The error happened while expanding the last state of this behavior:\n", .{});
                 for (trace, 0..) |st, k| {

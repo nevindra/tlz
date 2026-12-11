@@ -61,6 +61,7 @@ pub const Tag = enum {
     div, // \div
     exists, // \E
     forall, // \A
+    infix_op, // any other \word: a user-defined infix operator, or \o
     // keywords
     kw_module,
     kw_extends,
@@ -263,7 +264,7 @@ pub const Lexer = struct {
             while (j < s.len and std.ascii.isAlphabetic(s[j])) j += 1;
             if (j > l.i + 1) {
                 if (backslash_ops.get(s[l.i + 1 .. j])) |t| return tok(l, t, j - l.i, start, line, c0);
-                return l.fail("unknown \\ operator");
+                return tok(l, .infix_op, j - l.i, start, line, c0);
             }
             return tok(l, .setminus, 1, start, line, c0);
         }

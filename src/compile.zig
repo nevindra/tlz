@@ -34,7 +34,24 @@ pub const Ty = union(enum) {
     rec: []const RF,
     func: struct { k: *const Ty, v: *const Ty },
 };
-pub const RF = struct { id: u32, ty: *const Ty };
+/// A record field. `opt`: the record is a variant (see Compiler.variants): every
+/// field is optional, and the Zig struct has a mask `__has` of the present ones.
+pub const RF = struct { id: u32, ty: *const Ty, opt: bool = false };
+
+fn fieldIndex(fs: []const RF, id: u32) ?usize {
+    for (fs, 0..) |f, i| if (f.id == id) return i;
+    return null;
+}
+
+/// The bit of field `id` in a variant's mask.
+fn fieldBit(fs: []const RF, id: u32) ?u64 {
+    const i = fieldIndex(fs, id) orelse return null;
+    return @as(u64, 1) << @intCast(i);
+}
+
+fn isVariant(fs: []const RF) bool {
+    return fs.len > 0 and fs[0].opt;
+}
 const T = *const Ty;
 
 const t_unknown: T = &Ty{ .unknown = {} };
@@ -54,7 +71,7 @@ fn tyEql(a: T, b: T) bool {
             if (!tyEql(x, y)) break false;
         } else true,
         .rec => |fs| fs.len == b.rec.len and for (fs, b.rec) |x, y| {
-            if (x.id != y.id or !tyEql(x.ty, y.ty)) break false;
+            if (x.id != y.id or x.opt != y.opt or !tyEql(x.ty, y.ty)) break false;
         } else true,
         .func => |f| tyEql(f.k, b.func.k) and tyEql(f.v, b.func.v),
     };
@@ -132,6 +149,10 @@ pub const Compiler = struct {
     /// values are all typed as functions STRING -> V instead
     demoted: std.ArrayList([]const u32) = .empty,
     restart: bool = false,
+    /// variant record types: records with different fields that meet (in one
+    /// set, say). Each is a rec type whose fields are all optional; every
+    /// record whose fields it includes gets that type.
+    variants: std.ArrayList(T) = .empty,
     /// every definition that may be an invariant (a state predicate), so one
     /// binary serves every cfg of the spec; the cfg picks them at run time
     cands: std.ArrayList(Cand) = .empty,
@@ -146,6 +167,8 @@ pub const Compiler = struct {
     /// action labels of Next's successors, by the interpreter's rule (see
     /// eval.Ctx.actLabeled): on while generating Next, the current label, whether
     /// this is a branch of a disjunction or \E, and the labels used
+    /// compiling a fairness action (its successors must assign every variable)
+    in_fair: u32 = 0,
     lab_on: bool = false,
     lab: u32 = 0,
     lab_branch: bool = false,
@@ -222,12 +245,16 @@ pub const Compiler = struct {
                 },
                 else => {},
             },
-            .rec => |fs| if (b.* == .rec and b.rec.len == fs.len) {
-                const out = try c.a.alloc(RF, fs.len);
-                for (out, fs, b.rec) |*o, x, y| {
-                    if (x.id != y.id) break;
-                    o.* = .{ .id = x.id, .ty = try c.join(line, x.ty, y.ty) };
-                } else return c.recOrFunc(line, out);
+            .rec => |fs| if (b.* == .rec) {
+                if (b.rec.len == fs.len and isVariant(fs) == isVariant(b.rec)) {
+                    const out = try c.a.alloc(RF, fs.len);
+                    for (out, fs, b.rec) |*o, x, y| {
+                        if (x.id != y.id) break;
+                        o.* = .{ .id = x.id, .ty = try c.join(line, x.ty, y.ty), .opt = x.opt };
+                    } else return c.recOrFunc(line, out);
+                }
+                // records with different fields (or the same in another order)
+                return c.variantJoin(line, fs, b.rec);
             },
             .func => |f| if (b.* == .func) return c.mk(.{ .func = .{ .k = try c.join(line, f.k, b.func.k), .v = try c.join(line, f.v, b.func.v) } }),
             else => {},
@@ -249,7 +276,15 @@ pub const Compiler = struct {
 
     /// A record type, or a function on its field names when the shape is demoted.
     fn recOrFunc(c: *Compiler, line: u32, fs: []const RF) Err!T {
-        if (!c.isDemoted(fs)) return c.mk(.{ .rec = fs });
+        if (!c.isDemoted(fs)) {
+            if (!isVariant(fs)) if (c.familyOf(fs)) |k| {
+                return c.intoFamily(line, k, fs) catch |e| switch (e) {
+                    error.CompileFailed => c.mk(.{ .rec = fs }),
+                    else => e,
+                };
+            };
+            return c.mk(.{ .rec = fs });
+        }
         var v: T = t_unknown;
         for (fs) |f| v = try c.join(line, v, f.ty);
         return c.mk(.{ .func = .{ .k = t_str, .v = v } });
@@ -265,6 +300,78 @@ pub const Compiler = struct {
         var v = f.func.v;
         for (fs) |x| v = try c.join(line, v, x.ty);
         return c.mk(.{ .func = .{ .k = try c.join(line, t_str, f.func.k), .v = v } });
+    }
+
+    /// The variant family whose fields include all of fs's, if any.
+    fn familyOf(c: *Compiler, fs: []const RF) ?usize {
+        for (c.variants.items, 0..) |v, k| {
+            const all = for (fs) |f| {
+                if (fieldIndex(v.rec, f.id) == null) break false;
+            } else true;
+            if (all) return k;
+        }
+        return null;
+    }
+
+    /// The family's type, with the types of the fields fs has joined in.
+    fn intoFamily(c: *Compiler, line: u32, k: usize, fs: []const RF) Err!T {
+        const ft = c.variants.items[k];
+        const out = try c.a.dupe(RF, ft.rec);
+        for (fs) |f| {
+            const j = fieldIndex(out, f.id).?;
+            out[j].ty = try c.join(line, out[j].ty, f.ty);
+        }
+        const t = try c.mk(.{ .rec = out });
+        if (!tyEql(t, ft)) {
+            c.variants.items[k] = t;
+            c.changed = true;
+        }
+        return t;
+    }
+
+    /// Two records with different fields: both become one variant type, whose
+    /// fields are all of theirs (and of the families they belong to).
+    fn variantJoin(c: *Compiler, line: u32, xs: []const RF, ys: []const RF) Err!T {
+        var fields: std.ArrayList(RF) = .empty;
+        const add = struct {
+            fn f(cc: *Compiler, l: u32, out: *std.ArrayList(RF), src: []const RF) Err!void {
+                for (src) |x| {
+                    if (fieldIndex(out.items, x.id)) |j| {
+                        out.items[j].ty = try cc.join(l, out.items[j].ty, x.ty);
+                    } else try out.append(cc.a, .{ .id = x.id, .ty = x.ty, .opt = true });
+                }
+            }
+        }.f;
+        try add(c, line, &fields, xs);
+        try add(c, line, &fields, ys);
+        // absorb the families that share a field with it
+        var k: usize = 0;
+        var max_old: usize = 0;
+        while (k < c.variants.items.len) {
+            const v = c.variants.items[k].rec;
+            const shares = for (v) |f| {
+                if (fieldIndex(fields.items, f.id) != null) break true;
+            } else false;
+            if (!shares) {
+                k += 1;
+                continue;
+            }
+            try add(c, line, &fields, v);
+            max_old = @max(max_old, v.len);
+            _ = c.variants.orderedRemove(k);
+            k = 0;
+        }
+        if (fields.items.len > 63) return c.fail(line, "records with more than 63 different fields in one set", .{});
+        std.mem.sort(RF, fields.items, {}, struct {
+            fn lt(_: void, a: RF, b: RF) bool {
+                return a.id < b.id;
+            }
+        }.lt);
+        const t = try c.mk(.{ .rec = fields.items });
+        try c.variants.append(c.a, t);
+        // the records already typed must become the variant: infer again
+        if (max_old != fields.items.len) c.restart = true;
+        return t;
     }
 
     fn joinOpt(c: *Compiler, line: u32, a: T, b: ?T) Err!T {
@@ -464,9 +571,19 @@ pub const Compiler = struct {
             .rec => |fs| {
                 var s: std.ArrayList(u8) = .empty;
                 try s.print(c.a, "{s}{{", .{try c.zt(t)});
+                if (isVariant(fs)) {
+                    var mask: u64 = 0;
+                    for (fs) |f| if (V.apply(v.func, .{ .str = f.id }) != null) {
+                        mask |= fieldBit(fs, f.id).?;
+                    };
+                    try s.print(c.a, ".@\"__has\" = {d}, ", .{mask});
+                }
                 for (fs, 0..) |f, i| {
                     if (i > 0) try s.appendSlice(c.a, ", ");
-                    const x = V.apply(v.func, .{ .str = f.id }) orelse return c.fail(0, "record constant lacks a field", .{});
+                    const x = V.apply(v.func, .{ .str = f.id }) orelse if (f.opt) {
+                        try s.print(c.a, ".@\"{s}\" = rt.zero({s})", .{ c.name(f.id), try c.zt(f.ty) });
+                        continue;
+                    } else return c.fail(0, "record constant lacks a field", .{});
                     try s.print(c.a, ".@\"{s}\" = {s}", .{ c.name(f.id), try c.lit(x, f.ty) });
                 }
                 try s.appendSlice(c.a, "}");
@@ -934,8 +1051,19 @@ pub const Compiler = struct {
             .record => |fs| {
                 const rfs = try c.a.alloc(RF, fs.len);
                 var s: std.ArrayList(u8) = .empty;
+                // the variant it belongs to gives the fields' types
+                const fam: ?[]const RF = blk: {
+                    if (expect) |t| if (t.* == .rec and isVariant(t.rec)) break :blk t.rec;
+                    for (c.variants.items) |v| {
+                        const all = for (fs) |f| {
+                            if (fieldIndex(v.rec, f.id) == null) break false;
+                        } else true;
+                        if (all) break :blk v.rec;
+                    }
+                    break :blk null;
+                };
                 for (fs, rfs, 0..) |f, *rf, i| {
-                    const ex: ?T = if (expect) |t| (if (t.* == .rec and t.rec.len == fs.len) t.rec[i].ty else if (t.* == .func) t.func.v else null) else null;
+                    const ex: ?T = if (fam) |vf| (if (fieldIndex(vf, f.id)) |j| vf[j].ty else null) else if (expect) |t| (if (t.* == .rec and t.rec.len == fs.len) t.rec[i].ty else if (t.* == .func) t.func.v else null) else null;
                     const v = try c.expr(f.e, env, path, ex);
                     rf.* = .{ .id = f.id, .ty = v.ty };
                     if (i > 0) try s.appendSlice(c.a, ", ");
@@ -944,7 +1072,7 @@ pub const Compiler = struct {
                 const rt_ = try c.recOrFunc(n.line, rfs);
                 if (!c.final) return .{ .code = "", .ty = rt_ };
                 if (rt_.* == .func) return .{ .code = try c.funcOfFields(rt_, rfs, s.items), .ty = rt_ };
-                return .{ .code = try c.pr("{s}{{ {s} }}", .{ try c.zt(rt_), s.items }), .ty = rt_ };
+                return .{ .code = try c.recInit(rt_, rfs, s.items), .ty = rt_ };
             },
             .record_set => |fs| {
                 const bs = try c.a.alloc(ast.Bind, fs.len);
@@ -969,7 +1097,7 @@ pub const Compiler = struct {
                     if (k > 0) try init_.appendSlice(c.a, ", ");
                     try init_.print(c.a, ".@\"{s}\" = {s}", .{ fl.name, code });
                 }
-                const elem = if (rty.* == .func) try c.funcOfFields(rty, rfs, init_.items) else try c.pr("{s}{{ {s} }}", .{ rn, init_.items });
+                const elem = if (rty.* == .func) try c.funcOfFields(rty, rfs, init_.items) else try c.recInit(rty, rfs, init_.items);
                 const lbl = try c.fresh("b");
                 const out = try c.fresh("o");
                 return .{ .code = try c.pr("({s}: {{ var {s}: std.ArrayList({s}) = .empty; {s}try {s}.append(c.a, {s}); {s}break :{s} @as([]const {s}, rt.normalize({s}, {s}.items)); }})", .{
@@ -984,7 +1112,8 @@ pub const Compiler = struct {
                 if (f.ty.* == .rec and x.args.len == 1) {
                     const kx = try c.expr(x.args[0], env, path, t_str);
                     if (kx.sid orelse strLit(x.args[0])) |id| {
-                        for (f.ty.rec) |fl| if (fl.id == id) return .{ .code = try c.pr("{s}.@\"{s}\"", .{ f.code, c.name(id) }), .ty = fl.ty };
+                        for (f.ty.rec) |fl| if (fl.id == id) return .{ .code = if (c.final) try c.fieldGet(n.line, f.ty.rec, f.code, id) else "", .ty = fl.ty };
+                        if (!c.final) return c.unknownEx(n, "a record field");
                         return c.fail(n.line, "record has no field {s}", .{c.name(id)});
                     }
                 }
@@ -1025,7 +1154,7 @@ pub const Compiler = struct {
                         const rn = try c.fresh("r");
                         const lbl = try c.fresh("b");
                         var arms: std.ArrayList(u8) = .empty;
-                        for (fs) |fl| try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d}))) break :{s} {s}.@\"{s}\"; ", .{ kn, fl.id, lbl, rn, c.name(fl.id) });
+                        for (fs) |fl| try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d})){s}) break :{s} {s}.@\"{s}\"; ", .{ kn, fl.id, if (isVariant(fs)) try c.pr(" and {s}.@\"__has\" & {d} != 0", .{ rn, fieldBit(fs, fl.id).? }) else "", lbl, rn, c.name(fl.id) });
                         return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s} = {s}; {s}return c.fail({d}, \"argument outside the function's domain\"); }})", .{
                             lbl, rn, f.code, kn, k.code, arms.items, n.line,
                         }), .ty = vt };
@@ -1038,8 +1167,8 @@ pub const Compiler = struct {
                 const r = try c.expr(x.e, env, path, null);
                 switch (r.ty.*) {
                     .rec => |fs| for (fs) |f| {
-                        if (f.id == x.id) return .{ .code = try c.pr("{s}.@\"{s}\"", .{ r.code, x.field }), .ty = f.ty };
-                    } else return c.fail(n.line, "record has no field {s}", .{x.field}),
+                        if (f.id == x.id) return .{ .code = if (c.final) try c.fieldGet(n.line, fs, r.code, x.id) else "", .ty = f.ty };
+                    } else if (!c.final) return c.unknownEx(n, "a record field") else return c.fail(n.line, "record has no field {s}", .{x.field}),
                     .func => |ft| {
                         if (!c.final) return .{ .code = "", .ty = ft.v };
                         return .{ .code = try c.pr("(rt.apply(rt.Str, {s}, {s}, @as(rt.Str, @enumFromInt({d}))) orelse return c.fail({d}, \"record has no field {s}\"))", .{
@@ -1179,6 +1308,30 @@ pub const Compiler = struct {
 
     /// A demoted record value: keys are the field names (sorted ids), `inits`
     /// the `.@"f" = code` list in field order.
+    /// A record value of type t with the fields fs (inits: `.@"f" = code, ...`);
+    /// a variant also gets its mask, and zeroes for the fields it lacks.
+    fn recInit(c: *Compiler, t: T, fs: []const RF, inits: []const u8) Err![]const u8 {
+        if (!isVariant(t.rec)) return c.pr("{s}{{ {s} }}", .{ try c.zt(t), inits });
+        var mask: u64 = 0;
+        var s: std.ArrayList(u8) = .empty;
+        for (fs) |f| mask |= fieldBit(t.rec, f.id).?;
+        try s.print(c.a, "{s}{{ .@\"__has\" = {d}", .{ try c.zt(t), mask });
+        if (inits.len > 0) try s.print(c.a, ", {s}", .{inits});
+        for (t.rec) |f| if (fieldIndex(fs, f.id) == null) try s.print(c.a, ", .@\"{s}\" = rt.zero({s})", .{ c.name(f.id), try c.zt(f.ty) });
+        try s.appendSlice(c.a, " }");
+        return s.items;
+    }
+
+    /// r.f of a record: a variant's field may be missing.
+    fn fieldGet(c: *Compiler, line: u32, fs: []const RF, code: []const u8, id: u32) Err![]const u8 {
+        if (!isVariant(fs)) return c.pr("{s}.@\"{s}\"", .{ code, c.name(id) });
+        const lbl = try c.fresh("b");
+        const r = try c.fresh("r");
+        return c.pr("({s}: {{ const {s} = {s}; if ({s}.@\"__has\" & {d} == 0) return c.fail({d}, \"record has no field {s}\"); break :{s} {s}.@\"{s}\"; }})", .{
+            lbl, r, code, r, fieldBit(fs, id).?, line, c.name(id), lbl, r, c.name(id),
+        });
+    }
+
     fn funcOfFields(c: *Compiler, t: T, fs: []const RF, inits: []const u8) Err![]const u8 {
         const vn = try c.zt(t.func.v);
         var keys: std.ArrayList(u8) = .empty;
@@ -1239,12 +1392,18 @@ pub const Compiler = struct {
                 };
                 const fi = for (fs, 0..) |f, i| {
                     if (f.id == fl.id) break i;
-                } else return c.fail(n.line, "record has no field {s}", .{fl.name});
+                } else {
+                    // the record's type may still grow into a variant
+                    if (!c.final) return .{ .code = "", .ty = base.ty };
+                    return c.fail(n.line, "record has no field {s}", .{fl.name});
+                };
                 const r = try c.fresh("r");
                 const inner = try c.update(n, .{ .code = try c.pr("{s}.@\"{s}\"", .{ r, fl.name }), .ty = fs[fi].ty }, path_[1..], val, env, path);
                 if (!c.final) return .{ .code = "", .ty = base.ty };
-                return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; {s}.@\"{s}\" = {s}; break :{s} {s}; }})", .{
-                    lbl, r, try c.zt(base.ty), base.code, r, fl.name, inner.code, lbl, r,
+                // EXCEPT on a field the record lacks leaves it as it is
+                const has_guard = if (isVariant(fs)) try c.pr("if ({s}.@\"__has\" & {d} != 0) ", .{ r, fieldBit(fs, fl.id).? }) else "";
+                return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; {s}{s}.@\"{s}\" = {s}; break :{s} {s}; }})", .{
+                    lbl, r, try c.zt(base.ty), base.code, has_guard, r, fl.name, inner.code, lbl, r,
                 }), .ty = base.ty };
             },
             .index => |args| {
@@ -1265,7 +1424,7 @@ pub const Compiler = struct {
                     for (fs) |fl| {
                         const inner = try c.update(n, .{ .code = try c.pr("{s}.@\"{s}\"", .{ r, c.name(fl.id) }), .ty = fl.ty }, path_[1..], val, env, path);
                         if (!tyEql(inner.ty, fl.ty) and known(inner.ty)) return c.fail(n.line, "EXCEPT with a run-time key on a record whose fields differ in type", .{});
-                        try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d}))) {{ {s}.@\"{s}\" = {s}; }} ", .{ kn, fl.id, r, c.name(fl.id), inner.code });
+                        try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d})){s}) {{ {s}.@\"{s}\" = {s}; }} ", .{ kn, fl.id, if (isVariant(fs)) try c.pr(" and {s}.@\"__has\" & {d} != 0", .{ r, fieldBit(fs, fl.id).? }) else "", r, c.name(fl.id), inner.code });
                     }
                     if (!c.final) return .{ .code = "", .ty = base.ty };
                     return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; const {s}: rt.Str = {s}; {s}break :{s} {s}; }})", .{
@@ -1477,6 +1636,15 @@ pub const Compiler = struct {
                     .unknown => return "true",
                     else => return "false",
                 };
+                if (isVariant(rfs)) {
+                    var mask: u64 = 0;
+                    for (fs) |f| mask |= fieldBit(rfs, f.id) orelse return "false";
+                    var out: std.ArrayList(u8) = .empty;
+                    try out.print(c.a, "({s}.@\"__has\" == {d}", .{ x.code, mask });
+                    for (fs) |f| try out.print(c.a, " and {s}", .{try c.inCode(.{ .code = try c.pr("{s}.@\"{s}\"", .{ x.code, f.name }), .ty = rfs[fieldIndex(rfs, f.id).?].ty }, f.e, env, path)});
+                    try out.appendSlice(c.a, ")");
+                    return out.items;
+                }
                 if (rfs.len != fs.len) return "false";
                 var out: std.ArrayList(u8) = .empty;
                 try out.appendSlice(c.a, "(true");
@@ -1514,6 +1682,25 @@ pub const Compiler = struct {
             },
             .is_finite_set => return .{ .code = "true", .ty = t_bool },
             .print, .print_t, .assert, .to_string, .tlc_get, .permutations, .sort_seq => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .concat => {
+                const s1 = try c.expr(args[0], env, path, expect);
+                const s2 = try c.expr(args[1], env, path, try c.joinOpt(n.line, s1.ty, expect));
+                var et: T = t_unknown;
+                for ([_]T{ s1.ty, s2.ty }) |t| et = try c.join(n.line, et, switch (t.*) {
+                    .seq => |e| e,
+                    .tuple => |ts| blk: {
+                        var e: T = t_unknown;
+                        for (ts) |x| e = try c.join(n.line, e, x);
+                        break :blk e;
+                    },
+                    .unknown => t_unknown,
+                    else => return c.fail(n.line, "\\o of a {s}", .{try c.describe(t)}),
+                });
+                const st = try c.mk(.{ .seq = et });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const en = try c.zt(et);
+                return .{ .code = try c.pr("@as([]const {s}, try std.mem.concat(c.a, {s}, &.{{ @as([]const {s}, {s}), @as([]const {s}, {s}) }}))", .{ en, en, en, s1.code, en, s2.code }), .ty = st };
+            },
             .append => {
                 const sq = try c.expr(args[0], env, path, expect);
                 const x = try c.expr(args[1], env, path, if (sq.ty.* == .seq) sq.ty.seq else null);
@@ -1559,7 +1746,9 @@ pub const Compiler = struct {
         var mask: u64 = 0;
         try s.appendSlice(c.a, "try w.emit(.{ ");
         for (path.nx, 0..) |nx, i| {
-            const code = nx orelse return c.pr("if (c.on) return c.fail(0, \"successor state does not assign variable '{s}'\"); ", .{c.p.var_names[i]});
+            const code = nx orelse if (c.in_fair > 0)
+                return c.fail(c.in_fair, "a fairness action that leaves '{s}' unassigned is not supported by the compiler yet", .{c.p.var_names[i]})
+            else return c.pr("if (c.on) return c.fail(0, \"successor state does not assign variable '{s}'\"); ", .{c.p.var_names[i]});
             if (path.same[i]) mask |= @as(u64, 1) << @intCast(i);
             try s.print(c.a, ".@\"{s}\" = {s}, ", .{ c.p.var_names[i], code });
         }
@@ -1818,6 +2007,8 @@ pub const Compiler = struct {
         for (lv.fair, fair, subs) |f, *code, *sub| {
             const env = try c.liveEnv(f.env);
             var pth = try c.freshPath();
+            c.in_fair = @max(f.a.line, 1);
+            defer c.in_fair = 0;
             code.* = try c.act(f.a, env, null, &pth);
             sub.* = if (f.all_vars) "" else try c.subChanged(f, env);
         }
@@ -2053,13 +2244,39 @@ fn encodeValue(c: *Compiler, out: *std.ArrayList(u8), v: Value, t: T) Err!void {
             for (xs) |x| try encodeValue(c, out, x, e);
         },
         .tuple => |ts| for (v.seq, ts) |x, et| try encodeValue(c, out, x, et),
-        .rec => |fs| for (fs) |f| try encodeValue(c, out, V.apply(v.func, .{ .str = f.id }).?, f.ty),
+        .rec => |fs| {
+            if (isVariant(fs)) {
+                var mask: u64 = 0;
+                for (fs) |f| if (V.apply(v.func, .{ .str = f.id }) != null) {
+                    mask |= fieldBit(fs, f.id).?;
+                };
+                try putVar(out, a, mask << 1); // zigzag of a non-negative i64
+            }
+            for (fs) |f| {
+                if (V.apply(v.func, .{ .str = f.id })) |x| try encodeValue(c, out, x, f.ty) else try encodeZero(c, out, f.ty);
+            }
+        },
         .func => |ft| {
             try putVar(out, a, v.func.keys.len);
             for (v.func.keys) |k| try encodeValue(c, out, k, ft.k);
             try putVar(out, a, v.func.vals.len);
             for (v.func.vals) |x| try encodeValue(c, out, x, ft.v);
         },
+        .unknown => return c.fail(0, "constant of unknown type", .{}),
+    }
+}
+
+/// rt.zero(T) in rt's encoding.
+fn encodeZero(c: *Compiler, out: *std.ArrayList(u8), t: T) Err!void {
+    const a = c.a;
+    switch (t.*) {
+        .boolean, .int, .str, .model, .set, .seq => try out.append(a, 0),
+        .tuple => |ts| for (ts) |et| try encodeZero(c, out, et),
+        .rec => |fs| {
+            if (isVariant(fs)) try out.append(a, 0);
+            for (fs) |f| try encodeZero(c, out, f.ty);
+        },
+        .func => try out.appendSlice(a, &.{ 0, 0 }),
         .unknown => return c.fail(0, "constant of unknown type", .{}),
     }
 }
@@ -2239,6 +2456,7 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     while (i < c.recs.items.len) : (i += 1) {
         const r = c.recs.items[i];
         try out.print(a, "const {s} = struct {{ ", .{r.name});
+        if (isVariant(r.ty.rec)) try out.appendSlice(a, "@\"__has\": i64, ");
         for (r.ty.rec) |f| try out.print(a, "@\"{s}\": {s}, ", .{ c.name(f.id), try c.zt(f.ty) });
         try out.appendSlice(a, "};\n");
     }

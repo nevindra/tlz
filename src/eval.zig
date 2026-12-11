@@ -80,7 +80,13 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "TLCGet", .tlc_get },
     .{ "Permutations", .permutations },
     .{ "SortSeq", .sort_seq },
+    .{ "\\o", .concat },
+    .{ "\\circ", .concat },
 });
+
+pub fn isBuiltin(name: []const u8) bool {
+    return builtins.get(name) != null;
+}
 
 // ----------------------------------------------------------------- resolver
 
@@ -815,12 +821,17 @@ pub const Ctx = struct {
                 if (rng.len == 0 and dom.len > 0) return Value.empty_set;
                 const did = V.shapes.intern(dom);
                 const dkeys = if (did != 0) V.shapes.get(did).keys else dom;
+                const as_seq = isOneToN(dom); // [1..n -> R]: sequences
                 while (true) {
                     const vs = try c.a.alloc(Value, dom.len);
                     for (vs, idx) |*v, k| v.* = rng[k];
-                    const f = try c.a.create(V.Func);
-                    f.* = .{ .keys = dkeys, .vals = vs, .shape = did };
-                    try out.append(c.a, .{ .func = f });
+                    if (as_seq) {
+                        try out.append(c.a, .{ .seq = vs });
+                    } else {
+                        const f = try c.a.create(V.Func);
+                        f.* = .{ .keys = dkeys, .vals = vs, .shape = did };
+                        try out.append(c.a, .{ .func = f });
+                    }
                     var j: usize = 0;
                     while (j < dom.len) : (j += 1) {
                         idx[j] += 1;
@@ -913,10 +924,19 @@ pub const Ctx = struct {
                 std.mem.swap(Value, &vs[j - 1], &vs[j]);
             }
         }
+        // a function on 1..n (or on {}) is a sequence: one representation, so
+        // that [i \in 1..2 |-> x] = <<x, x>>
+        if (isOneToN(ks)) return .{ .seq = vs };
         const f = try c.a.create(V.Func);
         f.* = .{ .keys = ks, .vals = vs };
         V.shaped(f);
         return .{ .func = f };
+    }
+
+    /// Sorted keys that are 1..n (n >= 0).
+    fn isOneToN(ks: []const Value) bool {
+        for (ks, 0..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i + 1))) return false;
+        return true;
     }
 
     fn buildFunc(c: *Ctx, bs: []ast.Bind, body: *Node, env: Env) Error!Value {
@@ -1127,10 +1147,16 @@ pub const Ctx = struct {
                 else => {},
             },
             .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
-                if (x != .seq) return false;
-                for (x.seq) |e| if (!try c.isIn(e, ap.args[0], env)) return false;
+                const xs: []const Value = switch (x) {
+                    .seq => |xs| xs,
+                    .func => |f| fnAsSeq(f) orelse return false,
+                    else => return false,
+                };
+                for (xs) |e| if (!try c.isIn(e, ap.args[0], env)) return false;
                 return true;
             },
+            // {v \in Nat : P}: tested, not built
+            .set_filter => |sf| return try c.isIn(x, sf.set, env) and try c.evalBool(sf.pred, try c.push(env, .{ .val = x })),
             .boolean_set => return x == .boolean,
             .product => |xs| {
                 if (x != .seq or x.seq.len != xs.len) return false;
@@ -1173,6 +1199,9 @@ pub const Ctx = struct {
                     return x.int >= try c.evalInt(b.l, env) and x.int <= try c.evalInt(b.r, env);
                 },
                 .cup => return try c.isIn(x, b.l, env) or try c.isIn(x, b.r, env),
+                .cap => return try c.isIn(x, b.l, env) and try c.isIn(x, b.r, env),
+                // Nat \ {0}: the left side may be infinite, the right one is only tested
+                .setminus => return try c.isIn(x, b.l, env) and !try c.isIn(x, b.r, env),
                 else => {},
             },
             else => {},
@@ -1191,7 +1220,7 @@ pub const Ctx = struct {
                 const s = try c.eval(args[0], env);
                 return switch (s) {
                     .seq => |xs| .{ .int = @intCast(xs.len) },
-                    .func => |f| if (f.keys.len == 0) .{ .int = 0 } else c.fail(n, "Len of a non-sequence", .{}),
+                    .func => |f| if (fnAsSeq(f)) |xs| .{ .int = @intCast(xs.len) } else c.fail(n, "Len of a non-sequence", .{}),
                     else => c.fail(n, "Len of a non-sequence", .{}),
                 };
             },
@@ -1201,6 +1230,11 @@ pub const Ctx = struct {
                 @memcpy(xs[0..s.len], s);
                 xs[s.len] = try c.eval(args[1], env);
                 return .{ .seq = xs };
+            },
+            .concat => {
+                const s = try c.seqOf(n, try c.eval(args[0], env));
+                const t = try c.seqOf(n, try c.eval(args[1], env));
+                return .{ .seq = try std.mem.concat(c.a, Value, &.{ s, t }) };
             },
             .head => {
                 const s = try c.seqOf(n, try c.eval(args[0], env));
@@ -1317,10 +1351,16 @@ pub const Ctx = struct {
         return w.written();
     }
 
+    /// A function on 1..n is a sequence (TLA+ does not tell them apart).
+    fn fnAsSeq(f: *const V.Func) ?[]const Value {
+        for (f.keys, 0..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i + 1))) return null;
+        return f.vals;
+    }
+
     fn seqOf(c: *Ctx, n: *Node, v: Value) Error![]const Value {
         return switch (v) {
             .seq => |xs| xs,
-            .func => |f| if (f.keys.len == 0) &.{} else c.fail(n, "expected a sequence", .{}),
+            .func => |f| fnAsSeq(f) orelse c.fail(n, "expected a sequence", .{}),
             .set => |xs| if (xs.len == 0) &.{} else c.fail(n, "expected a sequence", .{}),
             else => c.fail(n, "expected a sequence", .{}),
         };
@@ -1554,7 +1594,7 @@ pub fn coverageRoot(p: *const Program) ?*ast.Def {
 pub fn labelName(p: *const Program, label: u32, a: std.mem.Allocator) []const u8 {
     if (label == init_label) return "Init";
     if (label == 0) return "Next";
-    if (label & line_bit != 0) return std.fmt.allocPrint(a, "line {d}", .{label & ~line_bit}) catch "?";
+    if (label & line_bit != 0) return std.fmt.allocPrint(a, "line {d}", .{ast.localLine(label & ~line_bit)}) catch "?";
     return p.m.defs[label - 1].name;
 }
 

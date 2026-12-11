@@ -16,6 +16,8 @@ pub const Config = struct {
     init: ?[]const u8 = null,
     next: ?[]const u8 = null,
     constants: std.ArrayList(struct { name: []const u8, val: CValue }) = .empty,
+    /// CONSTANT N <- Def: N (a constant or a definition) means the spec's definition Def
+    substs: std.ArrayList(Subst) = .empty,
     invariants: std.ArrayList([]const u8) = .empty,
     properties: std.ArrayList([]const u8) = .empty,
     constraints: std.ArrayList([]const u8) = .empty,
@@ -25,6 +27,8 @@ pub const Config = struct {
     unsupported_line: u32 = 0,
     unsupported_col: u32 = 0,
 };
+
+pub const Subst = struct { name: []const u8, def: []const u8, line: u32, col: u32 };
 
 /// Where and why a cfg could not be read.
 pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0 };
@@ -113,8 +117,23 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
         d.col = t.col;
         switch (sec) {
             .constants => {
+                // N <- Def (the lexer reads <- as < -)
+                if (t.tag == .ident and ts[i + 1].tag == .lt and ts[i + 2].tag == .minus and ts[i + 2].line == ts[i + 1].line and ts[i + 2].col == ts[i + 1].col + 1) {
+                    const dn = ts[i + 3];
+                    if (dn.tag == .lbrack) {
+                        err.* = "N <- [Module] Def (a substitution in another module) is not supported";
+                        return error.CfgError;
+                    }
+                    if (dn.tag != .ident) {
+                        err.* = "expected a definition's name after <-";
+                        return error.CfgError;
+                    }
+                    try c.substs.append(a, .{ .name = word, .def = dn.text, .line = t.line, .col = t.col });
+                    i += 4;
+                    continue;
+                }
                 if (t.tag != .ident or ts[i + 1].tag != .eq) {
-                    err.* = "expected NAME = value in CONSTANTS (substitutions with <- are not supported)";
+                    err.* = "expected NAME = value or NAME <- Def in CONSTANTS";
                     return error.CfgError;
                 }
                 i += 2;

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Language coverage: theorems and proofs skipped, EXTENDS of modules next to the
+# spec, CONSTANT N <- Def substitutions, \o and user-defined infix operators,
+# records with different fields in one set (compiled as variants), fairness
+# actions that assign only some variables, and x \in Nat \ {0}.
+# Usage: tests/lang/run.sh   (needs zig-out/bin/tlz, python3; zig for the compiled path)
+D="$(cd "$(dirname "$0")" && pwd)"
+T="${TLZ:-$D/../../zig-out/bin/tlz}"
+export TLZ_CACHE="${TLZ_CACHE:-$D/.cache}"
+cd "$D"
+fail=0
+ok() { echo "ok    $1"; }
+bad() { echo "FAIL  $1"; fail=1; }
+jcheck() { # name expr cmd...   (r: the last line of stdout as JSON, code: the exit code)
+  local name=$1 expr=$2; shift 2
+  local out code
+  out=$("$@" 2>/dev/null); code=$?
+  if printf '%s' "$out" | CODE=$code python3 -c '
+import json, os, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+r = json.loads(lines[-1])
+code = int(os.environ["CODE"])
+sys.exit(0 if ('"$expr"') else 1)' 2>/dev/null; then ok "$name"; else bad "$name (exit $code): $(printf '%s' "$out" | tail -1 | cut -c1-300)"; fi
+}
+both() { # name expr args...: the same check on the interpreter and the compiled path
+  local name=$1 expr=$2; shift 2
+  jcheck "$name (interp)" "$expr" "$T" -json -interp "$@"
+  jcheck "$name (compiled)" "$expr" "$T" -json -compiled "$@"
+}
+cmp_paths() { # name args...: interpreter and compiled give the same result and trace
+  local name=$1; shift
+  local a b
+  a=$("$T" -json -interp "$@" 2>/dev/null | tail -1); b=$("$T" -json -compiled "$@" 2>/dev/null | tail -1)
+  if A="$a" B="$b" python3 -c '
+import json, os
+def key(r):
+    return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"],
+            [(s["action"], s.get("changed"), s["state"], s["stateText"]) for s in r.get("trace", [])])
+a, b = json.loads(os.environ["A"]), json.loads(os.environ["B"])
+assert key(a) == key(b), (key(a), key(b))'; then ok "interp = compiled: $name"; else bad "interp != compiled: $name: $a / $b"; fi
+}
+
+# --- THEOREM, LEMMA, USE and proofs are skipped; AXIOM is an ASSUME
+both "theorems and proofs skipped" 'r["status"] == "ok" and r["distinct"] == 4' Thm.tla
+jcheck "ASSUME x \\in Nat \\ {0}" 'r["status"] == "assumption" and code == 10' "$T" -json -interp -config ThmZero.cfg Thm.tla
+
+# --- EXTENDS Base (a file next to the spec), CONSTANT N <- Def
+both "EXTENDS a local module, N <- Def" 'r["status"] == "ok" and r["distinct"] == 31' -config MCBase.cfg MCBase.tla
+both "Op <- Def with parameters, and Nat <- Def" 'r["status"] == "ok" and r["distinct"] == 7' -config MCBaseOver.cfg MCBase.tla
+jcheck "error in an extended module: its file and line" 'r["status"] == "error" and r["file"] == "Base.tla" and r["line"] == 13' "$T" -json -interp -config MCBaseErr.cfg MCBase.tla
+jcheck "error in an extended module, compiled: its file and line" 'r["status"] == "error" and r["file"] == "Base.tla" and r["line"] == 13' "$T" -json -compiled -config MCBaseErr.cfg MCBase.tla
+jcheck "N <- typo: config error with a hint" 'r["kind"] == "config" and r["line"] == 2 and "MCN" in r["hint"] and code == 151' "$T" -json -config MCBaseTypo.cfg MCBase.tla
+cmp_paths "\\o and a user-defined infix operator" -config MCBase.cfg MCBase.tla
+
+# --- records with different fields in one set
+cmp_paths "variant records" Var.tla
+jcheck "variant records: the violation" 'r["status"] == "invariant" and r["name"] == "NoCommit" and r["trace"][-1]["state"]["msgs"][0] == {"kind": "commit"}' "$T" -json -compiled Var.tla
+
+# --- WF_x(A) where A assigns only some variables
+jcheck "partial fairness action: property holds" 'r["status"] == "ok" and r["distinct"] == 9' "$T" -json -interp -config Cat.cfg Cat.tla
+jcheck "partial fairness action: without it, a violation" 'r["status"] == "liveness"' "$T" -json -interp -config CatNoFair.cfg Cat.tla
+jcheck "partial fairness action: subscript it does not assign is an error" 'r["status"] == "error" and "look" in r["message"]' "$T" -json -interp -config CatBad.cfg Cat.tla
+jcheck "partial fairness action: hybrid falls back to the interpreter" 'r["status"] == "ok" and r["path"] == "interp"' "$T" -json -config Cat.cfg Cat.tla
+
+if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

@@ -337,7 +337,7 @@ fn isWordChar(ch: u8) bool {
 }
 
 /// Words of TLA+ that tlz does not parse yet (a parse error near one is "unsupported").
-const unsupported_words = [_][]const u8{ "INSTANCE", "LOCAL", "THEOREM", "LEMMA", "PROOF", "BY", "QED", "LAMBDA", "RECURSIVE" };
+const unsupported_words = [_][]const u8{ "INSTANCE", "LOCAL", "LAMBDA", "RECURSIVE" };
 
 fn parseUnsupported(near: []const u8) bool {
     for (unsupported_words) |w| if (std.mem.eql(u8, near, w)) return true;
@@ -369,9 +369,11 @@ fn cfgLoc(a: std.mem.Allocator, csrc: []const u8, cpath: []const u8, name: []con
 }
 
 /// The location of a resolver error in the spec.
-fn specLoc(src: []const u8, spath: []const u8, p: *const E.Program) Loc {
-    var l = Loc{ .file = spath, .line = p.err_line, .hint = p.err_hint };
-    if (p.err_name.len > 0) if (findWord(src, p.err_name, p.err_line)) |pos| if (pos.line == p.err_line) {
+fn specLoc(src0: []const u8, spath: []const u8, p: *const E.Program) Loc {
+    const fl = fileLine(spath, p.err_line);
+    const src = if (ast.fileOf(p.err_line)) |f| f.src else src0;
+    var l = Loc{ .file = fl.file, .line = fl.line, .hint = p.err_hint };
+    if (p.err_name.len > 0) if (findWord(src, p.err_name, fl.line)) |pos| if (pos.line == fl.line) {
         l.col = pos.col;
     };
     return l;
@@ -452,6 +454,82 @@ fn exists(io: std.Io, path: []const u8) bool {
     return true;
 }
 
+fn indexOfName(xs: []const []const u8, name: []const u8) ?usize {
+    for (xs, 0..) |x, i| if (std.mem.eql(u8, x, name)) return i;
+    return null;
+}
+
+/// Standard modules, built into tlz: never read from a file.
+const builtin_modules = [_][]const u8{ "Naturals", "Integers", "Sequences", "FiniteSets", "TLC", "Reals", "Bags", "TLCExt", "Randomization" };
+
+/// The modules the spec EXTENDS that are files next to it (A.tla for EXTENDS
+/// A), and the ones they extend, are merged into the spec, theirs first (as
+/// TLC orders the variables). Their lines are numbered from k * line_stride.
+fn loadExtends(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, m: *ast.Module, files: *std.ArrayList(ast.SrcFile)) !u8 {
+    const Loader = struct {
+        a: std.mem.Allocator,
+        io: std.Io,
+        rep: Rep,
+        dir: ?[]const u8,
+        files: *std.ArrayList(ast.SrcFile),
+        seen: std.ArrayList([]const u8) = .empty,
+        order: std.ArrayList(ast.Module) = .empty,
+
+        fn visit(l: *@This(), names: []const []const u8) !u8 {
+            for (names) |name| {
+                if (indexOfName(&builtin_modules, name) != null or indexOfName(l.seen.items, name) != null) continue;
+                try l.seen.append(l.a, name);
+                const fname = try std.fmt.allocPrint(l.a, "{s}.tla", .{name});
+                const path = if (l.dir) |d| try std.fs.path.join(l.a, &.{ d, fname }) else fname;
+                const src = std.Io.Dir.cwd().readFileAlloc(l.io, path, l.a, .limited(1 << 26)) catch continue;
+                const k: u32 = @intCast(l.files.items.len);
+                try l.files.append(l.a, .{ .path = path, .module = name, .src = src });
+                var diag: parser.Diag = .{};
+                const mod = parser.parseAt(l.a, src, k * ast.line_stride, &diag) catch {
+                    const from = if (diag.line > 1) diag.line - 1 else 1;
+                    for (unsupported_words) |w| if (findWord(src, w, from)) |pos| if (pos.line <= diag.line) {
+                        return l.rep.failAt("unsupported", 150, .{ .file = path, .line = pos.line, .col = pos.col, .hint = unsupportedHint(w) }, "{s}:{d}:{d}: {s} is not supported yet", .{ path, pos.line, pos.col, w });
+                    };
+                    return l.rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = path, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ path, diag.line, diag.col, diag.msg, diag.near });
+                };
+                const code = try l.visit(mod.extends);
+                if (code != 0) return code;
+                try l.order.append(l.a, mod);
+            }
+            return 0;
+        }
+    };
+    var l = Loader{ .a = a, .io = io, .rep = rep, .dir = std.fs.path.dirname(spath), .files = files };
+    try l.seen.append(a, m.name);
+    const code = try l.visit(m.extends);
+    if (code != 0 or l.order.items.len == 0) return code;
+    var consts: std.ArrayList([]const u8) = .empty;
+    var vars: std.ArrayList([]const u8) = .empty;
+    var defs: std.ArrayList(*ast.Def) = .empty;
+    var assumes: std.ArrayList(ast.Assume) = .empty;
+    for (l.order.items) |x| {
+        try consts.appendSlice(a, x.constants);
+        try vars.appendSlice(a, x.variables);
+        try defs.appendSlice(a, x.defs);
+        try assumes.appendSlice(a, x.assumes);
+    }
+    try consts.appendSlice(a, m.constants);
+    try vars.appendSlice(a, m.variables);
+    try defs.appendSlice(a, m.defs);
+    try assumes.appendSlice(a, m.assumes);
+    m.constants = consts.items;
+    m.variables = vars.items;
+    m.defs = defs.items;
+    m.assumes = assumes.items;
+    return 0;
+}
+
+/// The file a line of the spec is in, and the line in it.
+fn fileLine(spath: []const u8, line: u32) struct { file: []const u8, line: u32 } {
+    if (ast.fileOf(line)) |f| return .{ .file = f.path, .line = ast.localLine(line) };
+    return .{ .file = spath, .line = line };
+}
+
 /// Parses, resolves and checks the spec and cfg. 0 when `pr` is ready, else the
 /// exit code (the problem has been reported).
 fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep) !u8 {
@@ -502,6 +580,14 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         };
         return rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = spath, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
     };
+    var module_m = module;
+    {
+        var files: std.ArrayList(ast.SrcFile) = .empty;
+        try files.append(a, .{ .path = spath, .module = module.name, .src = src });
+        const code = try loadExtends(a, io, rep, spath, &module_m, &files);
+        ast.files = files.items;
+        if (code != 0) return code;
+    }
     var cdiag: cfgp.Diag = .{};
     const cfg = cfgp.parse(a, csrc, &cdiag) catch {
         const unsup = std.mem.indexOf(u8, cdiag.msg, "not supported") != null;
@@ -511,7 +597,57 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     pr.cfg = cfg;
     pr.check_deadlock = cfg.check_deadlock and !o.no_deadlock;
 
-    pr.p = E.Program{ .a = a, .m = module, .var_names = module.variables };
+    // CONSTANT N <- Def: N is the definition Def
+    for (cfg.substs.items) |sb| {
+        const loc: Loc = .{ .file = cpath, .line = sb.line, .col = sb.col };
+        if (module_m.findDef(sb.def) == null) return rep.failAt("config", 151, .{ .file = cpath, .line = sb.line, .col = sb.col, .hint = blk: {
+            var names: std.ArrayList([]const u8) = .empty;
+            for (module_m.defs) |d| try names.append(a, d.name);
+            break :blk hint.didYouMean(a, sb.def, names.items);
+        } }, "{s}: {s} <- {s}: {s} is not defined in the specification", .{ cpath, sb.name, sb.def, sb.def });
+        const target = try identNode(a, sb.def);
+        if (indexOfName(module_m.constants, sb.name)) |ci| {
+            var cs: std.ArrayList([]const u8) = .empty;
+            try cs.appendSlice(a, module_m.constants[0..ci]);
+            try cs.appendSlice(a, module_m.constants[ci + 1 ..]);
+            module_m.constants = try cs.toOwnedSlice(a);
+            const d = try a.create(ast.Def);
+            d.* = .{ .name = sb.name, .params = &.{}, .body = target, .line = 0 };
+            var ds: std.ArrayList(*ast.Def) = .empty;
+            try ds.appendSlice(a, module_m.defs);
+            try ds.append(a, d);
+            module_m.defs = try ds.toOwnedSlice(a);
+        } else if (module_m.findDef(sb.name)) |d| {
+            // an operator with parameters becomes Def(params)
+            if (d.params.len == 0) d.body = target else {
+                const args = try a.alloc(*ast.Node, d.params.len);
+                for (args, d.params) |*x, pn| x.* = try identNode(a, pn);
+                const n = try a.create(ast.Node);
+                n.* = .{ .line = d.line, .data = .{ .app = .{ .name = sb.def, .args = args } } };
+                d.body = n;
+            }
+            d.fn_binds = null;
+        } else if (E.isBuiltin(sb.name)) {
+            // a standard operator (Nat <- MCNat, Seq <- MCSeq): a definition of
+            // that name, with the parameters of the one it stands for, hides it
+            const td = module_m.findDef(sb.def).?;
+            const d = try a.create(ast.Def);
+            var body = target;
+            if (td.params.len > 0) {
+                const args = try a.alloc(*ast.Node, td.params.len);
+                for (args, td.params) |*x, pn| x.* = try identNode(a, pn);
+                body = try a.create(ast.Node);
+                body.* = .{ .line = 0, .data = .{ .app = .{ .name = sb.def, .args = args } } };
+            }
+            d.* = .{ .name = sb.name, .params = td.params, .body = body, .line = 0 };
+            var ds: std.ArrayList(*ast.Def) = .empty;
+            try ds.appendSlice(a, module_m.defs);
+            try ds.append(a, d);
+            module_m.defs = try ds.toOwnedSlice(a);
+        } else return rep.failAt("config", 151, loc, "{s}: {s} <- {s}: {s} is neither a constant nor a definition of the specification", .{ cpath, sb.name, sb.def, sb.name });
+    }
+
+    pr.p = E.Program{ .a = a, .m = module_m, .var_names = module_m.variables };
     const p = &pr.p;
     // resolve every definition
     var r = E.Resolver{ .p = p };
@@ -519,9 +655,13 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     for (p.m.defs) |d| r.def(d) catch {
         if (pr.line_base > 0 and p.err_line >= pr.line_base)
             return rep.failAt("semantic", 150, .{ .file = if (p.err_line == pr.line_base) "<state>" else "<expr>", .hint = p.err_hint }, "in the {s}: {s}", .{ if (p.err_line == pr.line_base) "-state" else "expression", p.err_msg });
-        return rep.failAt("semantic", 150, specLoc(src, spath, p), "{s}:{d}: {s}", .{ spath, p.err_line, p.err_msg });
+        const sl = specLoc(src, spath, p);
+        return rep.failAt("semantic", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
     };
-    for (p.m.assumes) |as| r.node(as.node) catch return rep.failAt("semantic", 150, specLoc(src, spath, p), "{s}:{d}: {s}", .{ spath, p.err_line, p.err_msg });
+    for (p.m.assumes) |as| r.node(as.node) catch {
+        const sl = specLoc(src, spath, p);
+        return rep.failAt("semantic", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
+    };
     // constants after the spec's strings, so their ids do not depend on the cfg
     p.consts = try a.alloc(V.Value, p.m.constants.len);
     for (p.m.constants, p.consts) |name, *slot| {
@@ -608,12 +748,14 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
 
     // ASSUME statements, now that the constants are bound (TLC: exit 10)
     for (p.m.assumes) |as| {
-        if (E.readsState(as.node)) return rep.failAt("semantic", 150, .{ .file = spath, .line = as.l1, .col = as.c1 }, "{s}:{d}: an ASSUME cannot refer to a variable", .{ spath, as.l1 });
-        const loc = try std.fmt.allocPrint(a, "line {d}, col {d} to line {d}, col {d} of module {s}", .{ as.l1, as.c1, as.l2, as.c2, p.m.name });
+        const afl = fileLine(spath, as.l1);
+        const amod = if (ast.fileOf(as.l1)) |f| f.module else p.m.name;
+        if (E.readsState(as.node)) return rep.failAt("semantic", 150, .{ .file = afl.file, .line = afl.line, .col = as.c1 }, "{s}:{d}: an ASSUME cannot refer to a variable", .{ afl.file, afl.line });
+        const loc = try std.fmt.allocPrint(a, "line {d}, col {d} to line {d}, col {d} of module {s}", .{ afl.line, as.c1, ast.localLine(as.l2), as.c2, amod });
         var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
         const ok = c.evalBool(as.node, null) catch
-            return rep.assume("error", try std.fmt.allocPrint(a, "Evaluating assumption {s} failed.\n{s}", .{ loc, c.err_msg }), .{ .file = spath, .line = as.l1, .col = as.c1 });
-        if (!ok) return rep.assume("assumption", try std.fmt.allocPrint(a, "Assumption {s} is false.", .{loc}), .{ .file = spath, .line = as.l1, .col = as.c1 });
+            return rep.assume("error", try std.fmt.allocPrint(a, "Evaluating assumption {s} failed.\n{s}", .{ loc, c.err_msg }), .{ .file = afl.file, .line = afl.line, .col = as.c1 });
+        if (!ok) return rep.assume("assumption", try std.fmt.allocPrint(a, "Assumption {s} is false.", .{loc}), .{ .file = afl.file, .line = afl.line, .col = as.c1 });
     }
 
     // Fold closed constant subexpressions everywhere.
@@ -660,7 +802,7 @@ fn emitZig(a: std.mem.Allocator, pr: *Prep, why: *[]const u8) ?Emitted {
     };
     if (pr.prop_nodes.len > 0) comp.live = &pr.live;
     const code = compile.emit(&comp, pr.check_deadlock, pr.spath, pr.cpath) catch |e| {
-        why.* = if (e == error.CompileFailed) std.fmt.allocPrint(a, "{s}:{d}: {s}", .{ pr.spath, comp.err_line, comp.err_msg }) catch "compile failed" else @errorName(e);
+        why.* = if (e == error.CompileFailed) std.fmt.allocPrint(a, "{s}:{d}: {s}", .{ fileLine(pr.spath, comp.err_line).file, fileLine(pr.spath, comp.err_line).line, comp.err_msg }) catch "compile failed" else @errorName(e);
         return null;
     };
     const blob = compile.constsBlob(&comp, pr.check_deadlock) catch {
@@ -784,8 +926,8 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
         try w.writeAll(",\"message\":");
         try rt.jsonStr(w, res.err_msg);
         try w.writeAll(",\"file\":");
-        try rt.jsonStr(w, info.spath);
-        if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line});
+        try rt.jsonStr(w, fileLine(info.spath, res.err_line).file);
+        if (res.err_line > 0) try w.print(",\"line\":{d}", .{ast.localLine(res.err_line)});
         if (res.trace != null) try w.writeAll(",\"hint\":\"the error happened while expanding the last state of the trace (computing its successors or checking them)\"");
     }
     if (res.outcome == .budget or res.outcome == .bound) {
@@ -933,7 +1075,7 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
             try w.print("Search stopped early ({s}): no error was found in the states explored so far, but not every state was explored.\n", .{why});
         },
         .eval_error => {
-            try w.print("Error: {s}:{d}: {s}\n", .{ pr.spath, res.err_line, res.err_msg });
+            try w.print("Error: {s}:{d}: {s}\n", .{ fileLine(pr.spath, res.err_line).file, ast.localLine(res.err_line), res.err_msg });
             if (res.trace) |trace| {
                 try w.print("Error: The error happened while expanding the last state of this behavior:\n", .{});
                 for (trace, 0..) |st, k| {
@@ -1013,8 +1155,8 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
             try w.writeAll(",\"message\":");
             try rt.jsonStr(w, res.err_msg);
             try w.writeAll(",\"file\":");
-            try rt.jsonStr(w, pr.spath);
-            if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line});
+            try rt.jsonStr(w, fileLine(pr.spath, res.err_line).file);
+            if (res.err_line > 0) try w.print(",\"line\":{d}", .{ast.localLine(res.err_line)});
         }
         try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d},\"aril\":0", .{ res.generated, res.depth, res.traces, res.seed });
         if (res.outcome == .ok or res.outcome == .timeout)
@@ -1043,7 +1185,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
         .timeout => try w.print("Stopped at -timeout after {d} behaviors: no error was found (not a proof).\n", .{res.traces}),
         .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{res.name}),
         .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
-        .eval_error => try w.print("Error: {s}:{d}: {s}\n", .{ pr.spath, res.err_line, res.err_msg }),
+        .eval_error => try w.print("Error: {s}:{d}: {s}\n", .{ fileLine(pr.spath, res.err_line).file, ast.localLine(res.err_line), res.err_msg }),
     }
     if (res.trace) |tr| try printTraceText(a, w, p, tr, res.labels);
     try w.print("The number of states generated: {d}\nSimulation using seed {d}\nFinished in {d:.2} s.\n", .{ res.generated, res.seed, secs });
@@ -1089,6 +1231,7 @@ fn haveZig(io: std.Io) bool {
 fn runBinary(a: std.mem.Allocator, io: std.Io, o: *const Opts, bin: []const u8, consts: []const u8, spath: []const u8) !u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(a, &.{ bin, "-workers", try std.fmt.allocPrint(a, "{d}", .{o.workers}), "-consts", consts, "-file", spath });
+    if (ast.files.len > 1) for (ast.files[1..]) |f| try argv.appendSlice(a, &.{ "-file", f.path });
     if (o.json) try argv.append(a, "-json");
     if (o.progress) try argv.append(a, "-progress");
     if (o.max_states) |n| try argv.appendSlice(a, &.{ "-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
@@ -1583,7 +1726,7 @@ fn realMain(init: std.process.Init) !u8 {
         var comp = try compile.Compiler.create(a, &pr.p);
         if (pr.prop_nodes.len > 0) comp.live = &pr.live;
         const code = compile.emit(&comp, pr.check_deadlock, pr.spath, pr.cpath) catch |e| switch (e) {
-            error.CompileFailed => return rep.fail("semantic", 150, "{s}:{d}: {s}", .{ pr.spath, comp.err_line, comp.err_msg }),
+            error.CompileFailed => return rep.fail("semantic", 150, "{s}:{d}: {s}", .{ fileLine(pr.spath, comp.err_line).file, fileLine(pr.spath, comp.err_line).line, comp.err_msg }),
             else => return e,
         };
         const cwd = std.Io.Dir.cwd();

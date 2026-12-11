@@ -9,3 +9,4 @@ bench/
 tests/conform/EquityLedger.*
 tests/conform/logs/ledger_*
 tests/conform/cases.local.txt
+__pycache__/

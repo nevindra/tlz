@@ -314,13 +314,21 @@ const FairSink = struct {
         const fs: *FairSink = @ptrCast(@alignCast(ctx));
         const w = fs.w;
         var fp: u64 = fp_seed;
+        var partial = false;
         for (c.next, 0..) |nv, i| {
             const v = nv orelse {
-                c.err_msg = std.fmt.allocPrint(c.a, "fairness action does not assign variable '{s}'", .{c.p.var_names[i]}) catch "";
-                return error.EvalFailed;
+                partial = true;
+                continue;
             };
             const h = if (c.same[i]) w.cur_h[i] else V.hash(var_seed, v);
             fp = V.mix(fp, h);
+        }
+        // WF_x(A) where A assigns only some variables: the others may take any
+        // value, so the A-steps are the Next steps that agree on the assigned ones.
+        if (partial) {
+            // the successors' variable hashes are needed: search again keeping them
+            if (!w.keep_h) return error.NeedVarHashes;
+            return fs.emitPartial(c);
         }
         fp = normFp(fp);
         if (fs.f.all_vars) {
@@ -338,6 +346,27 @@ const FairSink = struct {
                 return;
             }
             if (x < fp) lo = mid + 1 else hi = mid;
+        }
+    }
+
+    fn emitPartial(fs: *FairSink, c: *E.Ctx) !void {
+        const w = fs.w;
+        const nv = c.next.len;
+        // <<A>>_v: as in TLC, v must read only variables that A assigns
+        if (fs.f.all_vars) {
+            c.err_msg = std.fmt.allocPrint(c.a, "fairness action does not assign every variable of its subscript", .{}) catch "";
+            return error.EvalFailed;
+        }
+        if (try subUnchanged(c, fs.f.sub, fs.f.env)) return;
+        fs.enabled.* |= fs.bit;
+        for (w.succ.items, w.succ_hidx.items, 0..) |_, hi, j| {
+            const hs = w.succ_h.items[hi * nv ..][0..nv];
+            const match = for (c.next, 0..) |nx, i| {
+                const v = nx orelse continue;
+                const h = if (c.same[i]) w.cur_h[i] else V.hash(var_seed, v);
+                if (h != hs[i]) break false;
+            } else true;
+            if (match) w.masks.items[j] |= fs.bit;
         }
     }
 };
@@ -358,6 +387,12 @@ const Worker = struct {
     // liveness graph: per state [fp, enabled, preds.., n, (succ fp, mask)*n]
     rec: std.ArrayList(u64) = .empty,
     succ: std.ArrayList(u64) = .empty,
+    /// per successor (in emission order) the hash of each variable, and per
+    /// distinct successor in `succ` (after sorting) its index into it
+    succ_h: std.ArrayList(u64) = .empty,
+    succ_hidx: std.ArrayList(u32) = .empty,
+    /// fill succ_h: there are fairness conditions
+    keep_h: bool = false,
     masks: std.ArrayList(u64) = .empty,
     pbits: []u64 = &.{},
     cov: std.AutoHashMapUnmanaged(u32, [2]u64) = .empty,
@@ -378,6 +413,7 @@ const Worker = struct {
             };
             const h = if (!c.init_mode and c.same[i]) w.cur_h[i] else V.hash(var_seed, v.*);
             fp = V.mix(fp, h);
+            if (w.keep_h and !c.init_mode) try w.succ_h.append(std.heap.page_allocator, h);
         }
         if (w.sh.live) |lv| if (!c.init_mode) {
             try w.succ.append(std.heap.page_allocator, normFp(fp));
@@ -509,6 +545,7 @@ const Worker = struct {
 
     fn expand(w: *Worker, bytes: []const u8) !void {
         w.succ.clearRetainingCapacity();
+        w.succ_h.clearRetainingCapacity();
         _ = w.arena.reset(.retain_capacity);
         const a = w.arena.allocator();
         const sh = w.sh;
@@ -531,7 +568,7 @@ const Worker = struct {
         };
         if (sh.opts.check_deadlock and w.successors == 0) w.fail(.deadlock, cur, "", w.cur_fp, false);
         if (sh.live) |lv| w.record(&c, cur, lv) catch |e| {
-            w.failEval(&c);
+            if (e != error.NeedVarHashes) w.failEval(&c);
             return e;
         };
     }
@@ -541,13 +578,34 @@ const Worker = struct {
     fn record(w: *Worker, c: *E.Ctx, cur: []const Value, lv: *const L.Live) !void {
         const pg = std.heap.page_allocator;
         const items = w.succ.items;
-        std.mem.sort(u64, items, {}, std.sort.asc(u64));
         var n: usize = 0;
-        for (items) |x| {
-            if (x == w.cur_fp) continue;
-            if (n > 0 and items[n - 1] == x) continue;
-            items[n] = x;
-            n += 1;
+        if (w.keep_h) {
+            // keep, for each distinct successor, where its variable hashes are
+            try w.succ_hidx.resize(pg, items.len);
+            for (w.succ_hidx.items, 0..) |*x, i| x.* = @intCast(i);
+            std.mem.sort(u32, w.succ_hidx.items, items, struct {
+                fn lt(fps: []const u64, a: u32, b: u32) bool {
+                    return fps[a] < fps[b];
+                }
+            }.lt);
+            const sorted = try c.a.alloc(u64, items.len);
+            for (w.succ_hidx.items, sorted) |k, *x| x.* = items[k];
+            for (sorted, w.succ_hidx.items) |x, k| {
+                if (x == w.cur_fp) continue;
+                if (n > 0 and items[n - 1] == x) continue;
+                items[n] = x;
+                w.succ_hidx.items[n] = k;
+                n += 1;
+            }
+            w.succ_hidx.items.len = n;
+        } else {
+            std.mem.sort(u64, items, {}, std.sort.asc(u64));
+            for (items) |x| {
+                if (x == w.cur_fp) continue;
+                if (n > 0 and items[n - 1] == x) continue;
+                items[n] = x;
+                n += 1;
+            }
         }
         w.succ.items.len = n;
         try w.masks.resize(pg, n);
@@ -608,6 +666,15 @@ const Worker = struct {
 };
 
 pub fn run(p: *const E.Program, opts: Options) !Result {
+    return runOnce(p, opts, false) catch |e| switch (e) {
+        // a fairness action assigns only some variables (WF_x(A)): rare, and
+        // matching its steps needs each successor's variable hashes
+        error.NeedVarHashes => runOnce(p, opts, true),
+        else => e,
+    };
+}
+
+fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     var res = Result{};
     const t_start = nowNs(opts.io);
     var visited = try Visited.init(1 << 20);
@@ -628,6 +695,7 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
         .trail = try pa.alloc(u32, nvars + 1),
         .same = try pa.alloc(bool, nvars),
         .pbits = try pa.alloc(u64, npw),
+        .keep_h = keep_h,
     };
 
     // Initial states, on one worker.
@@ -639,6 +707,8 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
         var c = E.Ctx{ .p = p, .a = a, .next = next, .init_mode = true, .trail = w.trail, .same = w.same, .level = 1 };
         c.act(p.init, null, null, .{ .ctx = w, .emit = Worker.emit }) catch |e| {
             if (e == error.EvalFailed) {
+                // an invariant of an initial state failed: failEval has the details
+                if (res.outcome == .eval_error) return res;
                 res.outcome = .eval_error;
                 res.err_msg = c.err_msg;
                 res.err_line = c.err_line;
@@ -718,7 +788,7 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
             res.generated += w.generated;
             w.generated = 0;
             if (w.err) |e| {
-                if (res.outcome == .ok) return e;
+                if (res.outcome == .ok or e == error.NeedVarHashes) return e;
             }
         }
         if (opts.stats) {
