@@ -5,7 +5,7 @@ faster. This file is the running record; `results/` keeps the per-model data of 
 `run.py` reproduces it (see its docstring).
 
 Setup of the latest run (2026-12-11): Linux, 4 cores; everystate 0.4.6; tlz 0.1.0 with the
-general temporal checker and the first profiling pass (after commit 5bfbdf7); tlaplus/Examples at
+general temporal checker and the first profiling pass (after commit d9d9ba0); tlaplus/Examples at
 `efba04f`. Per-model data: `results/2026-12-11-corpus-profiled.json` (before profiling:
 `results/2026-12-11-corpus-temporal.json`).
 
@@ -54,8 +54,8 @@ like for like.
 
 ### The corpus, one worker each
 
-On the 112 models both run correctly: everystate 84.7 s in all, tlz 46.3 s with its binary
-cache warm (136.5 s before profiling), 87.5 s with an empty cache. tlz is faster on 101 of them.
+On the 112 models both run correctly: everystate 84.7 s in all, tlz 45.4 s with its binary
+cache warm (136.5 s before profiling), 87.5 s with an empty cache. tlz is faster on 102 of them.
 What the profiling changed:
 
 | model | before | now | everystate | what fixed it |
@@ -72,9 +72,10 @@ What the profiling changed:
 The values kept per state are those that read nothing of the next state, so an action still
 sees each branch; a call that prints or sets a TLC register is never kept.
 
-everystate is still faster on 11 models, all small (under 1.1 s) and all interpreted:
-acp/ACP_SB_TLC (1.05 s vs 0.59 s), sums_even (0.75 vs 0.42), byihive/VoucherCancel (0.51 vs
-0.23), acp/ACP_NB_WRONG_TLC (0.47 vs 0.27), and seven within 0.1 s. Much of that is start-up.
+everystate is still faster on 10 models, all interpreted and all under 1.2 s. The real gaps are
+acp/ACP_SB_TLC (1.12 s vs 0.59 s), acp/ACP_NB_WRONG_TLC (0.47 vs 0.27) and sums_even (0.81 vs
+0.42, an ASSUME over a million numbers): interpreter time, not start-up (tlz's floor is about
+15 ms). These are the next to profile; the other seven are within 0.15 s.
 
 Two caveats on the 112. SpanTreeRandom draws its graph with `RandomElement`, as TLC does, so its
 count depends on the seed (`-seed`; fixed by default, so a run repeats) and cannot match
@@ -100,4 +101,4 @@ an empty cache the 112 take 87.5 s, about everystate's 84.7 s.
 | 2026-12-11 | 85 | named theorems, `Inv!2` selectors, lazy membership in defined sets |
 | 2026-12-11 | 96 | `SYMMETRY`, `VIEW`, `ALIAS`, SVG, `N = [M] v` |
 | 2026-12-11 | 112 | general temporal properties (tableau), `WF`/`SF` inside properties, `ENABLED` in properties, `[A]_v` in actions |
-| 2026-12-11 | 112 | profiling: per-state memo of definitions, calls and recursive functions, faster SYMMETRY, lazy huge constants; corpus 136.5 s → 46.3 s warm (everystate 84.7 s) |
+| 2026-12-11 | 112 | profiling: per-state memo of definitions, calls and recursive functions, faster SYMMETRY, lazy huge constants; corpus 136.5 s → 45.4 s warm (everystate 84.7 s) |

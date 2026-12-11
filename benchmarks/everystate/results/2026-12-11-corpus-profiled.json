@@ -1,6 +1,6 @@
 {
  "date": "2026-12-11",
- "tlz": "0.1.0 after commit 5bfbdf7 (profiling)",
+ "tlz": "0.1.0 after commit d9d9ba0 (profiling); wall_first from 5bfbdf7",
  "everystate": "0.4.6",
  "machine": "Linux, 4 cores",
  "workers": 1,
@@ -26,7 +26,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.008,
+    "wall_warm": 0.012,
     "wall_first": 0.016
    }
   },
@@ -49,7 +49,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.431,
+    "wall_warm": 0.43,
     "wall_first": 0.468
    }
   },
@@ -72,7 +72,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.291,
+    "wall_warm": 0.326,
     "wall_first": 0.301
    }
   },
@@ -95,7 +95,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.011,
+    "wall_warm": 0.01,
     "wall_first": 0.01
    }
   },
@@ -118,7 +118,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.085,
+    "wall_warm": 0.084,
     "wall_first": 0.076
    }
   },
@@ -141,7 +141,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.056,
+    "wall_warm": 0.041,
     "wall_first": 0.053
    }
   },
@@ -164,7 +164,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.05,
+    "wall_warm": 0.037,
     "wall_first": 0.047
    }
   },
@@ -187,7 +187,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.202,
+    "wall_warm": 0.161,
     "wall_first": 0.177
    }
   },
@@ -233,7 +233,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.018,
+    "wall_warm": 0.015,
     "wall_first": 0.026
    }
   },
@@ -256,7 +256,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.062,
+    "wall_warm": 0.051,
     "wall_first": 0.071
    }
   },
@@ -302,7 +302,7 @@
     "path": "interp",
     "exit": 13,
     "msg": "",
-    "wall_warm": 0.045,
+    "wall_warm": 0.043,
     "wall_first": 0.049
    }
   },
@@ -348,7 +348,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.118,
+    "wall_warm": 0.11,
     "wall_first": 0.115
    }
   },
@@ -371,7 +371,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 13.798,
+    "wall_warm": 13.599,
     "wall_first": 13.661
    }
   },
@@ -417,7 +417,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.032,
+    "wall_warm": 0.03,
     "wall_first": 0.038
    }
   },
@@ -463,7 +463,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.065,
+    "wall_warm": 0.064,
     "wall_first": 0.081
    }
   },
@@ -486,7 +486,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.087,
+    "wall_warm": 0.078,
     "wall_first": 0.095
    }
   },
@@ -509,7 +509,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 2.015,
+    "wall_warm": 1.73,
     "wall_first": 2.128
    }
   },
@@ -532,7 +532,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 2.58,
+    "wall_warm": 2.64,
     "wall_first": 2.59
    }
   },
@@ -555,7 +555,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.08,
+    "wall_warm": 0.077,
     "wall_first": 0.095
    }
   },
@@ -578,7 +578,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.052,
+    "wall_warm": 0.053,
     "wall_first": 0.065
    }
   },
@@ -601,7 +601,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.016,
+    "wall_warm": 0.021,
     "wall_first": 0.018
    }
   },
@@ -647,7 +647,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.052,
+    "wall_warm": 0.055,
     "wall_first": 0.053
    }
   },
@@ -670,7 +670,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.046,
+    "wall_warm": 0.049,
     "wall_first": 0.06
    }
   },
@@ -693,7 +693,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.097,
+    "wall_warm": 0.096,
     "wall_first": 0.11
    }
   },
@@ -716,7 +716,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.055,
+    "wall_warm": 0.038,
     "wall_first": 0.047
    }
   },
@@ -739,7 +739,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.018,
+    "wall_warm": 0.015,
     "wall_first": 0.019
    }
   },
@@ -762,7 +762,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.032,
+    "wall_warm": 0.028,
     "wall_first": 0.029
    }
   },
@@ -785,7 +785,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.044,
+    "wall_warm": 0.04,
     "wall_first": 0.046
    }
   },
@@ -808,7 +808,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.83,
+    "wall_warm": 0.727,
     "wall_first": 0.62
    }
   },
@@ -831,7 +831,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 1.363,
+    "wall_warm": 1.32,
     "wall_first": 1.312
    }
   },
@@ -854,7 +854,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.075,
+    "wall_warm": 0.055,
     "wall_first": 0.064
    }
   },
@@ -877,7 +877,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.058,
+    "wall_warm": 0.055,
     "wall_first": 0.062
    }
   },
@@ -900,7 +900,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.072,
+    "wall_warm": 0.048,
     "wall_first": 0.066
    }
   },
@@ -923,7 +923,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.012,
+    "wall_warm": 0.011,
     "wall_first": 0.011
    }
   },
@@ -946,7 +946,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.01,
+    "wall_warm": 0.011,
     "wall_first": 0.01
    }
   },
@@ -969,7 +969,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.759,
+    "wall_warm": 0.753,
     "wall_first": 0.731
    }
   },
@@ -992,7 +992,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.266,
+    "wall_warm": 0.27,
     "wall_first": 0.297
    }
   },
@@ -1015,7 +1015,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.038,
+    "wall_warm": 0.039,
     "wall_first": 0.055
    }
   },
@@ -1038,7 +1038,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 1.065,
+    "wall_warm": 1.027,
     "wall_first": 1.125
    }
   },
@@ -1061,7 +1061,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 1.605,
+    "wall_warm": 1.645,
     "wall_first": 1.789
    }
   },
@@ -1084,7 +1084,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.081,
+    "wall_warm": 0.078,
     "wall_first": 0.091
    }
   },
@@ -1107,7 +1107,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.115,
+    "wall_warm": 0.112,
     "wall_first": 0.115
    }
   },
@@ -1130,7 +1130,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.377,
+    "wall_warm": 0.405,
     "wall_first": 0.397
    }
   },
@@ -1153,7 +1153,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.016,
+    "wall_warm": 0.011,
     "wall_first": 0.015
    }
   },
@@ -1199,7 +1199,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.013,
+    "wall_warm": 0.01,
     "wall_first": 0.014
    }
   },
@@ -1222,7 +1222,7 @@
     "path": null,
     "exit": 151,
     "msg": "MCInnerSequential.cfg: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported",
-    "wall_warm": 0.003,
+    "wall_warm": 0.002,
     "wall_first": 0.004
    }
   },
@@ -1245,7 +1245,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.054,
+    "wall_warm": 0.053,
     "wall_first": 0.054
    }
   },
@@ -1268,7 +1268,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.05,
+    "wall_warm": 0.04,
     "wall_first": 0.05
    }
   },
@@ -1314,7 +1314,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.067,
+    "wall_warm": 0.069,
     "wall_first": 0.067
    }
   },
@@ -1337,7 +1337,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.288,
+    "wall_warm": 0.277,
     "wall_first": 0.269
    }
   },
@@ -1360,7 +1360,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.074,
+    "wall_warm": 0.068,
     "wall_first": 0.078
    }
   },
@@ -1383,7 +1383,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.052,
+    "wall_warm": 0.053,
     "wall_first": 0.054
    }
   },
@@ -1406,7 +1406,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.009,
+    "wall_warm": 0.012,
     "wall_first": 0.012
    }
   },
@@ -1429,7 +1429,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.011,
+    "wall_warm": 0.016,
     "wall_first": 0.013
    }
   },
@@ -1452,7 +1452,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.198,
+    "wall_warm": 0.211,
     "wall_first": 0.216
    }
   },
@@ -1475,7 +1475,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.536,
+    "wall_warm": 0.584,
     "wall_first": 0.545
    }
   },
@@ -1498,7 +1498,7 @@
     "path": "interp",
     "exit": 13,
     "msg": "",
-    "wall_warm": 0.015,
+    "wall_warm": 0.017,
     "wall_first": 0.014
    }
   },
@@ -1521,7 +1521,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.01,
+    "wall_warm": 0.008,
     "wall_first": 0.01
    }
   },
@@ -1544,7 +1544,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.049,
+    "wall_warm": 0.056,
     "wall_first": 0.043
    }
   },
@@ -1567,7 +1567,7 @@
     "path": null,
     "exit": 151,
     "msg": "MCAlternatingBit.cfg: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported",
-    "wall_warm": 0.002,
+    "wall_warm": 0.004,
     "wall_first": 0.004
    }
   },
@@ -1590,7 +1590,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.202,
+    "wall_warm": 0.196,
     "wall_first": 0.198
    }
   },
@@ -1613,7 +1613,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.47,
+    "wall_warm": 0.471,
     "wall_first": 0.438
    }
   },
@@ -1636,7 +1636,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.315,
+    "wall_warm": 0.319,
     "wall_first": 0.343
    }
   },
@@ -1682,7 +1682,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.061,
+    "wall_warm": 0.051,
     "wall_first": 0.052
    }
   },
@@ -1705,7 +1705,7 @@
     "path": null,
     "exit": 150,
     "msg": "StateGraphs.tla:244: unknown identifier 'IOEnv'",
-    "wall_warm": 0.006,
+    "wall_warm": 0.005,
     "wall_first": 0.012
    }
   },
@@ -1728,7 +1728,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.065,
+    "wall_warm": 0.07,
     "wall_first": 0.08
    }
   },
@@ -1751,7 +1751,7 @@
     "path": "compiled",
     "exit": 0,
     "msg": "",
-    "wall_warm": 2.699,
+    "wall_warm": 2.636,
     "wall_first": 44.156
    }
   },
@@ -1774,7 +1774,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.545,
+    "wall_warm": 0.666,
     "wall_first": 0.581
    }
   },
@@ -1866,7 +1866,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 2.954,
+    "wall_warm": 2.8,
     "wall_first": 2.793
    }
   },
@@ -1889,7 +1889,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.216,
+    "wall_warm": 0.238,
     "wall_first": 0.206
    }
   },
@@ -1912,7 +1912,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.472,
+    "wall_warm": 0.469,
     "wall_first": 0.429
    }
   },
@@ -1935,7 +1935,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 1.054,
+    "wall_warm": 1.118,
     "wall_first": 0.991
    }
   },
@@ -1958,7 +1958,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.284,
+    "wall_warm": 0.287,
     "wall_first": 0.298
    }
   },
@@ -1981,7 +1981,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.042,
+    "wall_warm": 0.032,
     "wall_first": 0.03
    }
   },
@@ -2004,7 +2004,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.02,
+    "wall_warm": 0.016,
     "wall_first": 0.013
    }
   },
@@ -2027,7 +2027,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 1.966,
+    "wall_warm": 2.045,
     "wall_first": 1.92
    }
   },
@@ -2050,7 +2050,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.019,
+    "wall_warm": 0.017,
     "wall_first": 0.024
    }
   },
@@ -2073,7 +2073,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.065,
+    "wall_warm": 0.053,
     "wall_first": 0.061
    }
   },
@@ -2096,7 +2096,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.513,
+    "wall_warm": 0.272,
     "wall_first": 0.33
    }
   },
@@ -2119,7 +2119,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.328,
+    "wall_warm": 0.258,
     "wall_first": 0.265
    }
   },
@@ -2142,7 +2142,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.057,
+    "wall_warm": 0.051,
     "wall_first": 0.057
    }
   },
@@ -2165,7 +2165,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.294,
+    "wall_warm": 0.28,
     "wall_first": 0.302
    }
   },
@@ -2188,7 +2188,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.272,
+    "wall_warm": 0.348,
     "wall_first": 0.309
    }
   },
@@ -2234,7 +2234,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 1.458,
+    "wall_warm": 1.453,
     "wall_first": 1.436
    }
   },
@@ -2257,7 +2257,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.011,
+    "wall_warm": 0.013,
     "wall_first": 0.016
    }
   },
@@ -2280,7 +2280,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.009,
+    "wall_warm": 0.011,
     "wall_first": 0.027
    }
   },
@@ -2303,7 +2303,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 1.096,
+    "wall_warm": 1.147,
     "wall_first": 1.162
    }
   },
@@ -2326,7 +2326,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.018,
+    "wall_warm": 0.02,
     "wall_first": 0.023
    }
   },
@@ -2349,7 +2349,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.028,
+    "wall_warm": 0.031,
     "wall_first": 0.033
    }
   },
@@ -2372,7 +2372,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.014,
+    "wall_warm": 0.015,
     "wall_first": 0.024
    }
   },
@@ -2395,7 +2395,7 @@
     "path": null,
     "exit": 151,
     "msg": "AsyncTerminationDetection.cfg: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported",
-    "wall_warm": 0.003,
+    "wall_warm": 0.002,
     "wall_first": 0.006
    }
   },
@@ -2418,7 +2418,7 @@
     "path": null,
     "exit": 150,
     "msg": "EWD998ChanID.tla:221:3: expected == (near '+')",
-    "wall_warm": 0.003,
+    "wall_warm": 0.002,
     "wall_first": 0.006
    }
   },
@@ -2464,7 +2464,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.012,
+    "wall_warm": 0.015,
     "wall_first": 0.013
    }
   },
@@ -2487,7 +2487,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.048,
+    "wall_warm": 0.031,
     "wall_first": 0.034
    }
   },
@@ -2510,7 +2510,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.011,
+    "wall_warm": 0.015,
     "wall_first": 0.017
    }
   },
@@ -2579,7 +2579,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.019,
+    "wall_warm": 0.013,
     "wall_first": 0.012
    }
   },
@@ -2602,7 +2602,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.101,
+    "wall_warm": 0.094,
     "wall_first": 0.101
    }
   },
@@ -2625,7 +2625,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.649,
+    "wall_warm": 0.615,
     "wall_first": 0.609
    }
   },
@@ -2648,7 +2648,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.012,
+    "wall_warm": 0.008,
     "wall_first": 0.015
    }
   },
@@ -2671,7 +2671,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.746,
+    "wall_warm": 0.812,
     "wall_first": 0.791
    }
   },
@@ -2694,7 +2694,7 @@
     "path": null,
     "exit": 151,
     "msg": "MCtcp.cfg: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported",
-    "wall_warm": 0.004,
+    "wall_warm": 0.003,
     "wall_first": 0.007
    }
   },
@@ -2717,7 +2717,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.054,
+    "wall_warm": 0.052,
     "wall_first": 0.047
    }
   },
@@ -2740,7 +2740,7 @@
     "path": "interp",
     "exit": 12,
     "msg": "",
-    "wall_warm": 0.015,
+    "wall_warm": 0.013,
     "wall_first": 0.019
    }
   },
@@ -2763,7 +2763,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.035,
+    "wall_warm": 0.024,
     "wall_first": 0.027
    }
   },
@@ -2786,7 +2786,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.06,
+    "wall_warm": 0.048,
     "wall_first": 0.043
    }
   },
@@ -2809,7 +2809,7 @@
     "path": "interp",
     "exit": 0,
     "msg": "",
-    "wall_warm": 0.068,
+    "wall_warm": 0.051,
     "wall_first": 0.049
    }
   }
