@@ -1211,8 +1211,8 @@ pub fn Search(comptime S: type) type {
             /// 0: searching; 1: replaying; 2: enumerating fairness action
             /// `fair_k` (liveness). One flag keeps the hot path's check as it was.
             mode: u8 = 0,
-            // liveness graph: per state [fp, enabled, preds.., n, (succ fp, mask)*n]
-            rec: std.ArrayList(u64) = .empty,
+            // liveness graph: the states expanded, with their edges
+            rec: G.Records = .{},
             succ: std.ArrayList(u64) = .empty,
             masks: std.ArrayList(u64) = .empty,
             pbits: []u64 = &.{},
@@ -1364,14 +1364,7 @@ pub fn Search(comptime S: type) type {
                 }
                 @memset(w.pbits, 0);
                 try S.predBits(c, s, w.pbits);
-                try w.rec.append(pa, w.cur_fp);
-                try w.rec.append(pa, w.fair_enabled);
-                try w.rec.appendSlice(pa, w.pbits);
-                try w.rec.append(pa, n);
-                for (w.succ.items, w.masks.items) |sfp, m| {
-                    try w.rec.append(pa, sfp);
-                    try w.rec.append(pa, m);
-                }
+                try w.rec.add(w.cur_fp, w.fair_enabled, w.pbits, w.succ.items, w.masks.items);
             }
 
             fn replayEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
@@ -1832,19 +1825,16 @@ pub fn Search(comptime S: type) type {
         fn liveCheck(visited: *Visited, workers: []Worker, npw: usize, res: *Result(S), partial: bool) !bool {
             var res_labs: []u32 = &.{};
             const n: usize = visited.count.load(.monotonic);
-            const bufs = try pa.alloc([]const u64, workers.len);
-            defer pa.free(bufs);
-            for (bufs, workers) |*x, *w| x.* = w.rec.items;
-            var built = G.build(visited.slots, visited.parents, n, bufs, npw) catch |e| {
+            const recs = try pa.alloc(*const G.Records, workers.len);
+            defer pa.free(recs);
+            for (recs, workers) |*x, *w| x.* = &w.rec;
+            var built = G.build(visited.slots, visited.parents, n, recs, npw) catch |e| {
                 if (partial and e == error.BrokenGraph) return false;
                 return e;
             };
             defer if (partial) built.free();
             const g = &built.g;
-            if (!partial) for (workers) |*w| {
-                w.rec.deinit(pa);
-                w.rec = .empty;
-            };
+            if (!partial) for (workers) |*w| w.rec.deinit();
             const strong: [S.nfair]bool = S.fair_strong;
             const verdict = try G.analyze(g, &strong, &S.props, if (partial) built.expanded else null);
             switch (verdict) {

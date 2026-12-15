@@ -10,7 +10,8 @@
 //! (Emerson-Lei: SCCs failing only a strong-fairness condition are refined by
 //! dropping the states where the action is enabled).
 //!
-//! A record is: [fp, enabled bits, npw predicate words, n, (succ fp, edge mask) * n].
+//! A record is: [fp, enabled bits, npw predicate words, n, succ fp * n], with
+//! the edge masks apart (see Records and MaskCol).
 
 const std = @import("std");
 
@@ -50,13 +51,143 @@ pub const Aut = struct { nodes: []const ANode, init: []const u32, nacc: u32 };
 
 pub const max_fair = 64;
 
+/// The edge masks of a list of edges, to read. A graph has many edges and few
+/// distinct masks, so an edge has an index into `table`, of `width` bytes: 0
+/// when every edge has the same mask (no fairness, say), 1 or 2; or 8, the
+/// mask itself, when there are more distinct masks than that.
+pub const Masks = struct {
+    width: u8 = 0,
+    table: []const u64 = &.{},
+    data: []const u8 = &.{},
+
+    pub inline fn at(m: *const Masks, e: usize) u64 {
+        return if (m.width == 8) readAt(u64, m.data, e) else m.table[m.index(e)];
+    }
+
+    /// The edge's index into `table` (width < 8).
+    inline fn index(m: *const Masks, e: usize) usize {
+        return switch (m.width) {
+            0 => 0,
+            1 => m.data[e],
+            else => readAt(u16, m.data, e),
+        };
+    }
+
+    fn widthFor(distinct: usize) u8 {
+        return if (distinct <= 1) 0 else if (distinct <= 1 << 8) 1 else if (distinct <= 1 << 16) 2 else 8;
+    }
+};
+
+inline fn readAt(comptime T: type, data: []const u8, i: usize) T {
+    return std.mem.readInt(T, data[i * @sizeOf(T) ..][0..@sizeOf(T)], .little);
+}
+
+inline fn writeAt(comptime T: type, data: []u8, i: usize, x: T) void {
+    std.mem.writeInt(T, data[i * @sizeOf(T) ..][0..@sizeOf(T)], x, .little);
+}
+
+/// Masks being collected: the width grows with the number of distinct masks.
+pub const MaskCol = struct {
+    width: u8 = 0,
+    len: usize = 0,
+    table: std.ArrayList(u64) = .empty,
+    map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    data: std.ArrayList(u8) = .empty,
+    /// the index + 1 of masks looked up lately (0: none), by hash
+    recent: [64]struct { mask: u64 = 0, idx1: u32 = 0 } = @splat(.{}),
+
+    pub fn deinit(c: *MaskCol) void {
+        c.table.deinit(pa);
+        c.map.deinit(pa);
+        c.data.deinit(pa);
+        c.* = .{};
+    }
+
+    pub fn view(c: *const MaskCol) Masks {
+        return .{ .width = c.width, .table = c.table.items, .data = c.data.items };
+    }
+
+    pub fn append(c: *MaskCol, mask: u64) !void {
+        const idx = if (c.width == 8) 0 else try c.intern(mask);
+        switch (c.width) {
+            0 => {},
+            1 => try c.data.append(pa, @intCast(idx)),
+            2 => writeAt(u16, try c.data.addManyAsSlice(pa, 2), 0, @intCast(idx)),
+            else => writeAt(u64, try c.data.addManyAsSlice(pa, 8), 0, mask),
+        }
+        c.len += 1;
+    }
+
+    /// The index of `mask` in the table, added if new; widens the column when
+    /// its indices no longer fit (past 2 bytes there is no table any more).
+    fn intern(c: *MaskCol, mask: u64) !u32 {
+        const r = &c.recent[(mask *% 0x9e3779b97f4a7c15) >> 58];
+        if (r.idx1 != 0 and r.mask == mask) return r.idx1 - 1;
+        const g = try c.map.getOrPut(pa, mask);
+        if (!g.found_existing) {
+            g.value_ptr.* = @intCast(c.table.items.len);
+            try c.table.append(pa, mask);
+            const w = Masks.widthFor(c.table.items.len);
+            if (w != c.width) {
+                try c.widen(w);
+                if (w == 8) return 0;
+            }
+        }
+        r.* = .{ .mask = mask, .idx1 = g.value_ptr.* + 1 };
+        return g.value_ptr.*;
+    }
+
+    fn widen(c: *MaskCol, width: u8) !void {
+        const old = c.view();
+        var data: std.ArrayList(u8) = .empty;
+        try data.resize(pa, c.len * width);
+        for (0..c.len) |e| switch (width) {
+            1 => data.items[e] = @intCast(old.index(e)),
+            2 => writeAt(u16, data.items, e, @intCast(old.index(e))),
+            else => writeAt(u64, data.items, e, old.at(e)),
+        };
+        c.data.deinit(pa);
+        c.data = data;
+        c.width = width;
+        if (width == 8) {
+            c.table.clearAndFree(pa);
+            c.map.clearAndFree(pa);
+        }
+    }
+};
+
+/// What a worker records of the states it expands.
+pub const Records = struct {
+    words: std.ArrayList(u64) = .empty,
+    masks: MaskCol = .{},
+
+    pub fn deinit(r: *Records) void {
+        r.words.deinit(pa);
+        r.words = .empty;
+        r.masks.deinit();
+    }
+
+    /// A state, its enabled bits and predicates, and its successors with the
+    /// mask of each edge.
+    pub fn add(r: *Records, fp: u64, enabled: u64, preds: []const u64, succ: []const u64, masks: []const u64) !void {
+        std.debug.assert(succ.len == masks.len);
+        try r.words.ensureUnusedCapacity(pa, 3 + preds.len + succ.len);
+        r.words.appendAssumeCapacity(fp);
+        r.words.appendAssumeCapacity(enabled);
+        r.words.appendSliceAssumeCapacity(preds);
+        r.words.appendAssumeCapacity(succ.len);
+        r.words.appendSliceAssumeCapacity(succ);
+        for (masks) |m| try r.masks.append(m);
+    }
+};
+
 pub const Graph = struct {
     n: u32,
     npw: usize,
     fps: []u64,
     offsets: []u32, // n + 1
     targets: []u32,
-    masks: []u64, // per edge: the fairness actions it is a step of
+    masks: Masks, // per edge: the fairness actions it is a step of
     enabled: []u64, // per state: the fairness actions with a step from it
     preds: []u64, // n * npw words: state predicate truth
     init: []bool,
@@ -311,7 +442,7 @@ pub const Searcher = struct {
             while (e < g.offsets[u + 1]) : (e += 1) {
                 const w = g.targets[e];
                 if (s.cmark[w] != cs) continue;
-                var fresh = g.masks[e] & s.cond & ~seen;
+                var fresh = g.masks.at(e) & s.cond & ~seen;
                 if (fresh == 0) continue;
                 seen |= fresh;
                 while (fresh != 0) {
@@ -547,7 +678,10 @@ fn product(g: *const Graph, strong: []const bool, cond: u64, au: *const Aut, exp
     defer offsets.deinit(pa);
     var targets: std.ArrayList(u32) = .empty;
     defer targets.deinit(pa);
-    var masks: std.ArrayList(u64) = .empty;
+    // an edge keeps its mask's index in g (the searcher ignores the bits
+    // outside `cond`)
+    const mw: usize = g.masks.width;
+    var masks: std.ArrayList(u8) = .empty;
     defer masks.deinit(pa);
     try offsets.append(pa, 0);
     var h: usize = 0;
@@ -558,7 +692,7 @@ fn product(g: *const Graph, strong: []const bool, cond: u64, au: *const Aut, exp
         while (e < g.offsets[u + 1]) : (e += 1) {
             const t = g.targets[e];
             if (expanded) |x| if (!x[t]) continue;
-            if (!stepLits(g, u, nd, g.masks[e])) continue;
+            if (!stepLits(g, u, nd, g.masks.at(e))) continue;
             for (nd.succ) |q2| {
                 if (!stateLits(g, t, &au.nodes[q2])) continue;
                 const k = @as(usize, t) * nq + q2;
@@ -569,7 +703,7 @@ fn product(g: *const Graph, strong: []const bool, cond: u64, au: *const Aut, exp
                     try init.append(pa, false);
                 }
                 try targets.append(pa, id[k]);
-                try masks.append(pa, g.masks[e] & cond);
+                try masks.appendSlice(pa, g.masks.data[e * mw ..][0..mw]);
             }
         }
         try offsets.append(pa, @intCast(targets.items.len));
@@ -585,7 +719,7 @@ fn product(g: *const Graph, strong: []const bool, cond: u64, au: *const Aut, exp
         .fps = &.{},
         .offsets = offsets.items,
         .targets = targets.items,
-        .masks = masks.items,
+        .masks = .{ .width = g.masks.width, .table = g.masks.table, .data = masks.items },
         .enabled = enabled,
         .preds = &.{},
         .init = init.items,
@@ -645,7 +779,8 @@ pub const Built = struct {
         pa.free(b.expanded);
         pa.free(b.slot_idx);
         if (b.g.targets.len > 0) pa.free(b.g.targets);
-        if (b.g.masks.len > 0) pa.free(b.g.masks);
+        if (b.g.masks.table.len > 0) pa.free(b.g.masks.table);
+        if (b.g.masks.data.len > 0) pa.free(b.g.masks.data);
     }
 };
 
@@ -653,6 +788,11 @@ const BuildJob = struct {
     slots: []const u64,
     slot_idx: []const u32,
     buf: []const u64,
+    /// the masks of the records' edges, the index in the graph's table of
+    /// each one in theirs, and the graph's mask column
+    masks: Masks,
+    remap: []u32,
+    out: []u8 = &.{},
     npw: usize,
     g: *Graph,
     expanded: []bool,
@@ -685,13 +825,14 @@ const BuildJob = struct {
             @memcpy(j.g.preds[@as(usize, idx) * j.npw ..][0..j.npw], j.buf[pos + 2 ..][0..j.npw]);
             const n: usize = @intCast(j.buf[pos + h - 1]);
             j.g.offsets[idx + 1] = @intCast(n);
-            pos += h + 2 * n;
+            pos += h + n;
         }
     }
 
     fn pass2(j: *BuildJob) void {
         const h = 3 + j.npw;
         var pos: usize = 0;
+        var e: usize = 0; // the records' edges, in order
         while (pos < j.buf.len) {
             const idx: usize = j.lookup(j.buf[pos]) orelse {
                 j.err = error.BrokenGraph;
@@ -699,17 +840,21 @@ const BuildJob = struct {
             };
             const n: usize = @intCast(j.buf[pos + h - 1]);
             var off: usize = j.g.offsets[idx];
-            var q = pos + h;
-            for (0..n) |_| {
-                j.g.targets[off] = j.lookup(j.buf[q]) orelse {
+            for (j.buf[pos + h ..][0..n]) |sfp| {
+                j.g.targets[off] = j.lookup(sfp) orelse {
                     j.err = error.BrokenGraph;
                     return;
                 };
-                j.g.masks[off] = j.buf[q + 1];
+                switch (j.g.masks.width) {
+                    0 => {},
+                    1 => j.out[off] = @intCast(j.remap[j.masks.index(e)]),
+                    2 => writeAt(u16, j.out, off, @intCast(j.remap[j.masks.index(e)])),
+                    else => writeAt(u64, j.out, off, j.masks.at(e)),
+                }
                 off += 1;
-                q += 2;
+                e += 1;
             }
-            pos += h + 2 * n;
+            pos += h + n;
         }
     }
 };
@@ -727,11 +872,11 @@ fn runJobs(jobs: []BuildJob, comptime f: fn (*BuildJob) void) !void {
 }
 
 /// Builds the state graph from the visited table (`slots`: fingerprints, 0 =
-/// empty; `parents`: 0 for an initial state) and the workers' records `bufs`.
+/// empty; `parents`: 0 for an initial state) and the workers' records `recs`.
 /// Fails with error.BrokenGraph when a record names a state that is not stored
 /// (the table and the records are out of step), error.GraphTooLarge past 2^32
 /// edges.
-pub fn build(slots: []const u64, parents: []const u64, n: usize, bufs: []const []const u64, npw: usize) !Built {
+pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *const Records, npw: usize) !Built {
     // states in a dense numbering: the occupied slots, in table order
     const slot_idx = try pa.alloc(u32, slots.len);
     var b = Built{
@@ -741,7 +886,7 @@ pub fn build(slots: []const u64, parents: []const u64, n: usize, bufs: []const [
             .fps = try pa.alloc(u64, n),
             .offsets = try pa.alloc(u32, n + 1),
             .targets = &.{},
-            .masks = &.{},
+            .masks = .{},
             .enabled = try pa.alloc(u64, n),
             .preds = try pa.alloc(u64, n * npw),
             .init = try pa.alloc(bool, n),
@@ -763,9 +908,10 @@ pub fn build(slots: []const u64, parents: []const u64, n: usize, bufs: []const [
         if (k != n) return error.BrokenGraph;
     }
     @memset(b.g.offsets, 0);
-    const jobs = try pa.alloc(BuildJob, bufs.len);
+    const jobs = try pa.alloc(BuildJob, recs.len);
     defer pa.free(jobs);
-    for (jobs, bufs) |*j, buf| j.* = .{ .slots = slots, .slot_idx = slot_idx, .buf = buf, .npw = npw, .g = &b.g, .expanded = b.expanded };
+    for (jobs, recs) |*j, r| j.* = .{ .slots = slots, .slot_idx = slot_idx, .buf = r.words.items, .masks = r.masks.view(), .remap = &.{}, .npw = npw, .g = &b.g, .expanded = b.expanded };
+    defer for (jobs) |j| if (j.remap.len > 0) pa.free(j.remap);
     try runJobs(jobs, BuildJob.pass1);
     var total: u64 = 0;
     for (1..n + 1) |i| {
@@ -774,7 +920,90 @@ pub fn build(slots: []const u64, parents: []const u64, n: usize, bufs: []const [
         b.g.offsets[i] = @intCast(total);
     }
     b.g.targets = try pa.alloc(u32, total);
-    b.g.masks = try pa.alloc(u64, total);
+    const width = try mergeTables(jobs, &b.g.masks);
+    if (width > 0) {
+        const data = try pa.alloc(u8, total * width);
+        b.g.masks.data = data;
+        for (jobs) |*j| j.out = data;
+    }
+    b.g.masks.width = width;
     try runJobs(jobs, BuildJob.pass2);
     return b;
+}
+
+/// One table with the masks of every worker's records, and where each worker's
+/// masks are in it. Returns the width of the graph's indices.
+fn mergeTables(jobs: []BuildJob, out: *Masks) !u8 {
+    for (jobs) |j| if (j.masks.width == 8) return 8;
+    var map: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer map.deinit(pa);
+    var table: std.ArrayList(u64) = .empty;
+    errdefer table.deinit(pa);
+    for (jobs) |*j| {
+        if (j.masks.table.len == 0) continue;
+        j.remap = try pa.alloc(u32, j.masks.table.len);
+        for (j.remap, j.masks.table) |*r, m| {
+            const g = try map.getOrPut(pa, m);
+            if (!g.found_existing) {
+                g.value_ptr.* = @intCast(table.items.len);
+                try table.append(pa, m);
+            }
+            r.* = g.value_ptr.*;
+        }
+    }
+    const width = Masks.widthFor(table.items.len);
+    if (width == 8) table.clearAndFree(pa) else out.table = try table.toOwnedSlice(pa);
+    return width;
+}
+
+test "mask column: every width, and the widths of the merged table" {
+    // edge e has mask e % d: d distinct masks
+    for ([_]struct { usize, u8 }{ .{ 1, 0 }, .{ 2, 1 }, .{ 256, 1 }, .{ 257, 2 }, .{ 65536, 2 }, .{ 65537, 8 } }) |t| {
+        const d, const width = t;
+        var c = MaskCol{};
+        defer c.deinit();
+        const n = d * 2 + 3;
+        for (0..n) |e| try c.append((e % d) *% 0x9e3779b97f4a7c15);
+        const m = c.view();
+        try std.testing.expectEqual(width, m.width);
+        try std.testing.expectEqual(n * width, m.data.len);
+        for (0..n) |e| try std.testing.expectEqual((e % d) *% 0x9e3779b97f4a7c15, m.at(e));
+    }
+}
+
+test "build: the graph has the masks of the records, at every width" {
+    // two workers, states 1..n in a table of their fingerprints; state i steps
+    // to 1 + i % n and 1 + 7i % n. The workers see different masks, in
+    // different orders, so that their tables differ.
+    const n = 70000;
+    const size = 1 << 18;
+    const slots = try zeros(u64, size);
+    defer pa.free(slots);
+    const parents = try zeros(u64, size);
+    defer pa.free(parents);
+    for (1..n + 1) |i| slots[i] = i;
+    for ([_]struct { u64, u8 }{ .{ 1, 0 }, .{ 2, 1 }, .{ 256, 1 }, .{ 300, 2 }, .{ 60000, 2 }, .{ 70000, 8 } }) |t| {
+        const d, const width = t;
+        var recs = [_]Records{ .{}, .{} };
+        defer for (&recs) |*r| r.deinit();
+        for (1..n + 1) |k| {
+            const i = n + 1 - k;
+            const w = &recs[if (i % 3 == 0) 1 else 0];
+            try w.add(i, i & 1, &.{i}, &.{ 1 + i % n, 1 + 7 * i % n }, &.{ i % d, (i / 2) % d });
+        }
+        var b = try build(slots, parents, n, &.{ &recs[0], &recs[1] }, 1);
+        defer b.free();
+        try std.testing.expectEqual(width, b.g.masks.width);
+        for (1..n + 1) |i| {
+            const u = i - 1;
+            try std.testing.expectEqual(i, b.g.fps[u]);
+            try std.testing.expectEqual(i, b.g.preds[u]);
+            const o = b.g.offsets[u];
+            try std.testing.expectEqual(o + 2, b.g.offsets[u + 1]);
+            try std.testing.expectEqual(i % n, b.g.targets[o]);
+            try std.testing.expectEqual(7 * i % n, b.g.targets[o + 1]);
+            try std.testing.expectEqual(i % d, b.g.masks.at(o));
+            try std.testing.expectEqual((i / 2) % d, b.g.masks.at(o + 1));
+        }
+    }
 }

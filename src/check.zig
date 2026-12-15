@@ -412,8 +412,8 @@ const Worker = struct {
     generated: u64 = 0,
     successors: u64 = 0, // for the current state (deadlock check)
     err: ?anyerror = null,
-    // liveness graph: per state [fp, enabled, preds.., n, (succ fp, mask)*n]
-    rec: std.ArrayList(u64) = .empty,
+    // liveness graph: the states expanded, with their edges
+    rec: G.Records = .{},
     succ: std.ArrayList(u64) = .empty,
     /// per successor (in emission order) the hash of each variable, and per
     /// distinct successor in `succ` (after sorting) its index into it
@@ -789,14 +789,7 @@ const Worker = struct {
         for (lv.preds, 0..) |pr, i| {
             if (try ic.evalBool(pr.node, pr.env)) w.pbits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         }
-        try w.rec.append(pg, w.cur_fp);
-        try w.rec.append(pg, enabled);
-        try w.rec.appendSlice(pg, w.pbits);
-        try w.rec.append(pg, n);
-        for (w.succ.items, w.masks.items) |sfp, m| {
-            try w.rec.append(pg, sfp);
-            try w.rec.append(pg, m);
-        }
+        try w.rec.add(w.cur_fp, enabled, w.pbits, w.succ.items, w.masks.items);
     }
 
     /// -maxstates / -timeout, checked once per chunk of states.
@@ -1228,19 +1221,16 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
         return true;
     }
     const n: usize = visited.count.load(.monotonic);
-    const bufs = try pa.alloc([]const u64, workers.len);
-    defer pa.free(bufs);
-    for (bufs, workers) |*x, *w| x.* = w.rec.items;
-    var built = G.build(visited.slots, visited.parents, n, bufs, npw) catch |e| {
+    const recs = try pa.alloc(*const G.Records, workers.len);
+    defer pa.free(recs);
+    for (recs, workers) |*x, *w| x.* = &w.rec;
+    var built = G.build(visited.slots, visited.parents, n, recs, npw) catch |e| {
         if (partial and e == error.BrokenGraph) return false;
         return e;
     };
     defer if (partial) built.free();
     const g = &built.g;
-    if (!partial) for (workers) |*w| {
-        w.rec.deinit(pa);
-        w.rec = .empty;
-    };
+    if (!partial) for (workers) |*w| w.rec.deinit();
 
     const strong = try pa.alloc(bool, lv.fair.len);
     defer pa.free(strong);

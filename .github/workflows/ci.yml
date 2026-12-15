@@ -17,7 +17,7 @@ jobs:
       - name: Build
         run: zig build -Doptimize=ReleaseFast
       - name: Unit tests
-        run: zig test src/update.zig
+        run: zig test src/update.zig && zig test src/graph.zig
       # tests/conform compares against everystate, which CI does not have
       - name: Language
         run: bash tests/lang/run.sh

@@ -30,4 +30,14 @@ for mode in -interp -compiled; do
   [ "$code" = 0 ] || { echo "FAIL $mode: holding property gave exit $code, want 0"; fail=1; }
 done
 cd "$D"; rm -rf "$D/.tmp"
+# more distinct edge masks than one byte can number
+for mode in -interp -compiled; do
+  for c in "Masks 0" "MasksAll 13" "MasksNested 13"; do
+    [ "$mode $c" = "-compiled MasksNested 13" ] && continue # interpreter only
+    set -- $c
+    $T $mode -workers 4 -config $1.cfg Masks.tla >/dev/null 2>&1; code=$?
+    echo "tlz $mode $1: exit=$code"
+    [ "$code" = "$2" ] || { echo "FAIL $mode $1: exit $code, want $2"; fail=1; }
+  done
+done
 [ $fail = 0 ] && echo "ALL OK" || exit 1
