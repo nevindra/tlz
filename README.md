@@ -317,7 +317,7 @@ JSON is matched against the spec's values. An array is a sequence or a set, an o
 or a function, a string is a string or a model value, and a number is an integer. A record or
 function has to have exactly the keys of the object; `{"k": 1, "...": 0}` matches any record or
 function that has at least the key `k`. A function on `1..n` can be an array or an object with the keys
-`"1"` to `"n"`. A key that is not a string or a number, such as a tuple,
+`"1"` to `"n"`. The array for a set has each element once, in any order. A key that is not a string or a number, such as a tuple,
 is written as its TLA+ text: `{"<<1, 2>>": "x"}`. This is how `tlz -json` writes it in a trace, so
 the `state` of each trace step can be read back as an observation.
 

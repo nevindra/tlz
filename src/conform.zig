@@ -346,6 +346,40 @@ fn isSeqFunc(f: *const V.Func) bool {
     return true;
 }
 
+/// Every element of the set with an element of the array of its own. An object
+/// with "..." can match several elements, so one that is placed may have to move.
+fn setMatches(names: []const []const u8, xs: []const Value, ys: []const J) bool {
+    if (xs.len != ys.len) return false;
+    const a = std.heap.smp_allocator;
+    const owner = a.alloc(?usize, xs.len) catch @panic("out of memory");
+    defer a.free(owner);
+    const seen = a.alloc(bool, xs.len) catch @panic("out of memory");
+    defer a.free(seen);
+    @memset(owner, null);
+    for (0..ys.len) |y| {
+        @memset(seen, false);
+        if (!place(names, xs, ys, y, owner, seen)) return false;
+    }
+    return true;
+}
+
+/// Finds an element of the set for ys[y]; owner[i] is the index in ys that has xs[i].
+fn place(names: []const []const u8, xs: []const Value, ys: []const J, y: usize, owner: []?usize, seen: []bool) bool {
+    for (xs, owner) |x, *o| if (o.* == null and jm(names, x, ys[y])) {
+        o.* = y;
+        return true;
+    };
+    for (xs, owner, seen) |x, *o, *s| {
+        if (s.* or o.* == null or !jm(names, x, ys[y])) continue;
+        s.* = true;
+        if (place(names, xs, ys, o.*.?, owner, seen)) {
+            o.* = y;
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Does the spec value `v` match the observed JSON `j`? Arrays match sequences
 /// and sets, objects records and functions, strings strings and model values;
 /// an object with a "..." key matches a record or function having at least its keys.
@@ -374,21 +408,7 @@ fn jm(names: []const []const u8, v: Value, j: J) bool {
                 for (f.vals, arr.items) |x, y| if (!jm(names, x, y)) return false;
                 return true;
             },
-            .set => |xs| {
-                for (xs) |x| {
-                    const ok = for (arr.items) |y| {
-                        if (jm(names, x, y)) break true;
-                    } else false;
-                    if (!ok) return false;
-                }
-                for (arr.items) |y| {
-                    const ok = for (xs) |x| {
-                        if (jm(names, x, y)) break true;
-                    } else false;
-                    if (!ok) return false;
-                }
-                return true;
-            },
+            .set => |xs| return setMatches(names, xs, arr.items),
             else => return false,
         },
         .object => |obj| switch (v) {
@@ -421,7 +441,6 @@ fn jm(names: []const []const u8, v: Value, j: J) bool {
                 }
                 return true;
             },
-            .set => |xs| return xs.len == 0 and (obj.count() == 0 or obj.contains("...")),
             else => return false,
         },
     }

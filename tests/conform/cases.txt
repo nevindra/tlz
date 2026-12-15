@@ -43,3 +43,13 @@ N N inner_name
 N N wrapper_Work
 N N wrapper_Visit
 N N wrapper_Next
+U U set_order
+U U set_twice
+U U set_twice_later
+U U set_twice_nested
+U U set_object
+U U set_object_partial
+U U set_object_nested
+U U set_some
+U U set_pairs
+U U set_no_pairs

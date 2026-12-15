@@ -1,0 +1,2 @@
+{"state":{"free":[2,1],"used":[],"held":{"p":[],"q":[2,1]}}}
+{"action":"Grab","params":[2],"state":{"free":[1],"used":[2]}}
