@@ -326,12 +326,42 @@ pub const Compiler = struct {
         return null;
     }
 
+    /// Does t hold a variant that shares a field with the family `fam`, so that
+    /// the two are one family? With `plain`, also a record with no field but
+    /// the family's.
+    fn holdsFamily(c: *Compiler, fam: []const RF, t: T, plain: bool) bool {
+        return switch (t.*) {
+            .unknown, .boolean, .int, .str, .model => false,
+            .set, .seq => |x| c.holdsFamily(fam, x, plain),
+            .tuple => |xs| for (xs) |x| {
+                if (c.holdsFamily(fam, x, plain)) break true;
+            } else false,
+            .func => |f| c.holdsFamily(fam, f.k, plain) or c.holdsFamily(fam, f.v, plain),
+            .rec => |fs| blk: {
+                var shared: usize = 0;
+                for (fs) |f| {
+                    if (fieldIndex(fam, f.id) != null) shared += 1;
+                    if (c.holdsFamily(fam, f.ty, plain)) break :blk true;
+                }
+                break :blk if (isVariant(fs)) shared > 0 else plain and shared == fs.len;
+            },
+        };
+    }
+
+    /// A family with a field that holds the family again has no finite type:
+    /// joining its fields would never end.
+    fn failNested(c: *Compiler, line: u32, id: u32) Err {
+        return c.fail(line, "a record whose field {s} holds a record of the same kind (records with different fields that meet in one place) is not supported when compiling", .{c.name(id)});
+    }
+
     /// The family's type, with the types of the fields fs has joined in.
     fn intoFamily(c: *Compiler, line: u32, k: usize, fs: []const RF) Err!T {
         const ft = c.variants.items[k];
         const out = try c.a.dupe(RF, ft.rec);
         for (fs) |f| {
             const j = fieldIndex(out, f.id).?;
+            if (tyEql(out[j].ty, f.ty)) continue;
+            if (c.holdsFamily(ft.rec, out[j].ty, true) or c.holdsFamily(ft.rec, f.ty, true)) return c.failNested(line, f.id);
             out[j].ty = try c.join(line, out[j].ty, f.ty);
         }
         const t = try c.mk(.{ .rec = out });
@@ -347,21 +377,22 @@ pub const Compiler = struct {
     fn variantJoin(c: *Compiler, line: u32, xs: []const RF, ys: []const RF) Err!T {
         var fields: std.ArrayList(RF) = .empty;
         const add = struct {
-            fn f(cc: *Compiler, l: u32, out: *std.ArrayList(RF), src: []const RF) Err!void {
-                for (src) |x| {
-                    if (fieldIndex(out.items, x.id)) |j| {
-                        out.items[j].ty = try cc.join(l, out.items[j].ty, x.ty);
-                    } else try out.append(cc.a, .{ .id = x.id, .ty = x.ty, .opt = true });
-                }
+            fn f(cc: *Compiler, out: *std.ArrayList(RF), src: []const RF) Err!void {
+                for (src) |x| if (fieldIndex(out.items, x.id) == null)
+                    try out.append(cc.a, .{ .id = x.id, .ty = t_unknown, .opt = true });
             }
         }.f;
-        try add(c, line, &fields, xs);
-        try add(c, line, &fields, ys);
+        try add(c, &fields, xs);
+        try add(c, &fields, ys);
         // absorb the families that share a field with it
+        var parts: std.ArrayList([]const RF) = .empty;
+        try parts.appendSlice(c.a, &.{ xs, ys });
+        var rest: std.ArrayList(T) = .empty;
+        try rest.appendSlice(c.a, c.variants.items);
         var k: usize = 0;
         var max_old: usize = 0;
-        while (k < c.variants.items.len) {
-            const v = c.variants.items[k].rec;
+        while (k < rest.items.len) {
+            const v = rest.items[k].rec;
             const shares = for (v) |f| {
                 if (fieldIndex(fields.items, f.id) != null) break true;
             } else false;
@@ -369,11 +400,18 @@ pub const Compiler = struct {
                 k += 1;
                 continue;
             }
-            try add(c, line, &fields, v);
+            try add(c, &fields, v);
+            try parts.append(c.a, v);
             max_old = @max(max_old, v.len);
-            _ = c.variants.orderedRemove(k);
+            _ = rest.orderedRemove(k);
             k = 0;
         }
+        for (parts.items) |fs| for (fs) |f| if (c.holdsFamily(fields.items, f.ty, false)) return c.failNested(line, f.id);
+        c.variants = rest;
+        for (parts.items) |fs| for (fs) |x| {
+            const j = fieldIndex(fields.items, x.id).?;
+            fields.items[j].ty = try c.join(line, fields.items[j].ty, x.ty);
+        };
         if (fields.items.len > 63) return c.fail(line, "records with more than 63 different fields in one set", .{});
         std.mem.sort(RF, fields.items, {}, struct {
             fn lt(_: void, a: RF, b: RF) bool {
@@ -2519,7 +2557,9 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
             c.restart = false;
             if (try genOrDrop(c) == null) continue;
             if (c.restart) {
-                // a record shape became a function type: infer again from scratch
+                // a record shape became a function type, or records one variant:
+                // infer again from scratch
+                if (iter > 200) return c.fail(0, "type inference does not converge", .{});
                 @memset(c.vty, t_unknown);
                 continue;
             }

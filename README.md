@@ -221,8 +221,8 @@ The same as TLC's, plus 98 and 99 for runs that stopped early.
 **Language**
 
 - Operators, `LET`, `IF` and `CASE`, `CHOOSE`, set comprehension and set map, `^`, labels (`P0:: e`).
-- Records (also records with different fields in one set, compiled too), functions and `EXCEPT`,
-  `\X`, sequences and `\o`.
+- Records (also records with different fields in one set, compiled too unless a field of theirs
+  holds such a record again), functions and `EXCEPT`, `\X`, sequences and `\o`.
 - User-defined infix operators (`a \prec b == ...`); recursive operators and functions
   (`RECURSIVE` declarations are accepted). A definition may be used before it is defined.
 - Bound tuples: `\E <<a, b>> \in S`, `{<<a, b>> \in S : P}`.

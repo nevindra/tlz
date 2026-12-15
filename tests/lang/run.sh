@@ -61,6 +61,10 @@ rm -rf "$cold"
 # --- records with different fields in one set
 cmp_paths "variant records" Var.tla
 jcheck "variant records: the violation" 'r["status"] == "invariant" and r["name"] == "NoCommit" and r["trace"][-1]["state"]["msgs"][0] == {"kind": "commit"}' "$T" -json -compiled Var.tla
+# a variant whose field holds the variant again has no finite type: the compiler
+# says so, and hybrid uses the interpreter (once a stack overflow)
+jcheck "variant records nested in themselves: hybrid interprets" 'r["status"] == "ok" and r["path"] == "interp" and r["distinct"] == 260' "$T" -json Nest.tla
+jcheck "variant records nested in themselves: -compiled says why" 'r["status"] == "setup-error" and code == 150 and "Nest.tla:16" in r["message"] and "field load" in r["message"]' "$T" -json -compiled Nest.tla
 
 # --- WF_x(A) where A assigns only some variables
 jcheck "partial fairness action: property holds" 'r["status"] == "ok" and r["distinct"] == 9' "$T" -json -interp -config Cat.cfg Cat.tla
