@@ -165,13 +165,14 @@ pub const Compiler = struct {
     err_msg: []const u8 = "",
     err_line: u32 = 0,
     /// action labels of Next's successors, by the interpreter's rule (see
-    /// eval.Ctx.actLabeled): on while generating Next, the current label, whether
+    /// eval.passesName): on while generating Next, the current label, whether
     /// this is a branch of a disjunction or \E, and the labels used
     /// compiling a fairness action (its successors must assign every variable)
     in_fair: u32 = 0,
     lab_on: bool = false,
     lab: u32 = 0,
     lab_branch: bool = false,
+    lab_fixed: bool = false,
     lab_root: ?*ast.Def = null,
     labs_used: std.ArrayList(u32) = .empty,
 
@@ -1948,20 +1949,18 @@ pub const Compiler = struct {
         return c.pr("if ({s}) {{ {s}}} ", .{ cond, body });
     }
 
-    /// One branch of a disjunction or \E body: an inline action is labelled by its line.
-    fn actLabeled(c: *Compiler, x: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
-        if (c.lab_on and c.lab == 0) switch (x.data) {
-            .disj, .exists, .if_, .case_, .let, .ident, .app => {},
-            else => {
-                c.lab = E.lineLabel(x.line);
-                defer c.lab = 0;
-                return c.act(x, env, rest, path);
-            },
-        };
-        return c.act(x, env, rest, path);
-    }
 
     fn act(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
+        if (c.lab_on and !c.lab_fixed and !E.passesName(n)) {
+            const saved = c.lab;
+            if (saved == 0 and c.lab_branch) c.lab = E.lineLabel(n.line);
+            c.lab_fixed = true;
+            defer {
+                c.lab_fixed = false;
+                c.lab = saved;
+            }
+            return c.act(n, env, rest, path);
+        }
         switch (n.data) {
             .conj => |xs| {
                 var r = rest;
@@ -1981,7 +1980,7 @@ pub const Compiler = struct {
                 var s: std.ArrayList(u8) = .empty;
                 for (xs) |x| {
                     var p2 = try c.copyPath(path);
-                    try s.print(c.a, "{{ {s}}} ", .{try c.actLabeled(x, env, rest, &p2)});
+                    try s.print(c.a, "{{ {s}}} ", .{try c.act(x, env, rest, &p2)});
                 }
                 return s.items;
             },
@@ -1991,7 +1990,7 @@ pub const Compiler = struct {
                 defer c.lab_branch = saved;
                 const o = try c.openBinds(x.binds, env, path);
                 var p2 = try c.copyPath(path);
-                return c.pr("{s}{s}{s}", .{ o.open, try c.actLabeled(x.body, o.env, rest, &p2), o.close });
+                return c.pr("{s}{s}{s}", .{ o.open, try c.act(x.body, o.env, rest, &p2), o.close });
             },
             .if_ => |x| {
                 const cond = try c.boolEx(x.c, env, path);
@@ -2035,7 +2034,7 @@ pub const Compiler = struct {
                     defer c.depth -= 1;
                     const saved_lab = c.lab;
                     defer c.lab = saved_lab;
-                    if (c.lab_on and c.lab == 0 and c.lab_branch and t.d != c.lab_root) c.lab = E.defLabel(t.d);
+                    if (c.lab_on and !c.lab_fixed and t.d != c.lab_root) c.lab = E.defLabel(t.d);
                     var decls: std.ArrayList(u8) = .empty;
                     var e = t.env;
                     for (args) |arg| {
@@ -2202,6 +2201,7 @@ pub const Compiler = struct {
         c.lab_on = true;
         c.lab = 0;
         c.lab_branch = false;
+        c.lab_fixed = false;
         c.lab_root = E.coverageRoot(c.p);
         const next = c.act(c.p.next, null, null, &p1) catch |e| {
             c.lab_on = false;
@@ -2609,7 +2609,9 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     // the names of Next's actions, for traces
     try out.appendSlice(a, "pub fn labelName(l: u32) []const u8 {\n    return switch (l) {\n");
     for (c.labs_used.items) |l| try out.print(a, "        {d} => {s},\n", .{ l, try quoted(a, E.labelName(c.p, l, a)) });
-    try out.appendSlice(a, "        else => \"Next\",\n    };\n}\n\n");
+    try out.print(a, "        else => \"Next\",\n    }};\n}}\n\npub fn stepName(l: u32) []const u8 {{\n    return switch (l) {{\n", .{});
+    for (c.labs_used.items) |l| try out.print(a, "        {d} => {s},\n", .{ l, try quoted(a, E.stepName(c.p, l, a)) });
+    try out.print(a, "        else => {s},\n    }};\n}}\n\n", .{try quoted(a, E.stepName(c.p, 0, a))});
     // every candidate invariant; the cfg's, in its order, are active
     try out.appendSlice(a, "pub const inv_names = [_][]const u8{ ");
     for (c.cands.items) |cd| try out.print(a, "{s}, ", .{try quoted(a, cd.name)});

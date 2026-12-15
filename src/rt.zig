@@ -2187,7 +2187,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 if (k > 0) try w.writeByte(',');
                 if (k == 0) try w.writeAll("{\"action\":null") else {
                     try w.writeAll("{\"action\":");
-                    try jsonStr(w, if (res.trace_labels) |ls| S.labelName(ls[k]) else "Next");
+                    try jsonStr(w, S.stepName(if (res.trace_labels) |ls| ls[k] else 0));
                     try w.writeAll(",\"changed\":[");
                     var n: usize = 0;
                     inline for (fields.field_names, fields.field_types) |f, FT| {

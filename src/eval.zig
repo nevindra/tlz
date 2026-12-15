@@ -985,6 +985,8 @@ pub const Ctx = struct {
     cov_on: bool = false,
     cov_label: u32 = 0,
     cov_branch: bool = false,
+    /// the name of the step is settled (see passesName)
+    cov_fixed: bool = false,
     cov_root: ?*ast.Def = null,
     /// coverage: the arguments the labelled action operator was called with
     cov_args: []const Value = &.{},
@@ -2165,28 +2167,6 @@ pub const Ctx = struct {
         return u;
     }
 
-    /// Coverage: the branches of a disjunction, each under its own action label.
-    fn actBranches(c: *Ctx, xs: []*Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
-        const saved = c.cov_branch;
-        c.cov_branch = true;
-        defer c.cov_branch = saved;
-        for (xs) |x| try c.actLabeled(x, env, rest, sink);
-    }
-
-    /// One branch of a disjunction or \E body: an inline action (no operator
-    /// to name it) is labelled by its line; operator calls label themselves.
-    fn actLabeled(c: *Ctx, x: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
-        if (c.cov_label == 0) switch (x.data) {
-            .disj, .exists, .if_, .case_, .let, .ident, .app => {},
-            else => {
-                c.cov_label = lineLabel(x.line);
-                defer c.cov_label = 0;
-                return c.act(x, env, rest, sink);
-            },
-        };
-        return c.act(x, env, rest, sink);
-    }
-
     /// Tests the guards of h (see Hoist) on the binding e2 of an \E, in order
     /// and as act would: all of them (from = none_read, the first binding), or
     /// those reading bound variable `from` or a later one (where this binding
@@ -2223,6 +2203,17 @@ pub const Ctx = struct {
     }
 
     pub fn act(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
+        if (c.cov_on and !c.cov_fixed and !passesName(n)) {
+            // an inline branch of Next itself has no operator: its line
+            const saved = c.cov_label;
+            if (saved == 0 and c.cov_branch) c.cov_label = lineLabel(n.line);
+            c.cov_fixed = true;
+            defer {
+                c.cov_fixed = false;
+                c.cov_label = saved;
+            }
+            return c.act(n, env, rest, sink);
+        }
         switch (n.data) {
             .conj => |xs| {
                 // Leading plain guards are checked before any continuation is
@@ -2242,7 +2233,9 @@ pub const Ctx = struct {
                 return c.act(xs[first], env, r, sink);
             },
             .disj => |xs| {
-                if (c.cov_on) return c.actBranches(xs, env, rest, sink);
+                const saved = c.cov_branch;
+                c.cov_branch = true;
+                defer c.cov_branch = saved;
                 for (xs) |x| try c.act(x, env, rest, sink);
             },
             .exists => |x| {
@@ -2264,7 +2257,7 @@ pub const Ctx = struct {
                 while (try it.next()) |e2| {
                     defer first = false;
                     if (h) |hh| if (!try c.hoistedBinding(hh, &it, e2, first)) continue;
-                    if (c.cov_on) try c.actLabeled(x.body, e2, rest, sink) else try c.act(x.body, e2, rest, sink);
+                    try c.act(x.body, e2, rest, sink);
                 }
             },
             .if_ => |x| return c.act(if (try c.evalBool(x.c, env)) x.t else x.e, env, rest, sink),
@@ -2293,8 +2286,9 @@ pub const Ctx = struct {
                     if (args.len != t.d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ t.d.name, t.d.params.len });
                     var e = t.env;
                     for (args, 0..) |arg, ai| e = try c.push(e, try c.argBinding(n, t.d, ai, arg, env, true));
-                    if (c.cov_on and c.cov_label == 0 and c.cov_branch and t.d != c.cov_root) {
-                        // the operator a disjunct of Next calls names the action
+                    if (c.cov_on and !c.cov_fixed and t.d != c.cov_root) {
+                        // the innermost operator names the action
+                        const saved_label = c.cov_label;
                         c.cov_label = defLabel(t.d);
                         const saved_args = c.cov_args;
                         const av = try c.a.alloc(Value, args.len);
@@ -2310,7 +2304,7 @@ pub const Ctx = struct {
                         }
                         c.cov_args = av;
                         defer {
-                            c.cov_label = 0;
+                            c.cov_label = saved_label;
                             c.cov_args = saved_args;
                         }
                         return c.act(t.d.body, e, rest, sink);
@@ -2404,6 +2398,19 @@ pub fn defLabel(d: *const ast.Def) u32 {
     return if (d.cov_id != 0) d.cov_id else lineLabel(d.line);
 }
 
+/// A step is named by the innermost operator that Next reaches through \/, \E and
+/// LET alone (TLC's rule): a conjunction, IF, CASE and the like settle the name,
+/// and what they call does not change it. Does n pass the naming on?
+pub fn passesName(n: *const Node) bool {
+    return switch (n.data) {
+        .disj, .exists, .let => true,
+        .conj => |xs| xs.len == 1,
+        .ident => |x| x.ref == .op and x.ref.op.fn_binds == null,
+        .app => |x| x.ref == .op and x.ref.op.fn_binds == null,
+        else => false,
+    };
+}
+
 /// The Def a Next that is an operator name expands from (it is not itself an action).
 pub fn coverageRoot(p: *const Program) ?*ast.Def {
     return switch (p.next.data) {
@@ -2419,10 +2426,16 @@ pub fn labelName(p: *const Program, label: u32, a: std.mem.Allocator) []const u8
     return p.m.defs[label - 1].name;
 }
 
+/// The name of a step in a trace: an inline branch of Next is a step of Next.
+pub fn stepName(p: *const Program, label: u32, a: std.mem.Allocator) []const u8 {
+    if (label == init_label or (label != 0 and label & line_bit == 0)) return labelName(p, label, a);
+    return if (coverageRoot(p)) |d| d.name else "Next";
+}
+
 /// Every action Next is made of, by the same rule the enumeration labels them.
 pub fn coverageActions(p: *const Program, a: std.mem.Allocator) ![]u32 {
     var out: std.ArrayList(u32) = .empty;
-    try collectActions(p, p.next, false, coverageRoot(p), &out, a, 0);
+    try collectActions(p.next, 0, false, coverageRoot(p), &out, a, 0);
     return out.items;
 }
 
@@ -2431,39 +2444,22 @@ fn addLabel(out: *std.ArrayList(u32), a: std.mem.Allocator, l: u32) !void {
     try out.append(a, l);
 }
 
-fn collectActions(p: *const Program, n: *const Node, branch: bool, root: ?*ast.Def, out: *std.ArrayList(u32), a: std.mem.Allocator, depth: u32) error{OutOfMemory}!void {
-    if (depth > 32) return;
-    switch (n.data) {
-        .disj => |xs| for (xs) |x| try collectBranch(p, x, root, out, a, depth + 1),
-        .exists => |x| try collectBranch(p, x.body, root, out, a, depth + 1),
+fn collectActions(n: *const Node, label: u32, branch: bool, root: ?*ast.Def, out: *std.ArrayList(u32), a: std.mem.Allocator, depth: u32) error{OutOfMemory}!void {
+    if (passesName(n) and depth <= 32) switch (n.data) {
+        .conj => |xs| return collectActions(xs[0], label, branch, root, out, a, depth + 1),
+        .disj => |xs| {
+            for (xs) |x| try collectActions(x, label, true, root, out, a, depth + 1);
+            return;
+        },
+        .exists => |x| return collectActions(x.body, label, true, root, out, a, depth + 1),
+        .let => |x| return collectActions(x.body, label, branch, root, out, a, depth + 1),
         .ident, .app => {
-            const d: *ast.Def = switch (n.data) {
-                .ident => |x| if (x.ref == .op) x.ref.op else return,
-                .app => |x| if (x.ref == .op) x.ref.op else return,
-                else => unreachable,
-            };
-            if (d.fn_binds != null) return;
-            if (branch and d != root) return addLabel(out, a, defLabel(d));
-            try collectActions(p, d.body, branch, root, out, a, depth + 1);
+            const d = if (n.data == .ident) n.data.ident.ref.op else n.data.app.ref.op;
+            return collectActions(d.body, if (d == root) label else defLabel(d), branch, root, out, a, depth + 1);
         },
-        .if_ => |x| {
-            try collectActions(p, x.t, branch, root, out, a, depth + 1);
-            try collectActions(p, x.e, branch, root, out, a, depth + 1);
-        },
-        .let => |x| try collectActions(p, x.body, branch, root, out, a, depth + 1),
-        else => {},
-    }
-}
-
-fn collectBranch(p: *const Program, x: *const Node, root: ?*ast.Def, out: *std.ArrayList(u32), a: std.mem.Allocator, depth: u32) error{OutOfMemory}!void {
-    switch (x.data) {
-        .disj, .exists, .ident, .app, .if_, .let => try collectActions(p, x, true, root, out, a, depth),
-        .case_ => |cs| {
-            for (cs.arms) |arm| try collectBranch(p, arm.val, root, out, a, depth + 1);
-            if (cs.other) |o| try collectBranch(p, o, root, out, a, depth + 1);
-        },
-        else => try addLabel(out, a, lineLabel(x.line)),
-    }
+        else => unreachable,
+    };
+    try addLabel(out, a, if (label != 0) label else if (branch) lineLabel(n.line) else 0);
 }
 
 /// The variables UNCHANGED e covers: e is a variable, a tuple of them, or a

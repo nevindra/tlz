@@ -62,7 +62,8 @@ A trace step looks like this:
 `state` uses the JSON encoding that `tlz conform` reads:
 
 - a set or a sequence is an array;
-- a record or a function is an object (a function on 1..n is an array);
+- a record or a function is an object (a function on 1..n is an array; `tlz conform` also reads it as
+  an object with the keys "1" to "n");
 - a string or a model value is a string.
 
 A function key that is not a string or a number, such as a tuple, is written as its TLA+ text:

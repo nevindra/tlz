@@ -1,0 +1,6 @@
+{}
+{"state":{"log":[]}}
+{"action":"Take","params":{"i":1,"n":7}}
+{"action":"Both","state":{"seats":[7,9,0]}}
+{"action":"Clear"}
+{"action":"Next","state":{"seats":[5,0,0]}}

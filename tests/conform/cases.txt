@@ -33,3 +33,13 @@ Q2 Q2 constraint -noconstraints
 Q Q named_action -behavior
 Q Q partial -hidden 1
 Q Q bad_step -hidden 1
+N N keys_full
+N N keys_partial
+N N keys_value
+N N keys_missing
+N N keys_beyond
+N N keys_zero
+N N inner_name
+N N wrapper_Work
+N N wrapper_Visit
+N N wrapper_Next

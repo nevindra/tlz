@@ -111,9 +111,7 @@ const Eng = struct {
     }
 
     fn labelIs(e: *const Eng, label: u32, name: []const u8) bool {
-        if (e.root) |r| if (std.mem.eql(u8, r.name, name)) return true;
-        if (label == 0 or label == E.init_label or label & E.line_bit != 0) return false;
-        return std.mem.eql(u8, e.p.m.defs[label - 1].name, name);
+        return label != E.init_label and std.mem.eql(u8, e.root_label(label), name);
     }
 
     fn defOf(e: *const Eng, label: u32) ?*ast.Def {
@@ -165,10 +163,7 @@ const Eng = struct {
     }
 
     fn root_label(e: *const Eng, label: u32) []const u8 {
-        if (label == 0) return if (e.root) |r| r.name else "Next";
-        if (label == E.init_label) return "Init";
-        if (label & E.line_bit != 0) return "Next";
-        return e.p.m.defs[label - 1].name;
+        return E.stepName(e.p, label, e.a);
     }
 
     fn describeAlloc(e: *const Eng, label: u32, args: []const Value) []const u8 {
@@ -333,8 +328,8 @@ fn keyMatches(names: []const []const u8, k: Value, s: []const u8) bool {
     return switch (k) {
         .str, .model => |i| std.mem.eql(u8, names[i], s),
         .int => |x| blk: {
-            const y = std.fmt.parseInt(i64, s, 10) catch break :blk false;
-            break :blk x == y;
+            var buf: [24]u8 = undefined;
+            break :blk std.mem.eql(u8, std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, s);
         },
         // another key (a tuple, say) is written as its TLA+ text, as tlz writes it
         else => blk: {
@@ -412,7 +407,21 @@ fn jm(names: []const []const u8, v: Value, j: J) bool {
                 }
                 return true;
             },
-            .set, .seq => |xs| return xs.len == 0 and (obj.count() == 0 or obj.contains("...")),
+            // a sequence is the function on 1..n: {"1": a, "2": b}
+            .seq => |xs| {
+                const wild = obj.contains("...");
+                const n = obj.count() - @as(usize, if (wild) 1 else 0);
+                if (n > xs.len or (!wild and n != xs.len)) return false;
+                var it = obj.iterator();
+                while (it.next()) |kv| {
+                    if (std.mem.eql(u8, kv.key_ptr.*, "...")) continue;
+                    const i = std.fmt.parseInt(usize, kv.key_ptr.*, 10) catch return false;
+                    if (i < 1 or i > xs.len or !keyMatches(names, .{ .int = @intCast(i) }, kv.key_ptr.*)) return false;
+                    if (!jm(names, xs[i - 1], kv.value_ptr.*)) return false;
+                }
+                return true;
+            },
+            .set => |xs| return xs.len == 0 and (obj.count() == 0 or obj.contains("...")),
             else => return false,
         },
     }
@@ -706,6 +715,19 @@ fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Ob
     }
 }
 
+/// Adds `t` unless the list has it already.
+fn addText(a: std.mem.Allocator, list: *std.ArrayList([]const u8), t: []const u8) !void {
+    for (list.items) |x| if (std.mem.eql(u8, x, t)) return;
+    try list.append(a, t);
+}
+
+fn writeJoined(w: *std.Io.Writer, list: []const []const u8) !void {
+    for (list, 0..) |t, i| {
+        if (i > 0) try w.writeByte(',');
+        try w.writeAll(t);
+    }
+}
+
 const Diff = struct { idx: u32, observed: J };
 
 fn diffsOf(e: *Eng, vals: []const Value, obs: *const Obs) []const Diff {
@@ -814,37 +836,38 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
         try w.print(",\"failed\":{{\"index\":{d},\"line\":{d},\"observation\":{s}}}", .{ k + 1, obs.line, obs.raw });
         if (matched_line) |ml| try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k, ml, cands }) else try w.writeAll(",\"lastMatched\":null");
         try w.writeAll(",\"before\":[");
-        if (!first) for (from[0..@min(from.len, 5)], 0..) |n, i| {
-            if (i > 0) try w.writeByte(',');
-            try writeObserved(e, w, e.nodes.items[n].vals, obs, true, false);
-        };
-        try w.writeAll("],\"nearest\":[");
-        var shown: usize = 0;
-        var seen_txt: std.ArrayList([]const u8) = .empty;
-        for (scored.items) |sc| {
-            if (shown >= 3) break;
-            const nm = e.describeAlloc(sc.step.label, sc.step.args);
-            const key = try std.fmt.allocPrint(a, "{s}", .{nm});
-            const dup = for (seen_txt.items) |x| {
-                if (std.mem.eql(u8, x, key)) break true;
-            } else false;
-            if (dup) continue;
-            try seen_txt.append(a, key);
-            if (shown > 0) try w.writeByte(',');
-            shown += 1;
-            try w.writeAll("{\"action\":");
-            if (sc.step.label == E.init_label) try w.writeAll("null") else try rt.jsonStr(w, nm);
-            try w.writeAll(",\"differs\":[");
-            for (sc.diffs, 0..) |d, i| {
-                if (i > 0) try w.writeByte(',');
-                try w.writeAll("{\"var\":");
-                try rt.jsonStr(w, e.p.m.variables[d.idx]);
-                try w.print(",\"observed\":{s},\"expected\":", .{stringify(a, d.observed)});
-                try writeValueJson(e.names, w, sc.step.vals[d.idx]);
-                try w.writeByte('}');
+        if (!first) {
+            // the states differ, but maybe only in variables the log leaves out
+            var texts: std.ArrayList([]const u8) = .empty;
+            for (from) |n| {
+                if (texts.items.len >= 3) break;
+                var aw: std.Io.Writer.Allocating = .init(a);
+                try writeObserved(e, &aw.writer, e.nodes.items[n].vals, obs, true, false);
+                try addText(a, &texts, aw.written());
             }
-            try w.writeAll("]}");
+            try writeJoined(w, texts.items);
         }
+        try w.writeAll("],\"nearest\":[");
+        var near: std.ArrayList([]const u8) = .empty;
+        for (scored.items) |sc| {
+            if (near.items.len >= 3) break;
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const ww = &aw.writer;
+            try ww.writeAll("{\"action\":");
+            if (sc.step.label == E.init_label) try ww.writeAll("null") else try rt.jsonStr(ww, e.describeAlloc(sc.step.label, sc.step.args));
+            try ww.writeAll(",\"differs\":[");
+            for (sc.diffs, 0..) |d, i| {
+                if (i > 0) try ww.writeByte(',');
+                try ww.writeAll("{\"var\":");
+                try rt.jsonStr(ww, e.p.m.variables[d.idx]);
+                try ww.print(",\"observed\":{s},\"expected\":", .{stringify(a, d.observed)});
+                try writeValueJson(e.names, ww, sc.step.vals[d.idx]);
+                try ww.writeByte('}');
+            }
+            try ww.writeAll("]}");
+            try addText(a, &near, aw.written());
+        }
+        try writeJoined(w, near.items);
         try w.writeAll("],\"enabled\":[");
         var shown2: usize = 0;
         var seen2: std.ArrayList([]const u8) = .empty;
@@ -998,8 +1021,7 @@ fn actionNames(e: *Eng) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     const labels = try E.coverageActions(e.p, e.a);
     for (labels) |l| {
-        if (l & E.line_bit != 0) continue;
-        const nm = e.p.m.defs[l - 1].name;
+        const nm = E.stepName(e.p, l, e.a);
         const dup = for (out.items) |x| {
             if (std.mem.eql(u8, x, nm)) break true;
         } else false;

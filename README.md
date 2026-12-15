@@ -292,7 +292,9 @@ other keys are ignored:
 {"action": "Send", "params": ["m1"], "state": {"queue": ["m1"], "count": 0}}
 ```
 
-- `action` is the name of the operator that happened, as Next calls it. Leave it out to allow any action.
+- `action` is the name of the operator that happened. Next may reach it through other operators: in
+  `Next == Work` with `Work == \E i \in S : Add(i)`, the action is `Add`, as in a trace of the check. A
+  step that Next takes without an operator is called `Next`. Leave `action` out to allow any action.
 - `params` are the action's arguments, as an array or as an object by parameter name.
 - `state` gives the values of some or all variables after the step. A variable left out is unconstrained.
 
@@ -305,7 +307,8 @@ the cfg on the matched states.
 JSON is matched against the spec's values. An array is a sequence or a set, an object is a record
 or a function, a string is a string or a model value, and a number is an integer. A record or
 function has to have exactly the keys of the object; `{"k": 1, "...": 0}` matches any record or
-function that has at least the key `k`. A key that is not a string or a number, such as a tuple,
+function that has at least the key `k`. A function on `1..n` can be an array or an object with the keys
+`"1"` to `"n"`. A key that is not a string or a number, such as a tuple,
 is written as its TLA+ text: `{"<<1, 2>>": "x"}`. This is how `tlz -json` writes it in a trace, so
 the `state` of each trace step can be read back as an observation.
 

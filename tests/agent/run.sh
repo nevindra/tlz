@@ -98,6 +98,8 @@ for s in r["trace"]:
 }
 roundtrip Viol 12
 roundtrip Vals 0
+roundtrip Labels 12
+jcheck "a step without an operator is called Next" '[s["action"] for s in r["trace"]][4] == "Next"' "$T" -json -interp Labels.tla
 
 # --- bounds
 jcheck "maxdepth interp" 'r["status"] == "incomplete" and r["reason"] == "maxdepth" and r["depth"] == 5 and code == 98' "$T" -json -interp -maxdepth 5 Inf.tla

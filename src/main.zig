@@ -946,7 +946,7 @@ fn writeTrace(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, tr: 
         if (k > 0) try w.writeByte(',');
         if (k == 0) try w.writeAll("{\"action\":null") else {
             try w.writeAll("{\"action\":");
-            try rt.jsonStr(w, if (labels) |ls| E.labelName(p, ls[k], a) else "Next");
+            try rt.jsonStr(w, E.stepName(p, if (labels) |ls| ls[k] else 0, a));
             try w.writeAll(",\"changed\":[");
             var n: usize = 0;
             for (st, tr[k - 1], p.m.variables) |x, y, name| if (!V.eql(x, y)) {
