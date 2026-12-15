@@ -57,24 +57,30 @@ cmp_paths Vals
 cmp_paths Labels
 
 # --- several workers report what one worker does: counts, error and trace (#4)
-cmp_workers() { # cfg path
+cmp_workers() { # spec cfg path [flag]
   local a b w
-  a=$("$T" -json -$2 -workers 1 -config "$1.cfg" Det.tla 2>/dev/null | tail -1)
+  a=$("$T" -json -$3 $4 -workers 1 -config "$2.cfg" "$1.tla" 2>/dev/null | tail -1)
   for w in 2 4 8 8 8 8 8 8; do
-    b=$("$T" -json -$2 -workers $w -config "$1.cfg" Det.tla 2>/dev/null | tail -1)
+    b=$("$T" -json -$3 $4 -workers $w -config "$2.cfg" "$1.tla" 2>/dev/null | tail -1)
     if ! A="$a" B="$b" python3 -c '
 import json, os
 def key(r):
-    return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"], r["queue"],
+    return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"], r["queue"], r.get("coverage"),
             [(s["action"], s["state"]) for s in r.get("trace", [])])
 a, b = json.loads(os.environ["A"]), json.loads(os.environ["B"])
-assert a["status"] != "ok" and key(a) == key(b), (key(a), key(b))'; then bad "workers $w != 1: $1 $2"; return; fi
+assert a["status"] != "setup-error" and key(a) == key(b), (key(a), key(b))'; then bad "workers $w != 1: $2 $3 $4"; return; fi
   done
-  ok "workers 2, 4, 8 = 1: $1 $2"
+  ok "workers 2, 4, 8 = 1: $2 $3 $4"
 }
 for cfg in Det DetErr DetDead DetCon; do
-  for m in interp compiled; do cmp_workers $cfg $m; done
+  for m in interp compiled; do cmp_workers Det $cfg $m; done
 done
+# states that differ with one fingerprint, and an error part way through a state's successors
+for m in interp compiled; do
+  for cfg in DetView DetViewInv; do cmp_workers DetView $cfg $m; done
+  for cfg in DetCut DetCutInv; do cmp_workers DetCut $cfg $m; done
+done
+cmp_workers Det DetCov interp -coverage
 jcheck "trace actions and changed" 'r["trace"][1]["action"] == "Inc" and r["trace"][1]["changed"] == ["x"] and r["trace"][1]["state"]["x"] == 1' "$T" -json -interp Viol.tla
 jcheck "eval error has a line and a trace" 'r["status"] == "error" and r["line"] == 6 and len(r["trace"]) == 3 and code == 255' "$T" -json -interp EvalErr.tla
 jcheck "values: sets, seqs, records, functions, model values" 'r["trace"][1]["state"] == {"s":[1,2],"q":["u","v"],"r":{"name":"a\\\"b\\\\c","n":1},"f":[10,20],"g":{"3":True,"5":True},"m":"M2","t":{"<<1, 2>>":"x"},"b":True}' "$T" -json -interp Vals.tla

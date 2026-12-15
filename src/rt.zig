@@ -899,6 +899,22 @@ fn lowerBound(l: []const KeyedState, key: u64) usize {
     return lo;
 }
 
+/// How a level ended: the smallest key of an error, and the key of the last
+/// successor that one worker generates before it stops.
+pub const Won = struct {
+    key: u64 = Key.none,
+    cut: u64 = Key.none,
+
+    /// The successors one worker generates in the level (`gen_at`: of each
+    /// state, when expanded as far as it goes).
+    pub fn generated(won: Won, gen_at: []const u32) u64 {
+        const last = Key.index(won.key);
+        var n: u64 = @min(gen_at[last], (won.cut & Key.max_succ) + 1);
+        for (gen_at[0..last]) |g| n += g;
+        return n;
+    }
+};
+
 /// The workers of a keyed level meet here between the steps that end it.
 pub const Barrier = struct {
     count: std.atomic.Value(u32) = .init(0),
@@ -975,47 +991,47 @@ pub const Visited = struct {
         return @atomicLoad(u64, &v.fresh[i / 64], .acquire) & (@as(u64, 1) << @intCast(i % 64)) != 0;
     }
 
-    /// insert for a keyed level: TRUE if fp was not there before. A state
-    /// this level found already keeps the smaller key.
-    pub fn insertKeyed(v: *Visited, fp0: u64, key: u64) bool {
+    /// What insertKeyed found: a state of an earlier level, or of this one
+    /// with a smaller key; a new one; or one of this level that had a larger key.
+    pub const Found = enum { old, new, lowered };
+
+    /// insert for a keyed level. A state this level found already keeps the
+    /// smaller key.
+    pub fn insertKeyed(v: *Visited, fp0: u64, key: u64) Found {
         const fp = normFp(fp0);
         const mask = v.slots.len - 1;
         var i: usize = @intCast(fp & mask);
         while (true) {
             const cur = @atomicLoad(u64, &v.slots[i], .acquire);
-            if (cur == fp) {
-                v.lowerKey(i, key);
-                return false;
-            }
+            if (cur == fp) return if (v.lowerKey(i, key)) .lowered else .old;
             if (cur == 0) {
                 // Marked before the CAS: whoever fills an empty slot now, it is
                 // a state of this level, and a thread that sees the fingerprint
                 // (acquire) sees the mark.
                 _ = @atomicRmw(u64, &v.fresh[i / 64], .Or, @as(u64, 1) << @intCast(i % 64), .release);
                 if (@cmpxchgStrong(u64, &v.slots[i], 0, fp, .acq_rel, .acquire)) |actual| {
-                    if (actual == fp) {
-                        v.lowerKey(i, key);
-                        return false;
-                    }
+                    if (actual == fp) return if (v.lowerKey(i, key)) .lowered else .old;
                 } else {
                     // nobody lowers it before it is non-zero (lowerKey waits)
                     @atomicStore(u64, &v.parents[i], key + 1, .release);
                     _ = v.count.fetchAdd(1, .monotonic);
-                    return true;
+                    return .new;
                 }
             }
             i = (i + 1) & mask;
         }
     }
 
-    /// The parent slot of a state this level found keeps the smallest key.
-    fn lowerKey(v: *Visited, i: usize, key: u64) void {
-        if (!v.isFresh(i)) return; // found in an earlier level
+    /// The parent slot of a state this level found keeps the smallest key:
+    /// TRUE if that is now `key`.
+    fn lowerKey(v: *Visited, i: usize, key: u64) bool {
+        if (!v.isFresh(i)) return false; // found in an earlier level
         const k1 = key + 1;
         // the thread that claimed the slot writes its key right after the CAS
         var q = @atomicLoad(u64, &v.parents[i], .acquire);
         while (q == 0) : (q = @atomicLoad(u64, &v.parents[i], .acquire)) std.atomic.spinLoopHint();
-        while (k1 < q) q = @cmpxchgWeak(u64, &v.parents[i], q, k1, .acq_rel, .acquire) orelse return;
+        while (k1 < q) q = @cmpxchgWeak(u64, &v.parents[i], q, k1, .acq_rel, .acquire) orelse return true;
+        return false;
     }
 
     fn slotOf(v: *const Visited, fp0: u64) ?usize {
@@ -1152,6 +1168,12 @@ pub fn Search(comptime S: type) type {
             next: std.ArrayList([]const u8) = .empty,
             lists: [][]const KeyedState = &.{},
             next_len: std.atomic.Value(usize) = .init(0),
+
+            /// An error with key `key` was found in the level.
+            fn lowerFail(sh: *Shared, key: u64) void {
+                var b = sh.fail_key.load(.monotonic);
+                while (key < b) b = sh.fail_key.cmpxchgWeak(b, key, .monotonic, .monotonic) orelse break;
+            }
         };
 
         /// An error found while expanding (see Key): the smallest key is reported.
@@ -1228,6 +1250,10 @@ pub fn Search(comptime S: type) type {
             /// keyed: the fingerprint of each state in `out`, then the
             /// states with their keys, sorted (see finishLevel)
             out_fps: std.ArrayList(u64) = .empty,
+            /// VIEW / SYMMETRY, keyed: the key each state in `out` was found
+            /// with. States that differ can have one fingerprint: the one
+            /// found with the smallest key is kept, as one worker does.
+            out_keys: std.ArrayList(u64) = .empty,
             sorted: std.ArrayList(KeyedState) = .empty,
             /// this worker's share of the table in fixLevel
             part: usize = 0,
@@ -1237,9 +1263,20 @@ pub fn Search(comptime S: type) type {
                 return Key.of(w.cur_idx, w.successors -| 1);
             }
 
+            /// TRUE if the state is to be kept: it is new, or (see out_keys)
+            /// found with a smaller key than the one with its fingerprint.
             inline fn insertFp(w: *Worker, fp: u64) bool {
-                if (w.sh.keyed) return w.sh.visited.insertKeyed(fp, w.emitKey());
+                if (w.sh.keyed) return switch (w.sh.visited.insertKeyed(fp, w.emitKey())) {
+                    .old => false,
+                    .new => true,
+                    .lowered => reduced(),
+                };
                 return w.sh.visited.insert(fp, w.cur_fp);
+            }
+
+            /// How many states this worker stored in the level just done.
+            fn nStored(w: *const Worker) usize {
+                return if (w.sh.keyed) w.sorted.items.len else w.offsets.items.len;
             }
 
             /// Appends a stored state to `out`.
@@ -1249,16 +1286,27 @@ pub fn Search(comptime S: type) type {
                 try w.offsets.append(pa, w.out.items.len);
                 try w.out.ensureUnusedCapacity(pa, n);
                 inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &w.out, @field(st.*, f));
-                if (w.sh.keyed) try w.out_fps.append(pa, normFp(fp));
+                if (w.sh.keyed) {
+                    try w.out_fps.append(pa, normFp(fp));
+                    if (reduced()) try w.out_keys.append(pa, w.emitKey());
+                }
             }
 
-            /// The invariants on a state just stored; an error evaluating
-            /// them is that state's (its key may still go down).
-            fn storedInvariant(w: *Worker, st: *const S.State, fp: u64) !?[]const u8 {
-                return S.invariant(w.ctx, st) catch |e| {
-                    if (e == error.EvalFailed) w.failEvalAt(w.emitKey(), normFp(fp));
-                    return e;
-                };
+            /// The invariants on a state just stored: TRUE, with the failure
+            /// recorded, if one is violated or cannot be evaluated. The failure
+            /// is that state's (its key may still go down).
+            fn violates(w: *Worker, st: *const S.State, fp: u64) !bool {
+                const name = S.invariant(w.ctx, st) catch |e| {
+                    if (e != error.EvalFailed) return e;
+                    w.failEvalAt(w.emitKey(), normFp(fp));
+                    if (!w.sh.keyed) return e;
+                    // the error may turn out to be another state's successor:
+                    // go on with this one (settle finds where one worker stops)
+                    w.eval_failed = false;
+                    return true;
+                } orelse return false;
+                w.fail(.invariant, st.*, name, fp, false, w.emitKey(), normFp(fp));
+                return true;
             }
 
             /// The fingerprint of a successor (or initial state); `same` has
@@ -1283,10 +1331,7 @@ pub fn Search(comptime S: type) type {
                 if (comptime S.has_live) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
                 if (w.sh.constrained) return w.emitConstrained(st, fp);
                 if (!w.insertFp(fp)) return;
-                if (try w.storedInvariant(&st, fp)) |name| {
-                    w.fail(.invariant, st, name, fp, false, w.emitKey(), normFp(fp));
-                    return;
-                }
+                if (try w.violates(&st, fp)) return;
                 try w.keep(&st, fp);
             }
 
@@ -1302,10 +1347,7 @@ pub fn Search(comptime S: type) type {
                     return;
                 }
                 if (!w.insertFp(fp)) return;
-                if (try w.storedInvariant(&st, fp)) |name| {
-                    w.fail(.invariant, st, name, fp, false, w.emitKey(), normFp(fp));
-                    return;
-                }
+                if (try w.violates(&st, fp)) return;
                 try w.keep(&st, fp);
             }
 
@@ -1415,8 +1457,9 @@ pub fn Search(comptime S: type) type {
                     sh.stop.store(true, .release);
                     return;
                 };
-                var b = sh.fail_key.load(.monotonic);
-                while (f.key < b) b = sh.fail_key.cmpxchgWeak(b, f.key, .monotonic, .monotonic) orelse break;
+                // an error of a state that may yet give way to another one with its
+                // fingerprint waits for the end of the level (sortKeys)
+                if (!(sh.keyed and reduced() and f.stored != 0)) sh.lowerFail(f.key);
                 // one worker: the first error is the one with the smallest key
                 if (!sh.keyed) sh.stop.store(true, .release);
             }
@@ -1489,16 +1532,32 @@ pub fn Search(comptime S: type) type {
 
             fn sortKeys(w: *Worker) !void {
                 const v = w.sh.visited;
-                for (w.fails.items) |*f| if (f.stored != 0) {
-                    f.key = v.keyOf(f.stored);
-                    f.stored = 0;
-                };
+                var kept: usize = 0;
+                for (w.fails.items) |f| {
+                    var x = f;
+                    if (f.stored != 0) {
+                        x.key = v.keyOf(f.stored);
+                        x.stored = 0;
+                        // the state kept is another one with this fingerprint
+                        if (reduced() and x.key != f.key) continue;
+                        // the state it was found from is the one its final key names
+                        x.bad_parent = w.sh.level_fps[Key.index(x.key)];
+                        x.err_fp = x.bad_parent;
+                        w.sh.lowerFail(x.key);
+                    }
+                    w.fails.items[kept] = x;
+                    kept += 1;
+                }
+                w.fails.items.len = kept;
                 w.sorted.clearRetainingCapacity();
                 try w.sorted.ensureTotalCapacity(pa, w.out_fps.items.len);
                 for (w.out_fps.items, 0..) |fp, i| {
+                    const key = v.keyOf(fp);
+                    if (reduced() and key != w.out_keys.items[i]) continue;
                     const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
-                    w.sorted.appendAssumeCapacity(.{ .key = v.keyOf(fp), .bytes = w.out.items[w.offsets.items[i]..end] });
+                    w.sorted.appendAssumeCapacity(.{ .key = key, .bytes = w.out.items[w.offsets.items[i]..end] });
                 }
+                _ = w.sh.next_len.fetchSub(w.out_fps.items.len - w.sorted.items.len, .monotonic);
                 std.sort.pdq(KeyedState, w.sorted.items, {}, KeyedState.lessThan);
             }
 
@@ -1542,9 +1601,9 @@ pub fn Search(comptime S: type) type {
             }
         };
 
-        /// Puts the error with the smallest key in `res` and returns its key;
-        /// Key.none if there was none. Clears the workers' fails.
-        fn settle(workers: []Worker, res: *Result(S)) u64 {
+        /// Puts the error with the smallest key in `res` and returns where
+        /// the level ends (none if there was none). Clears the workers' fails.
+        fn settle(workers: []Worker, res: *Result(S)) Won {
             var best: ?Fail = null;
             var best_key: u64 = Key.none;
             for (workers) |*w| {
@@ -1556,9 +1615,17 @@ pub fn Search(comptime S: type) type {
                         best_key = k;
                     }
                 }
+            }
+            const f = best orelse return .{};
+            // one worker stops expanding a state at an evaluation error, also when an
+            // earlier successor was the first to violate an invariant
+            var cut = Key.of(Key.index(best_key), Key.max_succ);
+            for (workers) |*w| {
+                for (w.fails.items) |x| if (x.outcome == .eval_error and x.key >= best_key) {
+                    cut = @min(cut, x.key);
+                };
                 w.fails.clearRetainingCapacity();
             }
-            const f = best orelse return Key.none;
             res.outcome = f.outcome;
             switch (f.outcome) {
                 .eval_error => {
@@ -1574,7 +1641,7 @@ pub fn Search(comptime S: type) type {
                     res.bad_state = f.state;
                 },
             }
-            return best_key;
+            return .{ .key = best_key, .cut = cut };
         }
 
         /// Rebuilds the states whose (normalised) fingerprints are `fps`: fps[0]
@@ -1639,7 +1706,7 @@ pub fn Search(comptime S: type) type {
                 S.init(&c, w) catch |e| {
                     if (e != error.EvalFailed) return e;
                     // an invariant of an initial state could not be evaluated: among the fails
-                    if (settle(workers, &res) != Key.none) return res;
+                    if (settle(workers, &res).key != Key.none) return res;
                     res.outcome = .eval_error;
                     res.err_msg = c.err_msg;
                     res.err_line = c.err_line;
@@ -1667,6 +1734,7 @@ pub fn Search(comptime S: type) type {
                     // a keyed level: the workers merged its states in the
                     // order one worker finds them
                     std.mem.swap(std.ArrayList([]const u8), &frontier, &sh.next);
+                    frontier.shrinkRetainingCapacity(sh.next_len.load(.monotonic));
                 } else {
                     frontier.clearRetainingCapacity();
                     for (workers) |*w| {
@@ -1681,6 +1749,7 @@ pub fn Search(comptime S: type) type {
                     w.out = .empty;
                     w.offsets.clearRetainingCapacity();
                     w.out_fps.clearRetainingCapacity();
+                    w.out_keys.clearRetainingCapacity();
                     w.sorted.clearRetainingCapacity();
                 }
                 res.distinct += frontier.items.len;
@@ -1727,15 +1796,14 @@ pub fn Search(comptime S: type) type {
                 }
                 const won = settle(workers, &res);
                 for (workers) |*w| if (w.err) |e| if (res.outcome == .ok) return e;
-                if (sh.keyed and won != Key.none) {
+                if (sh.keyed and won.key != Key.none) {
                     // what one worker would have done up to the error: the
-                    // states before it and the one it is in, fully expanded
-                    const last = Key.index(won);
-                    for (sh.gen_at[0 .. last + 1]) |g| res.generated += g;
+                    // states before it, and the one it is in up to `cut`
+                    res.generated += won.generated(sh.gen_at);
                     for (workers) |*w| {
                         w.generated = 0;
                         for (w.sorted.items) |o| {
-                            if (Key.index(o.key) <= last) res.distinct += 1;
+                            if (o.key <= won.cut) res.distinct += 1;
                         }
                     }
                     break;
@@ -1751,13 +1819,13 @@ pub fn Search(comptime S: type) type {
                     for (workers) |*w| done += w.expanded;
                     res.queue_left = frontier.items.len - done;
                     for (workers) |*w| {
-                        res.distinct += w.offsets.items.len;
-                        res.queue_left += w.offsets.items.len;
+                        res.distinct += w.nStored();
+                        res.queue_left += w.nStored();
                     }
                     break;
                 }
                 if (res.outcome != .ok) {
-                    for (workers) |*w| res.distinct += w.offsets.items.len;
+                    for (workers) |*w| res.distinct += w.nStored();
                     break;
                 }
                 if (comptime S.has_live) {
@@ -1769,7 +1837,7 @@ pub fn Search(comptime S: type) type {
                             else => false, // the final check will report real trouble
                         };
                         if (hit) {
-                            for (workers) |*w| res.distinct += w.offsets.items.len;
+                            for (workers) |*w| res.distinct += w.nStored();
                             break;
                         }
                     }
