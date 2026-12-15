@@ -191,6 +191,18 @@ pub const Graph = struct {
     enabled: []u64, // per state: the fairness actions with a step from it
     preds: []u64, // n * npw words: state predicate truth
     init: []bool,
+    /// per state: the one it was found from (`unreached` for an initial state);
+    /// empty when not wanted (see build)
+    parent: []u32 = &.{},
+    /// a product graph: the state of each node (`parent` is the state graph's)
+    base: []const u32 = &.{},
+
+    /// The search found w from u.
+    inline fn foundFrom(g: *const Graph, w: u32, u: u32) bool {
+        if (g.parent.len == 0) return false;
+        if (g.base.len == 0) return g.parent[w] == u;
+        return g.parent[g.base[w]] == g.base[u];
+    }
 
     pub inline fn pred(g: *const Graph, u: usize, i: u32) bool {
         return (g.preds[u * g.npw + i / 64] >> @intCast(i % 64)) & 1 != 0;
@@ -279,7 +291,8 @@ pub const Searcher = struct {
     }
 
     /// Breadth-first from `starts` through `allowed` states; fills dist/par and
-    /// leaves the reached states in `queue`, nearest first.
+    /// leaves the reached states in `queue`, nearest first. Of the shortest
+    /// paths to a state, one by which the search found it is preferred.
     pub fn reach(s: *Searcher, starts: []const u32, allowed: []const bool) !void {
         const g = s.g;
         @memset(s.dist, unreached);
@@ -293,11 +306,12 @@ pub const Searcher = struct {
         while (h < s.queue.items.len) : (h += 1) {
             const u = s.queue.items[h];
             for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |w| {
-                if (allowed[w] and s.dist[w] == unreached) {
+                if (!allowed[w]) continue;
+                if (s.dist[w] == unreached) {
                     s.dist[w] = s.dist[u] + 1;
                     s.par[w] = u;
                     try s.queue.append(pa, w);
-                }
+                } else if (s.dist[w] == s.dist[u] + 1 and g.foundFrom(w, u)) s.par[w] = u;
             }
         }
     }
@@ -723,6 +737,8 @@ fn product(g: *const Graph, strong: []const bool, cond: u64, au: *const Aut, exp
         .enabled = enabled,
         .preds = &.{},
         .init = init.items,
+        .parent = g.parent,
+        .base = base.items,
     };
     var s = try Searcher.init(&pg, strong);
     defer s.deinit();
@@ -776,6 +792,7 @@ pub const Built = struct {
         pa.free(b.g.enabled);
         pa.free(b.g.preds);
         pa.free(b.g.init);
+        if (b.g.parent.len > 0) pa.free(b.g.parent);
         pa.free(b.expanded);
         pa.free(b.slot_idx);
         if (b.g.targets.len > 0) pa.free(b.g.targets);
@@ -783,6 +800,19 @@ pub const Built = struct {
         if (b.g.masks.data.len > 0) pa.free(b.g.masks.data);
     }
 };
+
+/// The index of the stored state with fingerprint `fp0`.
+fn stateIndex(slots: []const u64, slot_idx: []const u32, fp0: u64) ?u32 {
+    const fp = if (fp0 == 0) 1 else fp0;
+    const mask = slots.len - 1;
+    var i: usize = @intCast(fp & mask);
+    while (true) {
+        const cur = slots[i];
+        if (cur == fp) return slot_idx[i];
+        if (cur == 0) return null;
+        i = (i + 1) & mask;
+    }
+}
 
 const BuildJob = struct {
     slots: []const u64,
@@ -798,16 +828,8 @@ const BuildJob = struct {
     expanded: []bool,
     err: ?anyerror = null,
 
-    fn lookup(j: *const BuildJob, fp0: u64) ?u32 {
-        const fp = if (fp0 == 0) 1 else fp0;
-        const mask = j.slots.len - 1;
-        var i: usize = @intCast(fp & mask);
-        while (true) {
-            const cur = j.slots[i];
-            if (cur == fp) return j.slot_idx[i];
-            if (cur == 0) return null;
-            i = (i + 1) & mask;
-        }
+    fn lookup(j: *const BuildJob, fp: u64) ?u32 {
+        return stateIndex(j.slots, j.slot_idx, fp);
     }
 
     /// Fills the per-state data and the out-degree (in offsets[idx + 1]) of
@@ -875,8 +897,10 @@ fn runJobs(jobs: []BuildJob, comptime f: fn (*BuildJob) void) !void {
 /// empty; `parents`: 0 for an initial state) and the workers' records `recs`.
 /// Fails with error.BrokenGraph when a record names a state that is not stored
 /// (the table and the records are out of step), error.GraphTooLarge past 2^32
-/// edges.
-pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *const Records, npw: usize) !Built {
+/// edges. `view`: the cfg has a VIEW, so states that differ may be one state
+/// here, whose edges are those of the one that is stored; a path is sure to be
+/// a behaviour only where it goes as the search went, so record that (`parent`).
+pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *const Records, npw: usize, view: bool) !Built {
     // states in a dense numbering: the occupied slots, in table order
     const slot_idx = try pa.alloc(u32, slots.len);
     var b = Built{
@@ -906,6 +930,12 @@ pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *
             k += 1;
         };
         if (k != n) return error.BrokenGraph;
+    }
+    if (view) {
+        b.g.parent = try pa.alloc(u32, n);
+        for (slots, parents, 0..) |fp, par, i| if (fp != 0) {
+            b.g.parent[slot_idx[i]] = if (par == 0) unreached else stateIndex(slots, slot_idx, par) orelse return error.BrokenGraph;
+        };
     }
     @memset(b.g.offsets, 0);
     const jobs = try pa.alloc(BuildJob, recs.len);
@@ -991,7 +1021,7 @@ test "build: the graph has the masks of the records, at every width" {
             const w = &recs[if (i % 3 == 0) 1 else 0];
             try w.add(i, i & 1, &.{i}, &.{ 1 + i % n, 1 + 7 * i % n }, &.{ i % d, (i / 2) % d });
         }
-        var b = try build(slots, parents, n, &.{ &recs[0], &recs[1] }, 1);
+        var b = try build(slots, parents, n, &.{ &recs[0], &recs[1] }, 1, false);
         defer b.free();
         try std.testing.expectEqual(width, b.g.masks.width);
         for (1..n + 1) |i| {

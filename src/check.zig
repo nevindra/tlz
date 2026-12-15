@@ -75,6 +75,9 @@ pub const Result = struct {
     back_to: ?usize = null,
     /// the behaviour ends in a state that stutters forever
     stutter: bool = false,
+    /// a step of the trace leads to a state with the same view as the next
+    /// one, not to that state (see replayLasso)
+    jumped: bool = false,
     /// invariant violated by a state outside the model (CONSTRAINT): it was not
     /// stored, so its trace is the parent's plus this state
     bad_out: bool = false,
@@ -143,6 +146,43 @@ pub fn replay(p: *const E.Program, fps: []const u64, a: std.mem.Allocator) ![]co
 
 /// replay, also naming the action of each step (labels[k] for state k).
 pub fn replayL(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32) ![]const []const Value {
+    return replayFrom(p, fps, a, labels, null, null);
+}
+
+/// A lasso's states (see replayL). With a VIEW, the state a step leads to can
+/// be another one than the stored state with its view, and then lack the next
+/// step: go on from the stored one, and set `jumped`.
+/// The same at the end: `loop`, the state the cycle returns to, must be the one
+/// the last step leads to, and a state that stutters forever the stored one.
+fn replayLasso(p: *const E.Program, visited: *const Visited, fps: []const u64, loop: ?usize, a: std.mem.Allocator, labels: *[]u32, jumped: *bool) ![]const []const Value {
+    if (p.view == null) return replayFrom(p, fps, a, labels, visited, jumped);
+    const pa = std.heap.page_allocator;
+    const last = fps.len - 1;
+    if (loop) |l| {
+        const closed = try std.mem.concat(pa, u64, &.{ fps, fps[l .. l + 1] });
+        defer pa.free(closed);
+        const states = try replayFrom(p, closed, a, labels, visited, jumped);
+        if (!sameState(states[last + 1], states[l])) jumped.* = true;
+        labels.* = labels.*[0..fps.len];
+        return states[0..fps.len];
+    }
+    const states = try replayFrom(p, fps, a, labels, visited, jumped);
+    const path = try visited.path(pa, fps[last]);
+    defer pa.free(path);
+    const kept = try replayL(p, path, a, null);
+    if (sameState(states[last], kept[kept.len - 1])) return states;
+    jumped.* = true;
+    const out = try a.dupe([]const Value, states);
+    out[last] = kept[kept.len - 1];
+    return out;
+}
+
+fn sameState(x: []const Value, y: []const Value) bool {
+    for (x, y) |a, b| if (!V.eql(a, b)) return false;
+    return true;
+}
+
+fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32, visited: ?*const Visited, jumped: ?*bool) anyerror![]const []const Value {
     const pa = std.heap.page_allocator;
     const nvars = p.m.variables.len;
     const states = try a.alloc([]const Value, fps.len);
@@ -161,16 +201,26 @@ pub fn replayL(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labe
         _ = arena.reset(.retain_capacity);
         const sa = arena.allocator();
         const next = try sa.alloc(?Value, nvars);
-        @memset(next, null);
         var sink = Replay{ .target = normFp(fp), .cur_h = cur_h, .keep = a };
         if (k == 0) {
+            @memset(next, null);
             var c = E.Ctx{ .p = p, .a = sa, .next = next, .init_mode = true, .trail = trail, .same = same };
             try c.act(p.init, null, null, .{ .ctx = &sink, .emit = Replay.emit });
-        } else {
+        } else for (0..2) |attempt| {
+            if (attempt == 1) {
+                const v = visited orelse break;
+                const path = try v.path(pa, fps[k - 1]);
+                defer pa.free(path);
+                const found = try replayL(p, path, a, null);
+                states[k - 1] = found[found.len - 1];
+                jumped.?.* = true;
+            }
+            @memset(next, null);
             const cur = states[k - 1];
             for (cur, cur_h) |v, *h| h.* = V.hash(var_seed, v);
             var c = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .cov_on = true, .cov_root = root };
             try c.act(p.next, null, null, .{ .ctx = &sink, .emit = Replay.emit });
+            if (sink.found != null) break;
         }
         states[k] = sink.found orelse return error.BrokenTrace;
         labs[k] = sink.label;
@@ -1326,7 +1376,7 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
     const recs = try pa.alloc(*const G.Records, workers.len);
     defer pa.free(recs);
     for (recs, workers) |*x, *w| x.* = &w.rec;
-    var built = G.build(visited.slots, visited.parents, n, recs, npw) catch |e| {
+    var built = G.build(visited.slots, visited.parents, n, recs, npw, p.view != null) catch |e| {
         if (partial and e == error.BrokenGraph) return false;
         return e;
     };
@@ -1354,13 +1404,13 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
             try all.appendSlice(pa, base);
             for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
             for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
-            res.trace = try replayL(p, all.items, pa, &res_labs);
+            if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
+            res.trace = try replayLasso(p, visited, all.items, res.back_to, pa, &res_labs, &res.jumped);
             res.trace_labels = res_labs;
             res.outcome = .property;
             res.prop_kind = lv.props[x.prop].kind;
             res.bad_invariant = lv.props[x.prop].name;
             res.stutter = x.l.stutter;
-            if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
         },
     }
     return true;

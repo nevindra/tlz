@@ -40,4 +40,21 @@ for mode in -interp -compiled; do
     [ "$code" = "$2" ] || { echo "FAIL $mode $1: exit $code, want $2"; fail=1; }
   done
 done
+# a VIEW that merges states that are not alike: the trace is a behaviour of the spec
+# (View), or says that it may not be (ViewCycle: without the VIEW the property holds)
+for mode in -interp -compiled; do
+  $T -json $mode -workers 4 -config View.cfg View.tla 2>/dev/null | tail -1 | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["status"] == "liveness" and r["loopTo"] == -1 and "hint" not in r, r
+t = [(s["state"]["c"], s["state"]["last"] - 1) for s in r["trace"]]
+can = lambda c, last, i: c[i] < 5 and (i != last or c[i] < 2)
+for (a, la), (b, lb) in zip(t, t[1:]):
+    assert can(a, la, lb) and b == [x + (i == lb) for i, x in enumerate(a)], (a, la, b, lb)
+assert not any(can(*t[-1], i) for i in range(5)), t[-1]' && echo "tlz $mode View: ok" || { echo "FAIL $mode View"; fail=1; }
+  $T -json $mode -config ViewCycle.cfg ViewCycle.tla 2>/dev/null | tail -1 | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+assert r["status"] == "liveness" and "VIEW" in r["hint"] and len(r["trace"]) == 3, r' && echo "tlz $mode ViewCycle: ok" || { echo "FAIL $mode ViewCycle"; fail=1; }
+done
 [ $fail = 0 ] && echo "ALL OK" || exit 1

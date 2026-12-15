@@ -43,7 +43,7 @@ seconds.
 | `ok` | 0 | no error in the whole state space; with `"mode":"simulate"`, only in the behaviours tried | `coverage` with `-coverage` |
 | `invariant`, `invariant-init` | 12 | an invariant is violated | `name`, `trace` |
 | `deadlock` | 11 | a state has no successor | `trace` |
-| `liveness` | 13 | a temporal property is violated | `name`, `trace`, `loopTo` (the index the lasso loops back to, -1 if it ends stuttering) |
+| `liveness` | 13 | a temporal property is violated | `name`, `trace`, `loopTo` (the index the lasso loops back to, -1 if it ends stuttering), `hint` when a `VIEW` merged states that are not alike and the trace may not be a behaviour of the spec |
 | `action-property` | 13 | a step breaks a `[][A]_v` property (a refinement `M!Spec`, say) | `name`, `trace` ending with that step |
 | `error` | 255 | evaluation error (e.g. index out of range) | `message`, `file`, `line`, `trace` to the state being expanded, `hint` |
 | `incomplete` | 98 | stopped at a bound, no error found so far | `reason`: `maxstates`, `maxdepth`, `timeout`; `hint` |

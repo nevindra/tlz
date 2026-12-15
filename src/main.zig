@@ -1032,6 +1032,7 @@ fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res:
     try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and trace != null) trace.?.len else res.depth });
     if (res.outcome == .property) {
         if (res.back_to) |k| try w.print(",\"loopTo\":{d}", .{k}) else try w.writeAll(",\"loopTo\":-1");
+        if (res.jumped) try w.print(",\"hint\":\"{s}\"", .{rt.jumped_note});
     }
     if (trace) |tr| try writeTrace(a, w, p, tr, res.trace_labels);
     if (coverage) {
@@ -1156,6 +1157,7 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
             }
             if (res.back_to) |k| try w.print("Back to state {d}: <Next>\n\n", .{k + 1});
             if (res.stutter) try w.print("Stuttering\n\n", .{});
+            if (res.jumped) try w.print("Note: {s}.\n\n", .{rt.jumped_note});
         },
         .budget, .bound => {
             const why = switch (res.bound) {

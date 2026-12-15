@@ -798,6 +798,9 @@ pub fn Result(comptime S: type) type {
         prop_kind: Kind = .leadsto,
         back_to: ?usize = null,
         stutter: bool = false,
+        /// a step of the trace leads to a state with the same view as the
+        /// next one, not to that state (see replayLasso)
+        jumped: bool = false,
         /// the action label of each state of `trace` (see S.labelName)
         trace_labels: ?[]const u32 = null,
         /// .bound: which bound stopped the search
@@ -1653,6 +1656,37 @@ pub fn Search(comptime S: type) type {
 
         /// replay, also giving the action label of each step.
         pub fn replayL(fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32) ![]S.State {
+            return replayFrom(fps, a, labels, null, null);
+        }
+
+        /// A lasso's states (see replayL). With a VIEW, the state a step leads to can
+        /// be another one than the stored state with its view, and then lack the next
+        /// step: go on from the stored one, and set `jumped`.
+        /// The same at the end: `loop`, the state the cycle returns to, must be the one
+        /// the last step leads to, and a state that stutters forever the stored one.
+        fn replayLasso(visited: *const Visited, fps: []const u64, loop: ?usize, a: std.mem.Allocator, labels: *[]u32, jumped: *bool) ![]S.State {
+            if (!S.has_view) return replayFrom(fps, a, labels, visited, jumped);
+            const last = fps.len - 1;
+            if (loop) |l| {
+                const closed = try std.mem.concat(pa, u64, &.{ fps, fps[l .. l + 1] });
+                defer pa.free(closed);
+                const states = try replayFrom(closed, a, labels, visited, jumped);
+                if (!eql(S.State, states[last + 1], states[l])) jumped.* = true;
+                labels.* = labels.*[0..fps.len];
+                return states[0..fps.len];
+            }
+            const states = try replayFrom(fps, a, labels, visited, jumped);
+            const path = try visited.path(pa, fps[last]);
+            defer pa.free(path);
+            const kept = try replayL(path, a, null);
+            if (!eql(S.State, states[last], kept[kept.len - 1])) {
+                jumped.* = true;
+                states[last] = kept[kept.len - 1];
+            }
+            return states;
+        }
+
+        fn replayFrom(fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32, visited: ?*const Visited, jumped: ?*bool) anyerror![]S.State {
             const states = try a.alloc(S.State, fps.len);
             const labs = try a.alloc(u32, fps.len);
             @memset(labs, 0);
@@ -1666,10 +1700,19 @@ pub fn Search(comptime S: type) type {
                 sink.ctx = &c;
                 if (k == 0) {
                     try S.init(&c, &sink);
-                } else {
+                } else for (0..2) |attempt| {
+                    if (attempt == 1) {
+                        const v = visited orelse break;
+                        const path = try v.path(pa, fps[k - 1]);
+                        defer pa.free(path);
+                        const found = try replayL(path, a, null);
+                        states[k - 1] = found[found.len - 1];
+                        jumped.?.* = true;
+                    }
                     const cur = &states[k - 1];
                     inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| sink.cur_h[i] = hash(FT, var_seed, @field(cur.*, f));
                     try S.next(&c, cur, &sink);
+                    if (sink.replay_found != null) break;
                 }
                 states[k] = sink.replay_found orelse return error.BrokenTrace;
                 if (k > 0) labs[k] = sink.replay_label;
@@ -1896,7 +1939,7 @@ pub fn Search(comptime S: type) type {
             const recs = try pa.alloc(*const G.Records, workers.len);
             defer pa.free(recs);
             for (recs, workers) |*x, *w| x.* = &w.rec;
-            var built = G.build(visited.slots, visited.parents, n, recs, npw) catch |e| {
+            var built = G.build(visited.slots, visited.parents, n, recs, npw, S.has_view) catch |e| {
                 if (partial and e == error.BrokenGraph) return false;
                 return e;
             };
@@ -1921,19 +1964,22 @@ pub fn Search(comptime S: type) type {
                     try all.appendSlice(pa, base);
                     for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
                     for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
-                    res.trace = try replayL(all.items, pa, &res_labs);
+                    if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
+                    res.trace = try replayLasso(visited, all.items, res.back_to, pa, &res_labs, &res.jumped);
                     res.trace_labels = res_labs;
                     res.outcome = .property;
                     res.prop_kind = S.props[x.prop].kind;
                     res.bad_invariant = S.props[x.prop].name;
                     res.stutter = x.l.stutter;
-                    if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
                 },
             }
             return true;
         }
     };
 }
+
+/// Said of a lasso with Result.jumped.
+pub const jumped_note = "VIEW merges states that are not alike: a step of this trace leads to a state with the same view as the next one shown, not to that state, so the violation may not be a behavior of the spec. Check without the VIEW to be sure";
 
 /// Writes `s` as a JSON string literal.
 pub fn jsonStr(w: *std.Io.Writer, s: []const u8) !void {
@@ -2132,6 +2178,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
         try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and res.trace != null) res.trace.?.len else res.depth });
         if (res.outcome == .property) {
             if (res.back_to) |k| try w.print(",\"loopTo\":{d}", .{k}) else try w.writeAll(",\"loopTo\":-1");
+            if (res.jumped) try w.print(",\"hint\":\"{s}\"", .{jumped_note});
         }
         const one: ?[]const S.State = if (res.trace) |t| t else if (res.bad_state) |*b| @as([*]const S.State, @ptrCast(b))[0..1] else null;
         if (one) |trace| {
@@ -2224,6 +2271,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             }
             if (res.back_to) |k| try w.print("Back to state {d}: <Next>\n\n", .{k + 1});
             if (res.stutter) try w.print("Stuttering\n\n", .{});
+            if (res.jumped) try w.print("Note: {s}.\n\n", .{jumped_note});
         },
         .eval_error => {
             try w.print("Error: line {d}: {s}\n", .{ res.err_line % line_stride, res.err_msg });
