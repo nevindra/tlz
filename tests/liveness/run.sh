@@ -57,4 +57,17 @@ import json, sys
 r = json.load(sys.stdin)
 assert r["status"] == "liveness" and "VIEW" in r["hint"] and len(r["trace"]) == 3, r' && echo "tlz $mode ViewCycle: ok" || { echo "FAIL $mode ViewCycle"; fail=1; }
 done
+# properties with a CONSTRAINT (the verdicts and counts are TLC's)
+for mode in "-interp -workers 1" "-interp -workers 4" -compiled; do
+  for c in "Grows ok" "Beyond ok" "Flips ok" "Action ok" "Forward ok" "ByOne action-property Leap" "Never invariant Up"; do
+    set -- $c
+    $T -json $mode -config Bound$1.cfg Bound.tla 2>/dev/null | tail -1 | WANT="$2" LAST="$3" MODE="$mode" python3 -c '
+import json, os, sys
+r = json.load(sys.stdin)
+assert r["status"] == os.environ["WANT"], r
+assert r["path"] == ("compiled" if "compiled" in os.environ["MODE"] else "interp"), r
+if r["status"] == "ok": assert (r["generated"], r["distinct"]) == (19, 8), r
+else: assert len(r["trace"]) == 5 and r["trace"][-1]["action"] == os.environ["LAST"], r' && echo "tlz $mode Bound$1: ok" || { echo "FAIL $mode Bound$1"; fail=1; }
+  done
+done
 [ $fail = 0 ] && echo "ALL OK" || exit 1

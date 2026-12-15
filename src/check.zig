@@ -202,10 +202,11 @@ fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, label
         const sa = arena.allocator();
         const next = try sa.alloc(?Value, nvars);
         var sink = Replay{ .target = normFp(fp), .cur_h = cur_h, .keep = a };
+        // an error past the state looked for is not the trace's
         if (k == 0) {
             @memset(next, null);
             var c = E.Ctx{ .p = p, .a = sa, .next = next, .init_mode = true, .trail = trail, .same = same };
-            try c.act(p.init, null, null, .{ .ctx = &sink, .emit = Replay.emit });
+            c.act(p.init, null, null, .{ .ctx = &sink, .emit = Replay.emit }) catch |e| if (sink.found == null) return e;
         } else for (0..2) |attempt| {
             if (attempt == 1) {
                 const v = visited orelse break;
@@ -219,7 +220,7 @@ fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, label
             const cur = states[k - 1];
             for (cur, cur_h) |v, *h| h.* = V.hash(var_seed, v);
             var c = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .cov_on = true, .cov_root = root };
-            try c.act(p.next, null, null, .{ .ctx = &sink, .emit = Replay.emit });
+            c.act(p.next, null, null, .{ .ctx = &sink, .emit = Replay.emit }) catch |e| if (sink.found == null) return e;
             if (sink.found != null) break;
         }
         states[k] = sink.found orelse return error.BrokenTrace;
@@ -488,6 +489,9 @@ const Worker = struct {
     succ_h: std.ArrayList(u64) = .empty,
     /// per successor (as succ): the edge bits of the property's actions
     succ_bits: std.ArrayList(u64) = .empty,
+    /// the edge bits of the steps that leave the model (CONSTRAINT): such a
+    /// step is not in the graph, but still makes its action enabled
+    out_bits: u64 = 0,
     /// VIEW / SYMMETRY: the reduced fingerprint of each state seen, by its
     /// plain fingerprint (a state is reached, expanded and fairness-stepped
     /// to many times; its smallest image under the group costs |group| copies)
@@ -553,6 +557,7 @@ const Worker = struct {
             fp = V.mix(fp, h);
             if (w.keep_h and !c.init_mode) try w.succ_h.append(std.heap.page_allocator, h);
         }
+        var bits: u64 = 0;
         if (reduced(c.p)) {
             var ec: E.Ctx = undefined;
             fp = w.reduce(fp, vals, c.a, w.sh.level + 1, &ec) catch |e| {
@@ -561,12 +566,22 @@ const Worker = struct {
             };
         }
         if (w.sh.live) |lv| if (!c.init_mode) {
-            try w.succ.append(std.heap.page_allocator, normFp(fp));
             if (lv.acts.len > 0) try w.checkActs(c, lv, fp);
-            if (lv.atoms.len > 0) try w.succ_bits.append(std.heap.page_allocator, try atomBits(c, lv));
+            if (lv.atoms.len > 0) bits = try atomBits(c, lv);
         };
         if (w.sh.cov_on) try w.covGenerated(if (c.init_mode) E.init_label else c.cov_label);
-        if (w.sh.constrained) return w.emitConstrained(c, vals, fp);
+        if (w.sh.constrained and !try w.inModel(c, vals)) {
+            // not stored and so never expanded, nor a step of the graph;
+            // invariants are still checked on it
+            w.out_bits |= bits;
+            if (w.keep_h and !c.init_mode) w.succ_h.items.len -= vals.len;
+            _ = try w.checkInv(vals, fp, c.a, true);
+            return;
+        }
+        if (w.sh.live) |lv| if (lv.graph and !c.init_mode) {
+            try w.succ.append(std.heap.page_allocator, normFp(fp));
+            if (lv.atoms.len > 0) try w.succ_bits.append(std.heap.page_allocator, bits);
+        };
         try w.admit(vals, fp, c.a);
     }
 
@@ -613,37 +628,28 @@ const Worker = struct {
         return if (w.sh.keyed) w.sorted.items.len else w.offsets.items.len;
     }
 
-    /// CONSTRAINT / ACTION_CONSTRAINT (TLC): a successor outside the model is
-    /// not stored and so never expanded; invariants are still checked on it.
-    /// Counted as generated either way.
-    fn emitConstrained(w: *Worker, c: *E.Ctx, vals: []const Value, fp: u64) !void {
+    /// CONSTRAINT / ACTION_CONSTRAINT: is the successor just generated in the
+    /// model? Counted as generated either way, as TLC does.
+    fn inModel(w: *Worker, c: *E.Ctx, vals: []const Value) !bool {
         const sh = w.sh;
-        var in_model = true;
         if (!c.init_mode) for (sh.p.action_constraints) |n| {
             const ok = c.evalBool(n, null) catch |e| {
                 w.failEvalAt(c, w.emitKey(), 0);
                 return e;
             };
-            if (!ok) {
-                in_model = false;
-                break;
-            }
+            if (!ok) return false;
         };
-        if (in_model and sh.p.constraints.len > 0) {
+        if (sh.p.constraints.len > 0) {
             var ic = E.Ctx{ .p = sh.p, .a = c.a, .cur = vals, .next = &.{}, .level = sh.level + 1 };
             for (sh.p.constraints) |n| {
                 const ok = ic.evalBool(n, null) catch |e| {
                     w.failEvalAt(&ic, w.emitKey(), 0);
                     return e;
                 };
-                if (!ok) {
-                    in_model = false;
-                    break;
-                }
+                if (!ok) return false;
             }
         }
-        if (in_model) return w.admit(vals, fp, c.a);
-        _ = try w.checkInv(vals, fp, c.a, true);
+        return true;
     }
 
     /// [][A]_v properties: every step must satisfy A or leave v alone.
@@ -772,6 +778,7 @@ const Worker = struct {
         };
         w.succ.clearRetainingCapacity();
         w.succ_bits.clearRetainingCapacity();
+        w.out_bits = 0;
         w.succ_h.clearRetainingCapacity();
         _ = w.arena.reset(.retain_capacity);
         const a = w.arena.allocator();
@@ -801,7 +808,7 @@ const Worker = struct {
             return e;
         };
         if (sh.opts.check_deadlock and w.successors == 0) w.fail(.deadlock, cur, "", w.cur_fp, false, Key.of(w.cur_idx, Key.deadlock), 0);
-        if (sh.live) |lv| w.record(&c, cur, lv) catch |e| {
+        if (sh.live) |lv| if (lv.graph) w.record(&c, cur, lv) catch |e| {
             if (e != error.NeedVarHashes) w.failEvalAt(&c, Key.of(w.cur_idx, Key.after), 0);
             return e;
         };
@@ -890,10 +897,9 @@ const Worker = struct {
                 c.unassigned = false;
                 const abit = @as(u64, 1) << @intCast(lv.fair.len + j);
                 enabled &= ~bit;
-                for (abits[0..n]) |b| if (b & abit != 0) {
-                    enabled |= bit;
-                    break;
-                };
+                var any = w.out_bits;
+                for (abits[0..n]) |b| any |= b;
+                if (any & abit != 0) enabled |= bit;
             };
         }
         if (abits.len > 0) for (w.masks.items[0..n], abits[0..n]) |*m, b| {
@@ -1103,7 +1109,16 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         c.act(p.init, null, null, .{ .ctx = w, .emit = Worker.emit }) catch |e| {
             if (e == error.EvalFailed) {
                 // an invariant of an initial state failed: the fails have the details
-                if (settle(workers, &res).key != Key.none and res.outcome == .eval_error) return res;
+                if (settle(workers, &res).key != Key.none) {
+                    if (res.outcome == .invariant) {
+                        // an earlier initial state broke an invariant
+                        const one = try pa.alloc([]const Value, 1);
+                        one[0] = res.bad_state.?;
+                        res.trace = one;
+                        res.generated = w.generated;
+                    }
+                    return res;
+                }
                 res.outcome = .eval_error;
                 res.err_msg = c.err_msg;
                 res.err_line = c.err_line;
@@ -1266,7 +1281,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             // a [][A]_v violation seen while expanding is a real one: stop now
             // (liveCheck reports it)
             const stored = visited.count.load(.monotonic);
-            const early = sh.act_viol != null or stored >= next_live_check;
+            const early = sh.act_viol != null or (lv.graph and stored >= next_live_check);
             if (early) {
                 next_live_check = stored * 2;
                 const hit = liveCheck(p, lv, &visited, &sh, workers, npw, &res, true) catch |e| switch (e) {
@@ -1372,6 +1387,7 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
         } else "";
         return true;
     }
+    if (!lv.graph) return false;
     const n: usize = visited.count.load(.monotonic);
     const recs = try pa.alloc(*const G.Records, workers.len);
     defer pa.free(recs);

@@ -59,6 +59,9 @@ pub const Live = struct {
     auts: []const G.Aut = &.{},
     /// the graph needs a stuttering edge at every state (general properties)
     stutter: bool = false,
+    /// some property needs the state graph (not only []P and [][A]_v, which are
+    /// checked while searching)
+    graph: bool = false,
     /// the bits of the fairness conditions of the spec
     cond_mask: u64 = ~@as(u64, 0),
 };
@@ -236,7 +239,12 @@ pub const Compiler = struct {
 
     pub fn finish(c: *Compiler) Live {
         var invs: std.ArrayList(u32) = .empty;
-        for (c.props.items, 0..) |pr, i| if (pr.kind == .invariant) invs.append(c.p.a, @intCast(i)) catch {};
+        var graph = false;
+        for (c.props.items, 0..) |pr, i| switch (pr.kind) {
+            .invariant => invs.append(c.p.a, @intCast(i)) catch {},
+            .action_box => {},
+            else => graph = true,
+        };
         // atom literals name their edge bit now that the fairness entries are known
         const nfair: u32 = @intCast(c.fair.items.len);
         for (c.auts.items) |au| for (au.nodes) |nd| for (nd.lits) |*l| if (l.kind == .atom) {
@@ -256,6 +264,7 @@ pub const Compiler = struct {
             .atoms = c.atoms.items,
             .auts = c.auts.items,
             .stutter = c.auts.items.len > 0,
+            .graph = graph,
             .cond_mask = cond,
         };
     }

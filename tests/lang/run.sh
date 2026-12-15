@@ -29,6 +29,7 @@ both() { # name expr args...: the same check on the interpreter and the compiled
   jcheck "$name (compiled)" "$expr" "$T" -json -compiled "$@"
 }
 cmp_paths() { # name args...: interpreter and compiled give the same result and trace
+  # (-compiled goes on in the interpreter when the generated code does not build)
   local name=$1; shift
   local a b
   a=$("$T" -json -interp "$@" 2>/dev/null | tail -1); b=$("$T" -json -compiled "$@" 2>/dev/null | tail -1)
@@ -38,6 +39,7 @@ def key(r):
     return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"],
             [(s["action"], s.get("changed"), s["state"], s["stateText"]) for s in r.get("trace", [])])
 a, b = json.loads(os.environ["A"]), json.loads(os.environ["B"])
+assert b["path"] == "compiled", "the generated code does not build"
 assert key(a) == key(b), (key(a), key(b))'; then ok "interp = compiled: $name"; else bad "interp != compiled: $name: $a / $b"; fi
 }
 
@@ -74,25 +76,44 @@ jcheck "partial fairness action: hybrid falls back to the interpreter" 'r["statu
 
 # --- RECURSIVE, ^, WF_<<..>>, labels, CHOOSE x : x \notin S, unused costly definitions
 jcheck "RECURSIVE, ^, WF_<<x, y>>, a label, a definition given a value in the cfg" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json -interp Misc.tla
-jcheck "the same, hybrid (falls back: Down is recursive)" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json Misc.tla
+jcheck "the same, compiled" 'r["status"] == "ok" and r["distinct"] == 12 and r["path"] == "compiled"' "$T" -json -compiled Misc.tla
 jcheck "an unbounded CHOOSE is an error, as in TLC" 'r["status"] == "error" and "unbounded CHOOSE" in r["message"] and r["line"] == 7' "$T" -json -interp -config MiscChoose.cfg Misc.tla
 jcheck "a cfg without INIT/NEXT checks only the ASSUMEs" 'r["status"] == "ok" and r["distinct"] == 0 and code == 0' "$T" -json -config MiscAssumeOnly.cfg Misc.tla
 
 # --- INSTANCE: named (N!Op, a refinement checked as a property) and unnamed, WITH, _names
 jcheck "INSTANCE WITH: the refinement holds" 'r["status"] == "ok" and r["distinct"] == 7' "$T" -json -interp -config Impl.cfg Impl.tla
 jcheck "INSTANCE WITH: a step that breaks it" 'r["status"] == "action-property" and r["name"] == "Refines" and code == 13 and r["trace"][-1]["action"] == "Jump"' "$T" -json -interp -config ImplBad.cfg Impl.tla
+jcheck "INSTANCE WITH, compiled: the refinement holds" 'r["status"] == "ok" and r["distinct"] == 7 and r["path"] == "compiled"' "$T" -json -compiled -config Impl.cfg Impl.tla
+cmp_paths "INSTANCE WITH: a step that breaks it" -config ImplBad.cfg Impl.tla
 jcheck "unnamed INSTANCE, parameters from here, LOCAL" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json -interp -config Uses.cfg Uses.tla
 jcheck "unnamed INSTANCE, compiled" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json -compiled -config Uses.cfg Uses.tla
 
-# --- ENABLED in an invariant (interpreter), N <- [M] Def
+# --- ENABLED in an invariant, N <- [M] Def
 jcheck "ENABLED in an invariant" 'r["status"] == "ok" and r["distinct"] == 12' "$T" -json -config MiscEnabled.cfg Misc.tla
 jcheck "ENABLED in an invariant: violated" 'r["status"] == "invariant-init" and r["name"] == "CanGive"' "$T" -json -interp -config MiscEnabledBad.cfg Misc.tla
+cmp_paths "ENABLED in an invariant" -config MiscEnabled.cfg Misc.tla
+cmp_paths "ENABLED in an invariant: violated" -config MiscEnabledBad.cfg Misc.tla
 jcheck "N <- [Module] Def" 'r["status"] == "ok" and r["distinct"] == 7' "$T" -json -interp -config MCBaseQual.cfg MCBase.tla
 
 # --- operator parameters, LAMBDA, CONSTANT Op(_) <- Def, x' as an argument, SelectSeq, <<a, b>> binders
 jcheck "higher-order operators (interp)" 'r["status"] == "ok" and r["distinct"] == 5 and r["generated"] == 9' "$T" -json -interp HigherOrder.tla
-jcheck "higher-order operators (hybrid falls back)" 'r["status"] == "ok" and r["distinct"] == 5' "$T" -json HigherOrder.tla
+jcheck "higher-order operators (compiled)" 'r["status"] == "ok" and r["distinct"] == 5 and r["generated"] == 9 and r["path"] == "compiled"' "$T" -json -compiled HigherOrder.tla
 jcheck "an unbounded quantifier is an error when evaluated" 'r["status"] == "error" and "unbounded quantifier" in r["message"]' "$T" eval -json HigherOrder.tla 'Unused'
+
+# --- constructs the compiler once left to the interpreter (counts as TLC's)
+for c in "Shelf 1657 377" "Given 142 124"; do
+  set -- $c
+  jcheck "$1, compiled" 'r["status"] == "ok" and r["path"] == "compiled" and (r["generated"], r["distinct"]) == ('"$2, $3"')' "$T" -json -compiled $1.tla
+done
+for c in Shelf ShelfLend ShelfFull ShelfShrinks ShelfOut; do cmp_paths "$c" -config $c.cfg Shelf.tla; done
+for c in Given GivenLow; do cmp_paths "$c" -config $c.cfg Given.tla; done
+jcheck "a tuple with fields of two types stays in the interpreter" 'r["status"] == "setup-error" and "type clash" in r["message"]' "$T" -json -compiled Mixed.tla
+jcheck "the same, hybrid" 'r["status"] == "ok" and r["path"] == "interp" and r["distinct"] == 3' "$T" -json Mixed.tla
+
+# --- a violation, and then an error in the same state: the trace is still whole
+for w in 1 4; do jcheck "a violation before an error, $w workers" 'r["status"] == "invariant" and [s["action"] for s in r["trace"]] == [None, "Good"]' "$T" -json -interp -workers $w Late.tla; done
+cmp_paths "a violation before an error" Late.tla
+both "an initial state breaks the invariant, the next one is an error" 'r["status"] == "invariant-init" and r["trace"][0]["state"] == {"i": 0, "q": 0}' -config LateInit.cfg Late.tla
 
 # --- CommunityModules operators built in (src/stdlib.zig), TLC registers
 jcheck "CommunityModules operators" 'r["status"] == "ok" and r["value"] is True' "$T" eval -json Community.tla Checks

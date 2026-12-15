@@ -376,6 +376,19 @@ pub fn range(a: std.mem.Allocator, lo: i64, hi: i64) ![]const i64 {
     return xs;
 }
 
+/// UNION s.
+pub fn bigUnion(comptime T: type, a: std.mem.Allocator, s: []const []const T) ![]const T {
+    var n: usize = 0;
+    for (s) |x| n += x.len;
+    const out = try a.alloc(T, n);
+    n = 0;
+    for (s) |x| {
+        @memcpy(out[n..][0..x.len], x);
+        n += x.len;
+    }
+    return normalize(T, out);
+}
+
 pub fn powerset(comptime T: type, a: std.mem.Allocator, s: []const T) ![]const []const T {
     if (s.len > 20) return error.SubsetTooLarge;
     const total = @as(usize, 1) << @intCast(s.len);
@@ -412,6 +425,26 @@ pub fn fnSet(comptime K: type, comptime V: type, a: std.mem.Allocator, f: Fn(K, 
     return .{ .keys = f.keys, .vals = vs };
 }
 
+/// SubSeq(s, lo, hi), or null when it reaches outside s.
+pub fn subSeq(comptime T: type, s: []const T, lo: i64, hi: i64) ?[]const T {
+    if (hi < lo) return &.{};
+    if (lo < 1 or hi > s.len) return null;
+    return s[@intCast(lo - 1)..@intCast(hi)];
+}
+
+/// A function on integers as the sequence it is, or null (its domain is not 1..n).
+pub fn fnSeq(comptime V: type, f: Fn(i64, V)) ?[]const V {
+    for (f.keys, 1..) |k, i| if (k != i) return null;
+    return f.vals;
+}
+
+/// A tuple whose elements have one type, as a sequence.
+pub fn tupleSeq(comptime T: type, a: std.mem.Allocator, t: anytype) ![]const T {
+    const out = try a.alloc(T, t.len);
+    inline for (0..t.len) |i| out[i] = t[i];
+    return out;
+}
+
 pub fn append(comptime T: type, a: std.mem.Allocator, s: []const T, x: T) ![]const T {
     const out = try a.alloc(T, s.len + 1);
     @memcpy(out[0..s.len], s);
@@ -421,11 +454,23 @@ pub fn append(comptime T: type, a: std.mem.Allocator, s: []const T, x: T) ![]con
 
 // ---------------------------------------------------------------- printing
 
+fn isModel(s: Str) bool {
+    const i = @intFromEnum(s);
+    return i < is_model.len and is_model[i];
+}
+
+/// A function whose keys are all strings is printed as a record, as TLC does.
+fn strKeys(keys: []const Str) bool {
+    return for (keys) |k| {
+        if (isModel(k)) break false;
+    } else true;
+}
+
 pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
     switch (@typeInfo(T)) {
         .bool => try w.writeAll(if (v) "TRUE" else "FALSE"),
         .int => try w.print("{d}", .{v}),
-        .@"enum" => if (T == Str and !(@intFromEnum(v) < is_model.len and is_model[@intFromEnum(v)])) try w.print("\"{s}\"", .{names[@intFromEnum(v)]}) else try w.writeAll(names[@intFromEnum(v)]),
+        .@"enum" => if (T == Str and !isModel(v)) try w.print("\"{s}\"", .{names[@intFromEnum(v)]}) else try w.writeAll(names[@intFromEnum(v)]),
         .pointer => |p| {
             try w.writeAll("{");
             for (v, 0..) |e, i| {
@@ -459,6 +504,15 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                         return;
                     }
                 }
+                if (KT == Str) if (strKeys(v.keys)) {
+                    try w.writeAll("[");
+                    for (v.keys, v.vals, 0..) |k, x, i| {
+                        if (i > 0) try w.writeAll(", ");
+                        try w.print("{s} |-> ", .{names[@intFromEnum(k)]});
+                        try print(@typeInfo(@TypeOf(v.vals)).pointer.child, x, names, w);
+                    }
+                    return w.writeAll("]");
+                };
                 try w.writeAll("(");
                 for (v.keys, v.vals, 0..) |k, x, i| {
                     if (i > 0) try w.writeAll(" @@ ");
@@ -633,6 +687,15 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
                         return;
                     }
                 }
+                if (KT == Str) if (strKeys(v.keys)) {
+                    try w.writeAll("[");
+                    for (v.keys, v.vals, 0..) |k, x, i| {
+                        if (i > 0) try w.writeAll(", ");
+                        try w.print("{s} |-> ", .{names[@intFromEnum(k)]});
+                        try printS(VT, vsh, x, names, w);
+                    }
+                    return w.writeAll("]");
+                };
                 try w.writeAll("(");
                 for (v.keys, v.vals, 0..) |k, x, i| {
                     if (i > 0) try w.writeAll(" @@ ");
@@ -1152,6 +1215,10 @@ pub fn Search(comptime S: type) type {
             result: *Result(S),
             /// the cfg has a CONSTRAINT or ACTION_CONSTRAINT
             constrained: bool = false,
+            /// the [][A]_v violation with the smallest key (see Key)
+            act_lock: std.atomic.Value(bool) = .init(false),
+            act_viol: ?struct { from: u64, to: u64, act: u32 } = null,
+            act_key: u64 = Key.none,
             opts: RunOpts,
             bound_hit: std.atomic.Value(u8) = .init(0),
             /// several workers expand this level in key order (see Key)
@@ -1331,32 +1398,45 @@ pub fn Search(comptime S: type) type {
                 w.generated += 1;
                 w.successors += 1;
                 const fp = try w.fpOf(&st, same);
-                if (comptime S.has_live) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
-                if (w.sh.constrained) return w.emitConstrained(st, fp);
+                if (comptime S.nacts > 0) if (w.cur_fp != 0) try w.checkActs(&st, fp);
+                if (w.sh.constrained and !try w.inModel(&st)) {
+                    // not stored and so never expanded, nor a step of the graph;
+                    // invariants are still checked on it
+                    if (try S.invariant(w.ctx, &st)) |name| w.fail(.invariant, st, name, fp, true, w.emitKey(), 0);
+                    return;
+                }
+                if (comptime S.has_graph) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
                 if (!w.insertFp(fp)) return;
                 if (try w.violates(&st, fp)) return;
                 try w.keep(&st, fp);
             }
 
-            /// With a CONSTRAINT / ACTION_CONSTRAINT (TLC): a successor outside the
-            /// model is not stored, so never expanded, but invariants are still
-            /// checked on it; it counts as generated either way.
-            fn emitConstrained(w: *Worker, st: S.State, fp: u64) !void {
-                var in_model = true;
-                if (w.cur_fp != 0 and !try S.actionOk(w.ctx, w.cur, &st)) in_model = false;
-                if (in_model and !try S.constraintOk(w.ctx, &st)) in_model = false;
-                if (!in_model) {
-                    if (try S.invariant(w.ctx, &st)) |name| w.fail(.invariant, st, name, fp, true, w.emitKey(), 0);
-                    return;
+            /// CONSTRAINT / ACTION_CONSTRAINT: is the successor just generated in
+            /// the model? Counted as generated either way, as TLC does.
+            fn inModel(w: *Worker, st: *const S.State) !bool {
+                if (w.cur_fp != 0 and !try S.actionOk(w.ctx, w.cur, st)) return false;
+                return S.constraintOk(w.ctx, st);
+            }
+
+            /// [][A]_v properties: every step must satisfy A or leave v alone.
+            fn checkActs(w: *Worker, st: *const S.State, fp: u64) !void {
+                const same = normFp(fp) == w.cur_fp;
+                for (0..S.nacts) |k| {
+                    if (try S.actProp(w.ctx, w.cur, st, k, same)) continue;
+                    const key = w.emitKey();
+                    const sh = w.sh;
+                    while (sh.act_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+                    defer sh.act_lock.store(false, .release);
+                    if (key < sh.act_key) {
+                        sh.act_key = key;
+                        sh.act_viol = .{ .from = w.cur_fp, .to = normFp(fp), .act = @intCast(k) };
+                    }
                 }
-                if (!w.insertFp(fp)) return;
-                if (try w.violates(&st, fp)) return;
-                try w.keep(&st, fp);
             }
 
             fn specialEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
                 if (w.mode == 1) return w.replayEmit(st, same, label);
-                if (comptime S.has_live) return w.fairEmit(st, same);
+                if (comptime S.has_graph) return w.fairEmit(st, same);
                 unreachable;
             }
 
@@ -1365,7 +1445,7 @@ pub fn Search(comptime S: type) type {
             fn fairEmit(w: *Worker, st: S.State, comptime same: u64) !void {
                 const fp = normFp(try w.fpOf(&st, same));
                 const k = w.fair_k;
-                if (S.fair_all[k]) {
+                if (S.fair_all.len > 0 and S.fair_all[k]) {
                     if (fp == w.cur_fp) return;
                 } else if (!try S.subChanged(w.ctx, w.cur, &st, k)) return;
                 const bit = @as(u64, 1) << @intCast(k);
@@ -1491,13 +1571,13 @@ pub fn Search(comptime S: type) type {
                 };
                 w.cur_fp = normFp(cfp);
                 if (w.sh.keyed) w.sh.level_fps[w.cur_idx] = w.cur_fp;
-                if (comptime S.has_live) w.succ.clearRetainingCapacity();
+                if (comptime S.has_graph) w.succ.clearRetainingCapacity();
                 S.next(&c, &s, w) catch |e| {
                     if (e == error.EvalFailed and !w.eval_failed) w.failEvalAt(Key.of(w.cur_idx, w.successors), 0);
                     return e;
                 };
                 if (S.check_deadlock and w.successors == 0) w.fail(.deadlock, s, "", w.cur_fp, false, Key.of(w.cur_idx, Key.deadlock), 0);
-                if (comptime S.has_live) w.record(&s, &c) catch |e| {
+                if (comptime S.has_graph) w.record(&s, &c) catch |e| {
                     if (e == error.EvalFailed) w.failEvalAt(Key.of(w.cur_idx, Key.after), 0);
                     return e;
                 };
@@ -1698,8 +1778,9 @@ pub fn Search(comptime S: type) type {
                 var c = Ctx{ .a = arena.allocator() };
                 var sink = Worker{ .sh = undefined, .arena = undefined, .replay_target = normFp(fp), .replay_keep = a, .mode = 1 };
                 sink.ctx = &c;
+                // an error past the state looked for is not the trace's
                 if (k == 0) {
-                    try S.init(&c, &sink);
+                    S.init(&c, &sink) catch |e| if (sink.replay_found == null) return e;
                 } else for (0..2) |attempt| {
                     if (attempt == 1) {
                         const v = visited orelse break;
@@ -1711,7 +1792,7 @@ pub fn Search(comptime S: type) type {
                     }
                     const cur = &states[k - 1];
                     inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| sink.cur_h[i] = hash(FT, var_seed, @field(cur.*, f));
-                    try S.next(&c, cur, &sink);
+                    S.next(&c, cur, &sink) catch |e| if (sink.replay_found == null) return e;
                     if (sink.replay_found != null) break;
                 }
                 states[k] = sink.replay_found orelse return error.BrokenTrace;
@@ -1749,7 +1830,16 @@ pub fn Search(comptime S: type) type {
                 S.init(&c, w) catch |e| {
                     if (e != error.EvalFailed) return e;
                     // an invariant of an initial state could not be evaluated: among the fails
-                    if (settle(workers, &res).key != Key.none) return res;
+                    if (settle(workers, &res).key != Key.none) {
+                        if (res.outcome == .invariant) {
+                            // an earlier initial state broke an invariant
+                            const one = try pa.alloc(S.State, 1);
+                            one[0] = res.bad_state.?;
+                            res.trace = one;
+                            res.generated = w.generated;
+                        }
+                        return res;
+                    }
                     res.outcome = .eval_error;
                     res.err_msg = c.err_msg;
                     res.err_line = c.err_line;
@@ -1873,9 +1963,10 @@ pub fn Search(comptime S: type) type {
                 }
                 if (comptime S.has_live) {
                     const stored = visited.count.load(.monotonic);
-                    if (stored >= next_live_check) {
+                    // a [][A]_v violation seen while expanding is a real one: stop now
+                    if (sh.act_viol != null or (S.has_graph and stored >= next_live_check)) {
                         next_live_check = stored * 2;
-                        const hit = liveCheck(&visited, workers, npw, &res, true) catch |e| switch (e) {
+                        const hit = liveCheck(&visited, &sh, workers, npw, &res, true) catch |e| switch (e) {
                             error.OutOfMemory => return e,
                             else => false, // the final check will report real trouble
                         };
@@ -1918,7 +2009,7 @@ pub fn Search(comptime S: type) type {
                 } else |_| {}
             }
             if (comptime S.has_live) if (res.outcome == .ok) {
-                _ = liveCheck(&visited, workers, npw, &res, false) catch |e| switch (e) {
+                _ = liveCheck(&visited, &sh, workers, npw, &res, false) catch |e| switch (e) {
                     error.OutOfMemory => return e,
                     else => {
                         res.outcome = .eval_error;
@@ -1933,8 +2024,24 @@ pub fn Search(comptime S: type) type {
         /// properties. With `partial` (in the middle of the search), only the
         /// states expanded so far are used, nothing is kept, and TRUE means a
         /// violation was found and put in `res`.
-        fn liveCheck(visited: *Visited, workers: []Worker, npw: usize, res: *Result(S), partial: bool) !bool {
+        fn liveCheck(visited: *Visited, sh: *const Shared, workers: []Worker, npw: usize, res: *Result(S), partial: bool) !bool {
             var res_labs: []u32 = &.{};
+            // [][A]_v violations were seen while searching
+            if (sh.act_viol) |av| {
+                const fps = try visited.path(pa, av.from);
+                const all = try pa.alloc(u64, fps.len + 1);
+                @memcpy(all[0..fps.len], fps);
+                all[fps.len] = av.to;
+                res.trace = try replayL(all, pa, &res_labs);
+                res.trace_labels = res_labs;
+                res.outcome = .property;
+                res.prop_kind = .action_box;
+                res.bad_invariant = for (S.props) |pr| {
+                    if (pr.kind == .action_box and pr.act == av.act) break pr.name;
+                } else "";
+                return true;
+            }
+            if (comptime !S.has_graph) return false;
             const n: usize = visited.count.load(.monotonic);
             const recs = try pa.alloc(*const G.Records, workers.len);
             defer pa.free(recs);
@@ -2152,7 +2259,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             .invariant => try w.writeAll(if (res.trace != null and res.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
             .deadlock => try w.writeAll("\"deadlock\""),
             .eval_error => try w.writeAll("\"error\""),
-            .property => try w.writeAll("\"liveness\""),
+            .property => try w.writeAll(if (res.prop_kind == .action_box) "\"action-property\"" else "\"liveness\""),
             .bound => try w.writeAll("\"incomplete\""),
         }
         if (res.outcome == .invariant or res.outcome == .property) {

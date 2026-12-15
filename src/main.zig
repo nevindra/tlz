@@ -765,8 +765,6 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     }
     p.action_constraints = acons;
     p.action_constraint_names = cfg.action_constraints.items;
-    if (prop_nodes.len > 0 and (cons.len > 0 or acons.len > 0))
-        return rep.failAt("unsupported", 151, .{ .file = cpath, .hint = "check the PROPERTY in a cfg without CONSTRAINT / ACTION_CONSTRAINT" }, "{s}: PROPERTY together with CONSTRAINT / ACTION_CONSTRAINT is not supported", .{cpath});
 
     // VIEW, SYMMETRY: which states count as the same; ALIAS only changes how
     // TLC prints a trace, so it is checked to exist and otherwise ignored

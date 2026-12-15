@@ -114,7 +114,8 @@ tlz takes more memory than everystate on Models B, D and E, and less on the othe
 
 **tlaplus/Examples.** 122 models (exhaustive search, at most 5 s in TLC), one worker each, on a
 4-core Linux machine. tlz runs 112 of them to the expected result; the others stop with an
-error that says why (PROPERTY together with CONSTRAINT, action composition `\cdot`, `IOEnv`).
+error that says why (action composition `\cdot`, `IOEnv`, and PROPERTY together with CONSTRAINT,
+which tlz now supports).
 On the 112:
 
 | | tlz | everystate |
@@ -227,8 +228,8 @@ The same as TLC's, plus 98 and 99 for runs that stopped early.
   (`RECURSIVE` declarations are accepted). A definition may be used before it is defined.
 - Bound tuples: `\E <<a, b>> \in S`, `{<<a, b>> \in S : P}`.
 - Operators as arguments (`ChooseOne(S, P(_))`, `LAMBDA x : e`, `SelectSeq`) and
-  `CONSTANT Op(_, _)` set by `Op <- Def` (interpreter).
-- `ENABLED` in invariants (interpreter).
+  `CONSTANT Op(_, _)` set by `Op <- Def`, compiled too.
+- `ENABLED` in invariants, compiled too.
 - `THEOREM`, `LEMMA`, `USE` and proofs are skipped, as TLC does, but `THEOREM T == e` names `e`
   (`ASSUME T`). Subexpression selectors `Inv!2` (a conjunct) and `T!:`.
 
@@ -248,7 +249,10 @@ The same as TLC's, plus 98 and 99 for runs that stopped early.
 - `CONSTANTS`: model values; `Def = value`, which gives a definition a value (as
   `Faded = Faded` for `Faded == CHOOSE c : c \notin Color`); `N <- Def` substitutions, also for
   operators with parameters and for `Nat` or `Seq`; `N = [M] value`.
-- `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, with TLC's semantics.
+- `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, with TLC's semantics, also together with `PROPERTY`:
+  a liveness property is checked on the states and steps inside the model, `[]P` and `[][A]_v` on
+  every step taken. A property that holds then holds for the bounded model only: a behaviour that
+  leaves the model is not checked further.
 - `SYMMETRY` (one state per orbit of the group the permutations generate),
   `VIEW`, and `ALIAS` (accepted; traces stay plain states).
 - `ASSUME` / `AXIOM` in the spec. A cfg without `INIT`/`NEXT` checks only those.
@@ -259,8 +263,8 @@ branches on `P`.
 
 **Temporal**
 
-- `[]P`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` with `WF_v` and `SF_v` fairness, compiled too.
-- Any other formula of state predicates (`ENABLED` too), actions (`[]<><<A>>_v`, `[][A]_v`), `[]`,
+- `[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` with `WF_v` and `SF_v` fairness, compiled too.
+- Any other formula of state predicates (`ENABLED` too), actions (`[]<><<A>>_v`), `[]`,
   `<>`, `~>`, Boolean connectives, `IF` and `\A`/`\E` over constant sets, and `WF`/`SF` inside a
   property (refinement with fairness), in the interpreter. The automaton of the formula's
   negation (Gerth-Peled-Vardi-Wolper) is searched on its product with the state graph.
@@ -271,9 +275,14 @@ branches on `P`.
 **Simulation.** `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES).
 
 **Not yet.** Built-in operators as arguments (`F(<, S)`), CommunityModules that need Java
-(`IOUtils`, `CSV`, writing JSON or SVG files), action composition `\cdot`, PROPERTY together with
-CONSTRAINT, temporal properties in the compiled path beyond the patterns above. tlz reports these
-as `kind: "unsupported"` where it can tell.
+(`IOUtils`, `CSV`, writing JSON or SVG files), action composition `\cdot`, temporal
+properties in the compiled path beyond the patterns above. tlz reports these as
+`kind: "unsupported"` where it can tell.
+
+**Interpreter only.** The compiler gives every variable and expression one type. A spec without
+such types still runs, in the interpreter: a place that holds a number or a string, `<<>>` where
+tuples with fields of different types are kept, or a record that holds a record of the same kind.
+`-compiled` names the line.
 
 ## Conformance checking
 
@@ -347,7 +356,9 @@ Done:
 - [x] `tlz conform`, which checks JSON Lines logs from a running system against the spec
 - [x] Agent-first interface: structured traces, bounded runs, located errors with hints, `tlz eval`, simulation, `tlz mcp`
 - [x] `INSTANCE` (named and unnamed, `WITH`, `N!Op`), with refinement checked as an action property
-- [x] `LAMBDA` and operators as arguments (interpreter)
+- [x] `LAMBDA` and operators as arguments (interpreter and compiled path)
+- [x] `PROPERTY` together with `CONSTRAINT` / `ACTION_CONSTRAINT`
+- [x] `[][A]_v` action properties in the compiled path
 - [x] General temporal properties and `WF`/`SF` inside properties (interpreter)
 - [x] `SYMMETRY` and `VIEW` (interpreter and compiled path), `ALIAS` accepted
 - [x] A profiled interpreter: per-state memo, scratch memory for big quantifiers
@@ -355,9 +366,8 @@ Done:
 
 Next:
 
-- [ ] PROPERTY together with CONSTRAINT, and action composition `\cdot`
-- [ ] `[][A]_v` action properties in the compiled path (the interpreter checks them today)
-- [ ] General temporal properties and operators as arguments in the compiled path
+- [ ] Action composition `\cdot`
+- [ ] General temporal properties in the compiled path
 - [ ] Distributed checking across machines
 
 ## Source layout
