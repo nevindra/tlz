@@ -12,6 +12,7 @@ const ast = @import("ast.zig");
 const E = @import("eval.zig");
 const L = @import("liveness.zig");
 const G = @import("graph.zig");
+const rt = @import("rt.zig");
 const Value = V.Value;
 
 pub const Options = struct {
@@ -90,102 +91,9 @@ pub const Result = struct {
 
 // ------------------------------------------------------------ visited set
 
-pub fn normFp(fp: u64) u64 {
-    return if (fp == 0) 1 else fp;
-}
-
-/// Open-addressing table of fingerprints plus a parallel array of parent
-/// fingerprints (0 for initial states). The parent is written right after the
-/// CAS that claims the slot and only read once the search threads are joined;
-/// keeping it apart keeps the hot probing loop as dense as without parents.
-const Visited = struct {
-    slots: []u64,
-    parents: []u64,
-    count: std.atomic.Value(usize) = .init(0),
-
-    fn init(n: usize) !Visited {
-        const s = try std.heap.page_allocator.alloc(u64, n);
-        const p = try std.heap.page_allocator.alloc(u64, n);
-        @memset(s, 0);
-        return .{ .slots = s, .parents = p };
-    }
-
-    /// TRUE if fp was not there before. `parent` is normalised (or 0).
-    fn insert(v: *Visited, fp0: u64, parent: u64) bool {
-        const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
-        var i: usize = @intCast(fp & mask);
-        while (true) {
-            const cur = @atomicLoad(u64, &v.slots[i], .monotonic);
-            if (cur == fp) return false;
-            if (cur == 0) {
-                if (@cmpxchgStrong(u64, &v.slots[i], 0, fp, .monotonic, .monotonic)) |actual| {
-                    if (actual == fp) return false;
-                } else {
-                    v.parents[i] = parent;
-                    _ = v.count.fetchAdd(1, .monotonic);
-                    return true;
-                }
-            }
-            i = (i + 1) & mask;
-        }
-    }
-
-    /// The parent fingerprint of a stored state (0: initial), null if absent.
-    fn parentOf(v: *const Visited, fp0: u64) ?u64 {
-        const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
-        var i: usize = @intCast(fp & mask);
-        while (true) {
-            const cur = v.slots[i];
-            if (cur == fp) return v.parents[i];
-            if (cur == 0) return null;
-            i = (i + 1) & mask;
-        }
-    }
-
-    fn slotOf(v: *const Visited, fp0: u64) ?usize {
-        const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
-        var i: usize = @intCast(fp & mask);
-        while (true) {
-            const cur = v.slots[i];
-            if (cur == fp) return i;
-            if (cur == 0) return null;
-            i = (i + 1) & mask;
-        }
-    }
-
-    /// Doubles the table when more than half of it could be used by the next
-    /// level. Single-threaded, between levels.
-    fn reserve(v: *Visited, extra: usize) !void {
-        while ((v.count.load(.monotonic) + extra) * 2 > v.slots.len) {
-            const old = v.slots;
-            const old_p = v.parents;
-            v.* = try init(old.len * 2);
-            for (old, old_p) |fp, par| if (fp != 0) {
-                _ = v.insert(fp, par);
-            };
-            std.heap.page_allocator.free(old);
-            std.heap.page_allocator.free(old_p);
-        }
-    }
-
-    /// Fingerprints from an initial state to `fp`, oldest first.
-    fn path(v: *const Visited, a: std.mem.Allocator, fp: u64) ![]u64 {
-        var rev: std.ArrayList(u64) = .empty;
-        var cur = normFp(fp);
-        while (true) {
-            try rev.append(a, cur);
-            const par = v.parentOf(cur) orelse return error.BrokenTrace;
-            if (par == 0) break;
-            cur = par;
-            if (rev.items.len > v.slots.len) return error.BrokenTrace;
-        }
-        std.mem.reverse(u64, rev.items);
-        return rev.items;
-    }
-};
+pub const normFp = rt.normFp;
+const Visited = rt.Visited;
+const Key = rt.Key;
 
 // ----------------------------------------------------------------- replay
 
@@ -280,12 +188,28 @@ const Shared = struct {
     stop: std.atomic.Value(bool) = .init(false),
     opts: Options,
     nvars: usize,
-    // first failure wins
-    fail_lock: std.atomic.Value(bool) = .init(false),
     result: *Result,
     live: ?*const L.Live = null,
+    /// the [][A]_v violation with the smallest key (see rt.Key)
     act_lock: std.atomic.Value(bool) = .init(false),
     act_viol: ?ActViol = null,
+    act_key: u64 = Key.none,
+    /// several workers expand this level in key order (see rt.Key)
+    keyed: bool = false,
+    /// per frontier state (keyed): its fingerprint, and how many successors
+    /// its expansion generated
+    level_fps: []u64 = &.{},
+    gen_at: []u32 = &.{},
+    /// the smallest key of an error found so far in this level: a frontier
+    /// state past its index cannot give a smaller one
+    fail_key: std.atomic.Value(u64) = .init(Key.none),
+    /// the workers of a keyed level finish it together (Worker.finishLevel)
+    barrier: rt.Barrier = .{},
+    /// keyed: the next frontier, which the workers merge from their sorted
+    /// states (`lists`, by part), and how many states it has
+    next: std.ArrayList([]const u8) = .empty,
+    lists: [][]const rt.KeyedState = &.{},
+    next_len: std.atomic.Value(usize) = .init(0),
     /// level of the states being expanded (TLCGet("level"); initial states: 1)
     level: u32 = 0,
     constrained: bool = false,
@@ -300,6 +224,58 @@ const Shared = struct {
 };
 
 const ActViol = struct { from: u64, to: u64, act: u32 };
+
+/// An error found while expanding (see rt.Key): the smallest key is reported.
+const Fail = struct {
+    key: u64,
+    /// a stored state's fingerprint: then the key is the key it was found
+    /// with, which a keyed level may still lower
+    stored: u64 = 0,
+    outcome: Outcome,
+    name: []const u8 = "",
+    bad_fp: u64 = 0,
+    bad_parent: u64 = 0,
+    outside: bool = false,
+    state: ?[]const Value = null,
+    err_msg: []const u8 = "",
+    err_line: u32 = 0,
+    err_fp: u64 = 0,
+};
+
+/// Puts the error with the smallest key in `res` and returns its key;
+/// Key.none if there was none. Clears the workers' fails.
+fn settle(workers: []Worker, res: *Result) u64 {
+    var best: ?Fail = null;
+    var best_key: u64 = Key.none;
+    for (workers) |*w| {
+        for (w.fails.items) |f| {
+            // keyed: finishLevel read the keys of stored states
+            const k = f.key;
+            if (best == null or k < best_key) {
+                best = f;
+                best_key = k;
+            }
+        }
+        w.fails.clearRetainingCapacity();
+    }
+    const f = best orelse return Key.none;
+    res.outcome = f.outcome;
+    switch (f.outcome) {
+        .eval_error => {
+            res.err_msg = f.err_msg;
+            res.err_line = f.err_line;
+            res.err_fp = f.err_fp;
+        },
+        else => {
+            res.bad_out = f.outside;
+            res.bad_parent = f.bad_parent;
+            res.bad_invariant = f.name;
+            res.bad_fp = f.bad_fp;
+            res.bad_state = f.state;
+        },
+    }
+    return best_key;
+}
 
 const fp_seed: u64 = 0x5eed_7a1a;
 const var_seed: u64 = 0x7a1a_5eed;
@@ -458,8 +434,24 @@ const Worker = struct {
     cur_label: u32 = 0,
     /// states of the current level expanded by this worker
     expanded: u64 = 0,
+    /// index in the frontier of the state being expanded
+    cur_idx: usize = 0,
+    /// errors found (see Fail); the expansion's error is already among them
+    fails: std.ArrayList(Fail) = .empty,
+    eval_failed: bool = false,
+    /// keyed: the fingerprint of each state in `out`, then the states with
+    /// their keys, sorted (see finishLevel)
+    out_fps: std.ArrayList(u64) = .empty,
+    sorted: std.ArrayList(rt.KeyedState) = .empty,
+    /// this worker's share of the table in fixLevel
+    part: usize = 0,
     /// the rest of a chunk left when the visited table filled up
     in_insert: std.atomic.Value(bool) align(64) = .init(false),
+
+    /// The key of the successor just generated.
+    inline fn emitKey(w: *const Worker) u64 {
+        return Key.of(w.cur_idx, w.successors -| 1);
+    }
 
     fn reduce(w: *Worker, raw: u64, vals: []const Value, a: std.mem.Allocator, level: u32, ec: *E.Ctx) !u64 {
         const g = try w.rcache.getOrPut(std.heap.page_allocator, raw);
@@ -490,7 +482,7 @@ const Worker = struct {
         if (reduced(c.p)) {
             var ec: E.Ctx = undefined;
             fp = w.reduce(fp, vals, c.a, w.sh.level + 1, &ec) catch |e| {
-                if (e == error.EvalFailed) w.failEval(&ec);
+                if (e == error.EvalFailed) w.failEvalAt(&ec, w.emitKey(), 0);
                 return e;
             };
         }
@@ -519,7 +511,7 @@ const Worker = struct {
         var in_model = true;
         if (!c.init_mode) for (sh.p.action_constraints) |n| {
             const ok = c.evalBool(n, null) catch |e| {
-                w.failEval(c);
+                w.failEvalAt(c, w.emitKey(), 0);
                 return e;
             };
             if (!ok) {
@@ -531,7 +523,7 @@ const Worker = struct {
             var ic = E.Ctx{ .p = sh.p, .a = c.a, .cur = vals, .next = &.{}, .level = sh.level + 1 };
             for (sh.p.constraints) |n| {
                 const ok = ic.evalBool(n, null) catch |e| {
-                    w.failEval(&ic);
+                    w.failEvalAt(&ic, w.emitKey(), 0);
                     return e;
                 };
                 if (!ok) {
@@ -551,7 +543,14 @@ const Worker = struct {
                 if (normFp(fp) == w.cur_fp) continue;
             } else if (try subUnchanged(c, ap.sub, ap.env)) continue;
             if (try c.evalBool(ap.a, ap.env)) continue;
-            if (!w.sh.act_lock.swap(true, .acq_rel)) w.sh.act_viol = .{ .from = w.cur_fp, .to = normFp(fp), .act = @intCast(k) };
+            const key = w.emitKey();
+            const sh = w.sh;
+            while (sh.act_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+            defer sh.act_lock.store(false, .release);
+            if (key < sh.act_key) {
+                sh.act_key = key;
+                sh.act_viol = .{ .from = w.cur_fp, .to = normFp(fp), .act = @intCast(k) };
+            }
         }
     }
 
@@ -564,19 +563,22 @@ const Worker = struct {
         if (try w.checkInv(vals, fp, scratch, false)) return;
         try w.offsets.append(std.heap.page_allocator, w.out.items.len);
         try w.out.appendSlice(std.heap.page_allocator, w.tmp.items);
+        if (w.sh.keyed) try w.out_fps.append(std.heap.page_allocator, normFp(fp));
     }
 
     /// The invariants (and the state predicates of PROPERTIES that are
     /// invariants) on a state; TRUE, with the failure recorded, if one is violated.
     fn checkInv(w: *Worker, vals: []const Value, fp: u64, scratch: std.mem.Allocator, out: bool) !bool {
         var ic = E.Ctx{ .p = w.sh.p, .a = scratch, .cur = vals, .next = &.{}, .level = w.sh.level + 1 };
+        // a stored state's errors have the key it was found with, which may still go down
+        const stored: u64 = if (out) 0 else normFp(fp);
         for (w.sh.p.invariants, w.sh.p.invariant_names) |inv, name| {
             const ok = ic.evalBool(inv, null) catch |e| {
-                w.failEval(&ic);
+                w.failEvalAt(&ic, w.emitKey(), stored);
                 return e;
             };
             if (!ok) {
-                w.fail(.invariant, vals, name, fp, out);
+                w.fail(.invariant, vals, name, fp, out, w.emitKey(), stored);
                 return true;
             }
         }
@@ -584,46 +586,65 @@ const Worker = struct {
             const pr = lv.props[pi];
             const pd = lv.preds[pr.p];
             const ok = ic.evalBool(pd.node, pd.env) catch |e| {
-                w.failEval(&ic);
+                w.failEvalAt(&ic, w.emitKey(), stored);
                 return e;
             };
             if (!ok) {
-                w.fail(.invariant, vals, pr.name, fp, out);
+                w.fail(.invariant, vals, pr.name, fp, out, w.emitKey(), stored);
                 return true;
             }
         };
         return false;
     }
 
-    fn fail(w: *Worker, what: Outcome, vals: []const Value, name: []const u8, fp: u64, outside: bool) void {
-        if (w.sh.fail_lock.swap(true, .acq_rel)) return;
-        const r = w.sh.result;
-        r.bad_out = outside;
-        r.bad_parent = w.cur_fp;
-        r.outcome = what;
-        r.bad_invariant = name;
-        r.bad_fp = normFp(fp);
+    /// An error with key `key`; `stored`: the fingerprint of the stored state
+    /// it is about (its key may still go down), or 0.
+    fn fail(w: *Worker, what: Outcome, vals: []const Value, name: []const u8, fp: u64, outside: bool, key: u64, stored: u64) void {
+        const pa = std.heap.page_allocator;
         // copy the state out of the scratch arena
         var buf: std.ArrayList(u8) = .empty;
-        for (vals) |v| V.serialize(&buf, std.heap.page_allocator, v) catch {};
+        defer buf.deinit(pa);
+        for (vals) |v| V.serialize(&buf, pa, v) catch {};
         var rd = V.Reader{ .b = buf.items };
-        const out = std.heap.page_allocator.alloc(Value, vals.len) catch return;
-        for (out) |*v| v.* = rd.read(std.heap.page_allocator) catch return;
-        r.bad_state = out;
-        w.sh.stop.store(true, .release);
+        const copy: ?[]Value = blk: {
+            const out = pa.alloc(Value, vals.len) catch break :blk null;
+            for (out) |*v| v.* = rd.read(pa) catch break :blk null;
+            break :blk out;
+        };
+        w.addFail(.{ .key = key, .stored = stored, .outcome = what, .name = name, .bad_fp = normFp(fp), .bad_parent = w.cur_fp, .outside = outside, .state = copy });
     }
 
-    fn failEval(w: *Worker, c: *const E.Ctx) void {
-        if (w.sh.fail_lock.swap(true, .acq_rel)) return;
-        const r = w.sh.result;
-        r.outcome = .eval_error;
-        r.err_msg = std.heap.page_allocator.dupe(u8, c.err_msg) catch "";
-        r.err_line = c.err_line;
-        r.err_fp = w.cur_fp;
-        w.sh.stop.store(true, .release);
+    fn failEvalAt(w: *Worker, c: *const E.Ctx, key: u64, stored: u64) void {
+        w.eval_failed = true;
+        w.addFail(.{
+            .key = key,
+            .stored = stored,
+            .outcome = .eval_error,
+            .err_msg = std.heap.page_allocator.dupe(u8, c.err_msg) catch "",
+            .err_line = c.err_line,
+            .err_fp = w.cur_fp,
+        });
+    }
+
+    fn addFail(w: *Worker, f: Fail) void {
+        const sh = w.sh;
+        w.fails.append(std.heap.page_allocator, f) catch {
+            w.err = error.OutOfMemory;
+            sh.stop.store(true, .release);
+            return;
+        };
+        var b = sh.fail_key.load(.monotonic);
+        while (f.key < b) b = sh.fail_key.cmpxchgWeak(b, f.key, .monotonic, .monotonic) orelse break;
+        // one worker: the first error is the one with the smallest key
+        if (!sh.keyed) sh.stop.store(true, .release);
     }
 
     fn expand(w: *Worker, bytes: []const u8) !void {
+        w.successors = 0;
+        w.eval_failed = false;
+        defer if (w.sh.keyed) {
+            w.sh.gen_at[w.cur_idx] = @intCast(@min(w.successors, std.math.maxInt(u32)));
+        };
         w.succ.clearRetainingCapacity();
         w.succ_bits.clearRetainingCapacity();
         w.succ_h.clearRetainingCapacity();
@@ -641,22 +662,22 @@ const Worker = struct {
         if (reduced(sh.p)) {
             var ec: E.Ctx = undefined;
             cfp = w.reduce(cfp, cur, a, sh.level, &ec) catch |e| {
-                if (e == error.EvalFailed) w.failEval(&ec);
+                if (e == error.EvalFailed) w.failEvalAt(&ec, Key.of(w.cur_idx, 0), 0);
                 return e;
             };
         }
         w.cur_fp = normFp(cfp);
+        if (sh.keyed) sh.level_fps[w.cur_idx] = w.cur_fp;
         const next = try a.alloc(?Value, sh.nvars);
         @memset(next, null);
         var c = E.Ctx{ .p = sh.p, .a = a, .cur = cur, .next = next, .trail = w.trail, .same = w.same, .level = sh.level, .cov_on = sh.cov_on, .cov_root = sh.cov_root };
-        w.successors = 0;
         c.act(sh.p.next, null, null, .{ .ctx = w, .emit = emit }) catch |e| {
-            w.failEval(&c);
+            if (!w.eval_failed) w.failEvalAt(&c, Key.of(w.cur_idx, w.successors), 0);
             return e;
         };
-        if (sh.opts.check_deadlock and w.successors == 0) w.fail(.deadlock, cur, "", w.cur_fp, false);
+        if (sh.opts.check_deadlock and w.successors == 0) w.fail(.deadlock, cur, "", w.cur_fp, false, Key.of(w.cur_idx, Key.deadlock), 0);
         if (sh.live) |lv| w.record(&c, cur, lv) catch |e| {
-            if (e != error.NeedVarHashes) w.failEval(&c);
+            if (e != error.NeedVarHashes) w.failEvalAt(&c, Key.of(w.cur_idx, Key.after), 0);
             return e;
         };
     }
@@ -787,19 +808,72 @@ const Worker = struct {
     }
 
     fn run(w: *Worker) void {
+        w.expandAll();
+        if (w.sh.keyed) w.finishLevel();
+    }
+
+    /// Keyed: once every worker has expanded its states, the keys of the states
+    /// this worker stored (and of its errors about them), sorted, then, once
+    /// every key is read, the parents of its share of the table and its part
+    /// of the next frontier.
+    fn finishLevel(w: *Worker) void {
+        const sh = w.sh;
+        const n = sh.workers.len;
+        _ = sh.next_len.fetchAdd(w.out_fps.items.len, .monotonic);
+        sh.barrier.wait(sh.opts.io, n);
+        w.sortKeys() catch |e| w.failed(e);
+        sh.lists[w.part] = w.sorted.items;
+        if (w.part == 0) {
+            sh.next.resize(std.heap.page_allocator, sh.next_len.load(.monotonic)) catch |e| w.failed(e);
+        }
+        sh.barrier.wait(sh.opts.io, n);
+        sh.visited.fixLevel(sh.level_fps, w.part, n);
+        // a level that ends the search is not merged
+        if (sh.stop.load(.acquire) or sh.fail_key.load(.acquire) != Key.none) return;
+        rt.mergePart(sh.lists, sh.frontier.len, w.part, n, sh.next.items) catch |e| w.failed(e);
+    }
+
+    fn failed(w: *Worker, e: anyerror) void {
+        w.err = e;
+        w.sh.stop.store(true, .release);
+    }
+
+    fn sortKeys(w: *Worker) !void {
+        const v = w.sh.visited;
+        for (w.fails.items) |*f| if (f.stored != 0) {
+            f.key = v.keyOf(f.stored);
+            f.stored = 0;
+        };
+        w.sorted.clearRetainingCapacity();
+        try w.sorted.ensureTotalCapacity(std.heap.page_allocator, w.out_fps.items.len);
+        for (w.out_fps.items, 0..) |fp, i| {
+            const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
+            w.sorted.appendAssumeCapacity(.{ .key = v.keyOf(fp), .bytes = w.out.items[w.offsets.items[i]..end] });
+        }
+        std.sort.pdq(rt.KeyedState, w.sorted.items, {}, rt.KeyedState.lessThan);
+    }
+
+    fn expandAll(w: *Worker) void {
         const sh = w.sh;
         const chunk = 256;
         while (!sh.stop.load(.acquire)) {
             const start = sh.cursor.fetchAdd(chunk, .monotonic);
             if (start >= sh.frontier.len) break;
+            // keyed: past the index of an error found, nothing smaller can come
+            if (start > Key.index(sh.fail_key.load(.monotonic))) break;
             if (sh.opts.max_states != null or sh.opts.deadline_ns != null) if (w.overBound()) |b| {
                 _ = sh.bound_hit.cmpxchgStrong(0, @intFromEnum(b), .monotonic, .monotonic);
                 sh.stop.store(true, .release);
                 return;
             };
             const end = @min(start + chunk, sh.frontier.len);
-            for (sh.frontier[start..end]) |s| {
+            for (sh.frontier[start..end], start..) |s, idx| {
+                if (idx > Key.index(sh.fail_key.load(.monotonic))) return;
+                w.cur_idx = idx;
                 w.expand(s) catch |e| {
+                    // an evaluation error is among the fails; keyed, a smaller
+                    // one may still come from another state
+                    if (e == error.EvalFailed and sh.keyed) continue;
                     w.err = e;
                     sh.stop.store(true, .release);
                     return;
@@ -825,6 +899,7 @@ const Worker = struct {
             const v = sh.visited;
             if (v.count.load(.monotonic) * 2 < v.slots.len) {
                 defer w.in_insert.store(false, .release);
+                if (sh.keyed) return v.insertKeyed(fp, w.emitKey());
                 return v.insert(fp, w.cur_fp);
             }
             w.in_insert.store(false, .seq_cst);
@@ -885,8 +960,8 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         var c = E.Ctx{ .p = p, .a = a, .next = next, .init_mode = true, .trail = w.trail, .same = w.same, .level = 1 };
         c.act(p.init, null, null, .{ .ctx = w, .emit = Worker.emit }) catch |e| {
             if (e == error.EvalFailed) {
-                // an invariant of an initial state failed: failEval has the details
-                if (res.outcome == .eval_error) return res;
+                // an invariant of an initial state failed: the fails have the details
+                if (settle(workers, &res) != Key.none and res.outcome == .eval_error) return res;
                 res.outcome = .eval_error;
                 res.err_msg = c.err_msg;
                 res.err_line = c.err_line;
@@ -894,12 +969,17 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             }
             return e;
         };
+        _ = settle(workers, &res);
         res.generated += w.generated;
         w.generated = 0;
     }
+    if (opts.threads > 1) try visited.keyed();
 
     var frontier: std.ArrayList([]const u8) = .empty;
     var prev_bufs: std.ArrayList(std.ArrayList(u8)) = .empty;
+    sh.lists = try pa.alloc([]const rt.KeyedState, opts.threads);
+    defer sh.next.deinit(pa);
+    for (workers, 0..) |*w, i| w.part = i;
     // Early liveness: when the stored states have doubled since the last time,
     // look for a violation among the states expanded so far (see liveCheck).
     var next_live_check: usize = 20000;
@@ -907,17 +987,27 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     var last_generated: usize = 0;
     while (true) {
         // Collect the states the last step produced.
-        frontier.clearRetainingCapacity();
         for (prev_bufs.items) |*b| b.deinit(pa);
         prev_bufs.clearRetainingCapacity();
-        for (workers) |*w| {
-            for (w.offsets.items, 0..) |off, i| {
-                const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
-                try frontier.append(pa, w.out.items[off..end]);
+        if (sh.keyed) {
+            // a keyed level: the workers merged its states in the order one
+            // worker finds them
+            std.mem.swap(std.ArrayList([]const u8), &frontier, &sh.next);
+        } else {
+            frontier.clearRetainingCapacity();
+            for (workers) |*w| {
+                for (w.offsets.items, 0..) |off, i| {
+                    const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
+                    try frontier.append(pa, w.out.items[off..end]);
+                }
             }
+        }
+        for (workers) |*w| {
             try prev_bufs.append(pa, w.out);
             w.out = .empty;
             w.offsets.clearRetainingCapacity();
+            w.out_fps.clearRetainingCapacity();
+            w.sorted.clearRetainingCapacity();
         }
         res.distinct += frontier.items.len;
         if (frontier.items.len > 0) res.depth += 1;
@@ -958,6 +1048,15 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         sh.frontier = frontier.items;
         sh.level = @intCast(res.depth);
         sh.cursor.store(0, .monotonic);
+        sh.fail_key.store(Key.none, .monotonic);
+        sh.next_len.store(0, .monotonic);
+        sh.keyed = opts.threads > 1;
+        if (sh.keyed) {
+            pa.free(sh.level_fps);
+            pa.free(sh.gen_at);
+            sh.level_fps = try pa.alloc(u64, frontier.items.len);
+            sh.gen_at = try pa.alloc(u32, frontier.items.len);
+        }
         for (workers) |*w| w.expanded = 0;
         if (opts.threads == 1) {
             workers[0].run();
@@ -969,12 +1068,26 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         }
         last_frontier = frontier.items.len;
         last_generated = res.generated - gen_before;
+        const won = settle(workers, &res);
+        for (workers) |*w| if (w.err) |e| {
+            if (res.outcome == .ok or e == error.NeedVarHashes) return e;
+        };
+        if (sh.keyed and won != Key.none) {
+            // what one worker would have done up to the error: the states
+            // before it and the one it is in, fully expanded
+            const last = Key.index(won);
+            for (sh.gen_at[0 .. last + 1]) |g| res.generated += g;
+            for (workers) |*w| {
+                w.generated = 0;
+                for (w.sorted.items) |o| {
+                    if (Key.index(o.key) <= last) res.distinct += 1;
+                }
+            }
+            break;
+        }
         for (workers) |*w| {
             res.generated += w.generated;
             w.generated = 0;
-            if (w.err) |e| {
-                if (res.outcome == .ok or e == error.NeedVarHashes) return e;
-            }
         }
         if (opts.stats) {
             const t_end = nowNs(opts.io);
