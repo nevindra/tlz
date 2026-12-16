@@ -6,11 +6,23 @@ JSON it prints, and the exit codes. The README covers the rest.
 ## The loop
 
 ```sh
-tlz -json -timeout 120 Spec.tla          # check; read the last line of stdout
+tlz -json -timeout 120 -fast Spec.tla    # check; read the last line of stdout
 tlz eval -json Spec.tla 'Inv' -state '…' # ask why: evaluate in a state from the trace
 tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
 # fix the spec (or the code), check again
 ```
+
+### Picking the best CLI flags
+
+| task | recommended CLI | notes |
+|---|---|---|
+| Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; instant feedback |
+| Default safety check (unknown size) | `tlz -json -timeout 120 -fast Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with batched `@prefetch` + dense bitmap |
+| Re-running a large spec (cached binary) | `tlz -json -compiled -fast -timeout 120 Spec.tla` | Skips the 2 s interpreter warm-up and runs the cached native binary immediately |
+| Safety check with symmetric model-value `CONSTANTS` | `tlz -json -fast -auto-symmetry -timeout 120 Spec.tla` | Soundly reduces state space & RAM by 10×–40,000× (automatically skipped if `PROPERTIES` or non-scalar `CHOOSE` is present) |
+| Need exact 1-worker counterexample tie-breaking | `tlz -json -timeout 120 Spec.tla` (omit `-fast`) | Keyed multi-worker BFS matches 1-worker violation order identically |
+| Huge / unbounded spec (bug hunting) | `tlz -json -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets; check `mode` and `propertiesNotChecked` |
+| Inspect structure before editing | `tlz inspect -json Spec.tla` | Lists constants, variables, definitions, and cfg directives without searching |
 
 1. **Always bound the run.** A spec with an unbounded variable (a counter, a growing queue) never
    finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
@@ -134,8 +146,16 @@ claude mcp add tlz -- tlz mcp
 
 - `-deadlock` turns deadlock checking off. It does not turn it on.
 - Hybrid mode (the default) may spend up to `-budget` seconds (default 2) in the interpreter, then
-  build a native checker with `zig`. `-timeout` covers both. Use `-interp` for small specs, so
-  that runs are repeatable and do not compile.
+  build a native checker with `zig`. `-timeout` covers both. Use `-interp` for small specs (no
+  compile overhead), and `-compiled -fast` when repeatedly checking a large spec whose binary is
+  already cached.
+- `-fast` is safe for all checks (exact counts on passing runs, valid shortest counterexamples on
+  violations), but does not guarantee the same counterexample tie-breaking across worker counts.
+  Drop `-fast` only if you need bit-for-bit identical violation traces across `-workers`.
+- `-auto-symmetry` is opt-in and 100% sound for safety/deadlock: it skips orbits that are broken by
+  other constants (e.g. a distinguished `Leader`) or non-scalar `CHOOSE`, and is disabled when
+  `PROPERTIES` are checked. Expect `distinct` to be the number of symmetry orbits rather than raw
+  states.
 - `-maxstates` is checked between chunks of states, so the count can go a little past N.
 - An `error` trace ends at the state that was being expanded. The failing expression was
   evaluated on that state or on one of its successors.

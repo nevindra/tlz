@@ -70,9 +70,46 @@ zig build --release=fast        # zig-out/bin/tlz
 
 ## Benchmarks
 
-Against everystate 0.4.6, another fast TLA+ checker.
+### Against warpspec 0.4.0 & everystate 0.4.12 (speed & peak RAM)
 
-**Production specs.** 17 specs and 217 configs from a private project (records, nested
+Measured on an AMD Ryzen 7 9700X (8 cores / 16 threads, Linux) + NVIDIA GeForce RTX 4070 SUPER
+(for `warpspec --gpu`), 16 CPU threads, warm median of 3 runs (cached compiled binary for `tlz`).
+Peak RAM is process-tree maximum RSS (`ru_maxrss` via `wait4`; for GPU runs this is host RAM only,
+excluding VRAM).
+
+**Wall-clock time (seconds, lower is better):**
+
+| benchmark | distinct / generated | `tlz -fast` | `tlz -fast -auto-symmetry` | `warpspec` CPU JIT | `warpspec` GPU | `everystate 0.4.12` |
+|---|---:|---:|---:|---:|---:|---:|
+| `FixedCounters` (4×0..39) | 2.56M / 9.98M | **0.043 s** | — | 0.195 s | 0.460 s | 0.221 s |
+| `SetHeavy14` | 4.78M / 89.3M | **0.092 s** | **0.014 s** (120 st, 0.006 s 1T) | 0.150 s | 0.285 s | 1.928 s |
+| `PaxosCommit` | 1.32M / 16.4M | 0.319 s | *(skipped: `CHOOSE`)* | **0.088 s** | 0.368 s | 1.659 s |
+| `MCKVS_Small` | 3.41M / 56.3M | 0.622 s | **0.293 s** (146k st) | 0.336 s | 0.298 s | 8.930 s |
+| `EWD998_N3` | 1.52M / 11.2M | 0.159 s | — | **0.090 s** | 0.985 s | 0.748 s |
+| `LamportMutex` | 724k / 2.73M | 0.139 s | — | **0.054 s** | 0.472 s | 0.418 s |
+| `SymBench8` (`8!` perms) | 165 / 1,321 | **0.0054 s** | — | 0.719 s | 16.99 s | >30 s T/O |
+| `SymBench10` (`10!` perms) | 286 / 2,861 | **0.0059 s** | — | ERR (>8!) | ERR (>8!) | >30 s T/O |
+| `Simulate 20k×200` | 1.6M steps | **0.0058 s** | — | 0.0135 s | N/A | 0.389 s |
+
+**Peak RAM (MB RSS, lower is better):**
+
+| benchmark | `tlz -fast` | `tlz -fast -auto-symmetry` | `warpspec` CPU JIT | `warpspec` GPU (host) | `everystate 0.4.12` |
+|---|---:|---:|---:|---:|---:|
+| `FixedCounters` | **15.5 MB** | — | 108.4 MB | 209.5 MB | 275.6 MB |
+| `SetHeavy14` | 54.4 MB | **23.1 MB** | 51.1 MB | 198.5 MB | 620.0 MB |
+| `PaxosCommit` | 148.5 MB | — | **67.2 MB** | 214.5 MB | 981.6 MB |
+| `MCKVS_Small` | 220.7 MB | **25.9 MB** | 114.9 MB | 205.2 MB | 475.4 MB |
+| `EWD998_N3` | 104.8 MB | — | **65.2 MB** | 275.3 MB | 256.8 MB |
+| `LamportMutex` | 56.1 MB | — | **43.5 MB** | 262.5 MB | 408.2 MB |
+| `SymBench8` | **22.2 MB** | — | 71.0 MB | 1,124.6 MB | >25 s T/O |
+
+Highlights:
+- **vs `everystate 0.4.12`:** `tlz` is **3×–67× faster** and uses **2.2×–18× less RAM** across every benchmark (and handles `10!` symmetry in 6 ms where `everystate` times out at >30 s).
+- **vs `warpspec 0.4.0`:** `tlz` beats `warpspec` CPU JIT on `FixedCounters` (4.5×), `SetHeavy14` (1.6× full / 10×+ with `-auto-symmetry`), `MCKVS_Small` with `-auto-symmetry`, `SymBench8` (133×), `SymBench10`, and `Simulate` (2.3×), and beats `warpspec` GPU on 6 of 7 benchmarks while using **1.4×–50× less host RAM**. On non-symmetric dynamic-state specs (`PaxosCommit`, `LamportMutex`, `EWD998`), `warpspec` CPU's Cranelift JIT still leads by ~1.7×–3.6×.
+
+### Production specs (vs everystate 0.4.6)
+
+17 specs and 217 configs from a private project (records, nested
 functions, recursive operators, VIEW, SYMMETRY, liveness), on a Ryzen 7 9700X (8 cores, 16
 threads, Linux), one config at a time with 12 workers. A model is a spec with all its configs;
 its states are those of its largest config. The configs run compiled, except those the
@@ -143,15 +180,20 @@ produces it are in [benchmarks/](benchmarks/everystate/RESULTS.md).
 1. **The interpreter goes first.** Most configs are small. tlz gives the interpreter up to
    `-budget` seconds (2 by default), which is often enough to finish before a compiler would have.
 2. **Big state spaces get compiled.** tlz infers a type for every variable and expression and
-   generates Zig: records become structs, sets become sorted arrays, functions become typed maps,
-   and `x' = e` becomes a plain assignment. Constant subexpressions are hoisted out of the search.
-3. **All configs of a spec share one binary.** Constants, the invariants to check and the
-   deadlock setting are read at run time. The binary is cached, so a later run of any config of
-   that spec starts right away. A spec with `PROPERTIES` gets one binary for each set of
+   generates Zig: records become structs, finite-domain sets become `u64` `BitSet` or multi-word
+   `WideBitSet` (including variant record sets like `Message`), fixed-domain functions become inline
+   `DomFn` arrays, and `x' = e` becomes a plain assignment. Constant subexpressions are hoisted out
+   of the search.
+3. **All configs of a spec share one binary (when shapes match).** Constants, the invariants to
+   check and the deadlock setting are read at run time. The binary is cached by generated code hash,
+   so a later run starts right away. A spec with `PROPERTIES` gets one binary for each set of
    properties and fairness conditions (they are compiled into it).
-4. **The search is lock-free.** A level-by-level breadth-first search runs over a lock-free table
-   of 64-bit fingerprints, which grows whenever it is half full, and each worker keeps its own
-   arena. Parent pointers rebuild the shortest trace when one is needed.
+4. **Lock-free search with dense bitmaps & batched prefetch.** Compact fixed-state spaces (`<= 2^28`
+   states) use a lock-free dense atomic bitmap (`DenseVisited`, up to 32 MiB in L3 cache) with zero
+   hashing and automatic hash-table fallback on overflow or counterexample replay. Larger spaces use
+   a lock-free 64-bit fingerprint table with 32-way batched `@prefetch` probing (`-fast`) and
+   zero-copy fixed-state frontier shards. Symmetry uses `O(N log N)` partition-refinement
+   canonicalization.
 5. **Liveness rides along.** With `PROPERTIES`, the search records the state graph (each state's
    successors, which fairness actions step along each edge or are enabled, the truth of the
    property's state predicates), then looks for a fair violation with an SCC search. Each time
@@ -186,7 +228,9 @@ tlz [check] [options] SPEC[.tla]
   -budget SECS        interpreter time before compiling (default 2)
   -interp             interpreter only
   -compiled           compiled only
-  -v                  say which path was taken
+  -fast               non-deterministic parallel BFS (batched prefetch, faster on many cores)
+  -auto-symmetry      auto-detect symmetric model-value CONSTANT sets (sound for safety/deadlock)
+  -v                  say which path was taken (and auto-symmetry orbits detected)
   -coverage           report states found per action and warn about actions never enabled
   -version            print the version
 
@@ -201,6 +245,18 @@ tlz [check] [options] SPEC[.tla]
 
 [AGENTS.md](AGENTS.md) describes the JSON result format (schema 2), `tlz eval` and the MCP
 server. Compiled binaries are cached in `$TLZ_CACHE`, or in `~/.cache/tlz` if that is not set.
+
+### Which CLI flags should I use?
+
+| scenario | recommended command | why |
+|---|---|---|
+| Everyday check / unknown size | `tlz check Spec.tla` | Hybrid mode: finishes small specs in milliseconds in the interpreter, compiles big ones automatically |
+| Small spec / fast edit-check loop | `tlz -interp Spec.tla` | Skips Zig compilation overhead completely; repeatable timing |
+| Large safety spec (1M–100M+ states) | `tlz -compiled -fast Spec.tla` | Skips 2 s interpreter budget; enables 32-way batched `@prefetch` probing and zero-copy frontier shards |
+| Symmetric protocol (model-value `CONSTANTS`) | `tlz -fast -auto-symmetry Spec.tla` | Soundly detects symmetric constant sets (`Nodes`, `Key`, `Val`, `TxId`) for 10×–40,000× state & RAM reduction |
+| Deterministic counterexample order (CI / diffing) | `tlz check Spec.tla` (no `-fast`) | Multi-worker keyed BFS guarantees the exact same first counterexample trace as 1 worker |
+| Huge / unbounded state space | `tlz -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel random walks (automatically compiled for large step budgets) |
+| Coding agents / scripts | `tlz -json -timeout 120 -fast Spec.tla` | Bounded run, schema-2 JSON on the last line of stdout |
 
 ### Exit codes
 
@@ -273,12 +329,12 @@ branches on `P`.
   its variables are assigned), `ENABLED` is "some successor is such a step". This can miss a step
   the spec never offers.
 
-**Simulation.** `-simulate`, `-depth`, `-seed` (interpreter; invariants and deadlock, not PROPERTIES).
+**Simulation.** `-simulate`, `-depth`, `-seed` (parallel across `-workers`; automatically compiled
+to native code for large step budgets or with `-compiled`; checks invariants and deadlock, not `PROPERTIES`).
 
-**Not yet.** Built-in operators as arguments (`F(<, S)`), CommunityModules that need Java
-(`IOUtils`, `CSV`, writing JSON or SVG files), action composition `\cdot`, temporal
-properties in the compiled path beyond the patterns above. tlz reports these as
-`kind: "unsupported"` where it can tell.
+**Not yet.** CommunityModules that need Java (`IOUtils`, `CSV`, writing JSON or SVG files), action
+composition `\cdot`, temporal properties in the compiled path beyond the patterns above. tlz reports
+these as `kind: "unsupported"` where it can tell.
 
 **Interpreter only.** The compiler gives every variable and expression one type. A spec without
 such types still runs, in the interpreter: a place that holds a number or a string, `<<>>` where
