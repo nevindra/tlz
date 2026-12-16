@@ -1036,3 +1036,20 @@ test "parser: reports diagnostic on syntax error" {
     try std.testing.expectError(error.ParseError, parse(arena.allocator(), "---- MODULE Bad ----\nA == 1 +\n====\n", &diag));
     try std.testing.expect(diag.msg.len > 0 and diag.line >= 2);
 }
+
+test "fuzz parser never panics" {
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var diag: Diag = .{};
+            _ = parse(arena.allocator(), input, &diag) catch {};
+        }
+    };
+    try std.testing.fuzz(Context{}, Context.testOne, .{ .corpus = &.{
+        "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n====\n",
+        "---- MODULE Bad ----\nA == /\\ 1\n /\\ 2\n====\n",
+    } });
+}

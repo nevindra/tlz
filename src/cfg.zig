@@ -298,3 +298,20 @@ test "cfg: parses standard directives, qualified names, and rejects truncated in
         try std.testing.expectError(error.CfgError, parse(a, src, &diag));
     }
 }
+
+test "fuzz cfg parser never panics" {
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var diag: Diag = .{};
+            _ = parse(arena.allocator(), input, &diag) catch {};
+        }
+    };
+    try std.testing.fuzz(Context{}, Context.testOne, .{ .corpus = &.{
+        "INIT Init\nNEXT Next\nCONSTANTS N = {1, 2}\nINVARIANT Inv\n",
+        "CONSTANTS X = {",
+    } });
+}

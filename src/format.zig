@@ -321,3 +321,239 @@ pub fn printTraceText(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Progr
         try w.writeByte('\n');
     }
 }
+
+/// Apalache ITF JSON value encoding.
+fn writeItfValue(w: *std.Io.Writer, names: []const []const u8, v: V.Value) !void {
+    switch (v) {
+        .boolean => |b| try w.writeAll(if (b) "true" else "false"),
+        .int => |x| {
+            if (x >= -9007199254740991 and x <= 9007199254740991) {
+                try w.print("{d}", .{x});
+            } else {
+                try w.print("{{\"#bigint\":\"{d}\"}}", .{x});
+            }
+        },
+        .str => |id| try rt.jsonStr(w, names[id]),
+        .model => |id| try rt.jsonStr(w, names[id]),
+        .set => |xs| {
+            try w.writeAll("{\"#set\":[");
+            for (xs, 0..) |x, k| {
+                if (k > 0) try w.writeByte(',');
+                try writeItfValue(w, names, x);
+            }
+            try w.writeAll("]}");
+        },
+        .seq => |xs| {
+            try w.writeByte('[');
+            for (xs, 0..) |x, k| {
+                if (k > 0) try w.writeByte(',');
+                try writeItfValue(w, names, x);
+            }
+            try w.writeByte(']');
+        },
+        .func => |f| {
+            var all_str = f.keys.len > 0;
+            for (f.keys) |k| if (k != .str) {
+                all_str = false;
+                break;
+            };
+            if (all_str) {
+                try w.writeByte('{');
+                for (f.keys, f.vals, 0..) |k, x, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try rt.jsonStr(w, names[k.str]);
+                    try w.writeByte(':');
+                    try writeItfValue(w, names, x);
+                }
+                try w.writeByte('}');
+            } else {
+                try w.writeAll("{\"#map\":[");
+                for (f.keys, f.vals, 0..) |k, x, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try w.writeByte('[');
+                    try writeItfValue(w, names, k);
+                    try w.writeByte(',');
+                    try writeItfValue(w, names, x);
+                    try w.writeByte(']');
+                }
+                try w.writeAll("]}");
+            }
+        },
+    }
+}
+
+/// Writes a trace in Apalache ITF JSON format.
+pub fn writeTraceItf(w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value) !void {
+    try w.print("{{\"#meta\":{{\"format\":\"ITF\",\"format-description\":\"https://apalache-mc.org/docs/adr/015adr-trace.html\",\"source\":\"tlz {s}\"}},\"vars\":[", .{rt.version});
+    for (p.m.variables, 0..) |v, k| {
+        if (k > 0) try w.writeByte(',');
+        try rt.jsonStr(w, v);
+    }
+    try w.writeAll("],\"states\":[");
+    for (trace, 0..) |st, idx| {
+        if (idx > 0) try w.writeByte(',');
+        try w.print("{{\"#meta\":{{\"index\":{d}}}", .{idx});
+        for (st, p.m.variables) |v, name| {
+            try w.writeByte(',');
+            try rt.jsonStr(w, name);
+            try w.writeByte(':');
+            try writeItfValue(w, p.intern.names.items, v);
+        }
+        try w.writeByte('}');
+    }
+    try w.writeAll("]}\n");
+}
+
+/// Writes a trace as a Graphviz DOT directed graph.
+pub fn writeTraceDot(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32, loop_to: ?usize) !void {
+    try w.writeAll("digraph trace {\n  node [shape=box, fontname=\"monospace\"];\n");
+    for (trace, 0..) |st, k| {
+        try w.print("  s{d} [label=\"State {d}\\n", .{ k, k + 1 });
+        for (st, p.m.variables) |v, name| {
+            var vb: std.Io.Writer.Allocating = .init(a);
+            defer vb.deinit();
+            try V.format(v, p.intern.names.items, &vb.writer);
+            try w.print("{s} = ", .{name});
+            for (vb.written()) |ch| switch (ch) {
+                '"', '\\' => {
+                    try w.writeByte('\\');
+                    try w.writeByte(ch);
+                },
+                '\n' => try w.writeAll("\\n"),
+                else => try w.writeByte(ch),
+            };
+            try w.writeAll("\\n");
+        }
+        try w.writeAll("\"];\n");
+        if (k > 0) {
+            const act_name = E.stepName(p, if (labels) |ls| ls[k] else 0, a);
+            try w.print("  s{d} -> s{d} [label=\"", .{ k - 1, k });
+            for (act_name) |ch| switch (ch) {
+                '"', '\\' => {
+                    try w.writeByte('\\');
+                    try w.writeByte(ch);
+                },
+                else => try w.writeByte(ch),
+            };
+            try w.writeAll("\"];\n");
+        }
+    }
+    if (loop_to) |lt| if (trace.len > 0) {
+        try w.print("  s{d} -> s{d} [label=\"loop\", style=dashed];\n", .{ trace.len - 1, lt });
+    };
+    try w.writeAll("}\n");
+}
+
+pub fn dumpTraceFile(
+    a: std.mem.Allocator,
+    io: std.Io,
+    kind: []const u8,
+    path: []const u8,
+    p: *const E.Program,
+    trace: []const []const V.Value,
+    labels: ?[]const u32,
+    loop_to: ?usize,
+) !void {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    if (std.mem.eql(u8, kind, "itf")) {
+        try writeTraceItf(&aw.writer, p, trace);
+    } else if (std.mem.eql(u8, kind, "dot")) {
+        try writeTraceDot(a, &aw.writer, p, trace, labels, loop_to);
+    } else return error.UnsupportedTraceFormat;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
+}
+
+/// Writes structured specification metadata for `tlz inspect`.
+pub fn writeInspect(w: *std.Io.Writer, m: *const ast.Module, cfg_opt: ?*const @import("cfg.zig").Config, spath: []const u8, json: bool) !void {
+    if (json) {
+        try w.writeAll("{\"status\":\"ok\",\"file\":");
+        try rt.jsonStr(w, spath);
+        try w.writeAll(",\"module\":");
+        try rt.jsonStr(w, m.name);
+        try w.writeAll(",\"extends\":[");
+        for (m.extends, 0..) |x, k| {
+            if (k > 0) try w.writeByte(',');
+            try rt.jsonStr(w, x);
+        }
+        try w.writeAll("],\"constants\":[");
+        for (m.constants, 0..) |x, k| {
+            if (k > 0) try w.writeByte(',');
+            try rt.jsonStr(w, x);
+        }
+        try w.writeAll("],\"variables\":[");
+        for (m.variables, 0..) |x, k| {
+            if (k > 0) try w.writeByte(',');
+            try rt.jsonStr(w, x);
+        }
+        try w.writeAll("],\"definitions\":[");
+        for (m.defs, 0..) |d, k| {
+            if (k > 0) try w.writeByte(',');
+            try w.writeAll("{\"name\":");
+            try rt.jsonStr(w, d.name);
+            try w.print(",\"arity\":{d},\"line\":{d},\"local\":{s}}}", .{ d.params.len, ast.localLine(d.line), if (d.local) "true" else "false" });
+        }
+        try w.print("],\"assumes\":{d},\"instances\":{d}", .{ m.assumes.len, m.instances.len });
+        if (cfg_opt) |c| {
+            try w.writeAll(",\"config\":{");
+            var need_comma = false;
+            if (c.specification) |s| {
+                try w.writeAll("\"specification\":");
+                try rt.jsonStr(w, s);
+                need_comma = true;
+            }
+            if (c.init) |s| {
+                if (need_comma) try w.writeByte(',');
+                try w.writeAll("\"init\":");
+                try rt.jsonStr(w, s);
+                need_comma = true;
+            }
+            if (c.next) |s| {
+                if (need_comma) try w.writeByte(',');
+                try w.writeAll("\"next\":");
+                try rt.jsonStr(w, s);
+                need_comma = true;
+            }
+            if (need_comma) try w.writeByte(',');
+            try w.writeAll("\"invariants\":[");
+            for (c.invariants.items, 0..) |x, k| {
+                if (k > 0) try w.writeByte(',');
+                try rt.jsonStr(w, x);
+            }
+            try w.writeAll("],\"properties\":[");
+            for (c.properties.items, 0..) |x, k| {
+                if (k > 0) try w.writeByte(',');
+                try rt.jsonStr(w, x);
+            }
+            try w.print("],\"checkDeadlock\":{s}}}", .{if (c.check_deadlock) "true" else "false"});
+        }
+        try jsonTail(w);
+        try w.writeAll("}\n");
+        return;
+    }
+    try w.print("Module: {s} ({s})\n", .{ m.name, spath });
+    if (m.extends.len > 0) {
+        try w.writeAll("Extends:");
+        for (m.extends) |x| try w.print(" {s}", .{x});
+        try w.writeByte('\n');
+    }
+    if (m.constants.len > 0) {
+        try w.writeAll("Constants:");
+        for (m.constants) |x| try w.print(" {s}", .{x});
+        try w.writeByte('\n');
+    }
+    if (m.variables.len > 0) {
+        try w.writeAll("Variables:");
+        for (m.variables) |x| try w.print(" {s}", .{x});
+        try w.writeByte('\n');
+    }
+    try w.print("Definitions ({d}):\n", .{m.defs.len});
+    for (m.defs) |d| {
+        try w.print("  {s}", .{d.name});
+        if (d.params.len > 0) try w.print("/{d}", .{d.params.len});
+        if (d.local) try w.writeAll(" [LOCAL]");
+        try w.print(" (line {d})\n", .{ast.localLine(d.line)});
+    }
+    if (m.assumes.len > 0) try w.print("Assumes: {d}\n", .{m.assumes.len});
+    if (m.instances.len > 0) try w.print("Instances: {d}\n", .{m.instances.len});
+}

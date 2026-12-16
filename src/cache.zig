@@ -213,6 +213,136 @@ pub fn timedOutBuilding(rep: format.Rep, json: bool, stats: check.Stats, secs: f
     return 98;
 }
 
+/// Computes total byte size of a directory tree recursively.
+fn dirSize(a: std.mem.Allocator, io: std.Io, path: []const u8) u64 {
+    var total: u64 = 0;
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const sub = std.fs.path.join(a, &.{ path, entry.name }) catch continue;
+        switch (entry.kind) {
+            .directory => total += dirSize(a, io, sub),
+            .file => {
+                const st = dir.statFile(io, entry.name, .{}) catch continue;
+                total += st.size;
+            },
+            else => {},
+        }
+    }
+    return total;
+}
+
+/// `tlz cache [path | size | list | clean]`
+pub fn runCmd(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
+    var json = false;
+    var sub: []const u8 = "size";
+    for (args) |x| {
+        if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json")) json = true else if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "-help") or std.mem.eql(u8, x, "--help")) {
+            var hb: [1024]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &hb);
+            try fw.interface.writeAll(
+                \\Usage:
+                \\  tlz cache path [-json]   print the compiled-checker cache directory
+                \\  tlz cache size [-json]   print number of cached checkers and total size
+                \\  tlz cache list [-json]   list cached entries with their sizes
+                \\  tlz cache clean [-json]  remove all cached entries
+                \\
+            );
+            try fw.interface.flush();
+            return 0;
+        } else sub = x;
+    }
+    const dir_path = try cacheDir(a, io, env);
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    const w = &fw.interface;
+
+    if (std.mem.eql(u8, sub, "path")) {
+        if (json) {
+            try w.writeAll("{\"status\":\"ok\",\"path\":");
+            try rt.jsonStr(w, dir_path);
+            try format.jsonTail(w);
+            try w.writeAll("}\n");
+        } else try w.print("{s}\n", .{dir_path});
+        try w.flush();
+        return 0;
+    }
+
+    const Entry = struct { name: []const u8, bytes: u64 };
+    var entries: std.ArrayList(Entry) = .empty;
+    var total: u64 = 0;
+    if (std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true })) |d0| {
+        var dir = d0;
+        defer dir.close(io);
+        var it = dir.iterate();
+        while (it.next(io) catch null) |e| {
+            const sub_path = try std.fs.path.join(a, &.{ dir_path, e.name });
+            const sz: u64 = if (e.kind == .directory) dirSize(a, io, sub_path) else blk: {
+                const st = dir.statFile(io, e.name, .{}) catch break :blk 0;
+                break :blk st.size;
+            };
+            try entries.append(a, .{ .name = try a.dupe(u8, e.name), .bytes = sz });
+            total += sz;
+        }
+    } else |_| {}
+
+    if (std.mem.eql(u8, sub, "size")) {
+        if (json) {
+            try w.writeAll("{\"status\":\"ok\",\"path\":");
+            try rt.jsonStr(w, dir_path);
+            try w.print(",\"entries\":{d},\"bytes\":{d}", .{ entries.items.len, total });
+            try format.jsonTail(w);
+            try w.writeAll("}\n");
+        } else try w.print("{s}: {d} entries, {d:.2} MB ({d} bytes)\n", .{ dir_path, entries.items.len, @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0), total });
+        try w.flush();
+        return 0;
+    }
+
+    if (std.mem.eql(u8, sub, "list")) {
+        if (json) {
+            try w.writeAll("{\"status\":\"ok\",\"path\":");
+            try rt.jsonStr(w, dir_path);
+            try w.writeAll(",\"entries\":[");
+            for (entries.items, 0..) |e, k| {
+                if (k > 0) try w.writeByte(',');
+                try w.writeAll("{\"name\":");
+                try rt.jsonStr(w, e.name);
+                try w.print(",\"bytes\":{d}}}", .{e.bytes});
+            }
+            try w.print("],\"bytes\":{d}", .{total});
+            try format.jsonTail(w);
+            try w.writeAll("}\n");
+        } else {
+            for (entries.items) |e| try w.print("{s}  {d} KB\n", .{ e.name, (e.bytes + 1023) / 1024 });
+            try w.print("Total: {d} entries, {d:.2} MB\n", .{ entries.items.len, @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0) });
+        }
+        try w.flush();
+        return 0;
+    }
+
+    if (std.mem.eql(u8, sub, "clean")) {
+        var removed: usize = 0;
+        for (entries.items) |e| {
+            const sub_path = try std.fs.path.join(a, &.{ dir_path, e.name });
+            std.Io.Dir.cwd().deleteTree(io, sub_path) catch continue;
+            removed += 1;
+        }
+        if (json) {
+            try w.writeAll("{\"status\":\"ok\",\"path\":");
+            try rt.jsonStr(w, dir_path);
+            try w.print(",\"removed\":{d},\"bytesFreed\":{d}", .{ removed, total });
+            try format.jsonTail(w);
+            try w.writeAll("}\n");
+        } else try w.print("Removed {d} entries ({d:.2} MB) from {s}\n", .{ removed, @as(f64, @floatFromInt(total)) / (1024.0 * 1024.0), dir_path });
+        try w.flush();
+        return 0;
+    }
+
+    const rep = format.Rep{ .a = a, .io = io, .json = json };
+    return rep.failAt("config", 151, .{ .hint = "use `tlz cache path | size | list | clean`" }, "unknown cache subcommand '{s}'", .{sub});
+}
+
 test "cacheKey is deterministic and sensitive to emitted code" {
     const k1 = cacheKey("pub const x = 1;");
     const k2 = cacheKey("pub const x = 1;");

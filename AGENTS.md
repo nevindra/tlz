@@ -16,10 +16,10 @@ tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
    finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
    hits a bound reports `"status":"incomplete"` and exits 98. That means no error was found in the
    states explored so far. It is not a proof.
-2. **Read the last line of stdout.** With `-json`, every check, simulation and `tlz eval`,
-   errors included, ends with exactly one JSON object on the last line. `tlz conform -json` does
-   too, in everystate's conform format. `--parse`, `--emit-zig` and `-help` print text only. With `-json=stream`, progress events come before it, one per
-   line (`{"event":"progress",…}`).
+2. **Read the last line of stdout.** With `-json`, every check, simulation, `tlz eval`,
+   `tlz conform`, `tlz inspect`, and `tlz cache`, errors included, ends with exactly one schema-2
+   JSON object on the last line. `--parse`, `--emit-zig` and `-help` print text only. With
+   `-json=stream`, progress events come before it, one per line (`{"event":"progress",…}`).
 3. **Branch on the exit code or `status`.** See the table below.
 4. **For a violation, read `trace`.** Each step has the `action` that made it (`null` for the
    initial state), the variables it `changed`, the `state` as JSON values, and `stateText` as
@@ -32,9 +32,8 @@ tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
 
 ## Results (`schema` 2)
 
-Every result of a check, a simulation or `tlz eval` has `status`, `version` and `schema`.
-`tlz conform -json` keeps everystate's format: no `version` or `schema`, and TLA+ text under
-`behavior[].state`. Results of a search also have `generated`,
+Every result of a check, simulation, `tlz eval`, `tlz conform`, `tlz inspect`, or `tlz cache` has
+`status`, `version` and `schema` (2). Results of a search also have `generated`,
 `distinct`, `queue` and `depth`, the `path` taken (`interp` or `compiled`), and `elapsed` in
 seconds.
 
@@ -115,13 +114,14 @@ States outside the model are still checked against the invariants.
 
 ## MCP
 
-`tlz mcp` is a Model Context Protocol server over stdio. It offers four tools, each of which runs
+`tlz mcp` is a Model Context Protocol server over stdio. It offers five tools, each of which runs
 tlz with `-json` and returns its result object, both as text and as `structuredContent`:
 
 - `tlz_check`: bounded by `timeout`, 120 s by default;
 - `tlz_eval`;
 - `tlz_simulate`;
-- `tlz_conform`.
+- `tlz_conform`;
+- `tlz_inspect`: inspect spec constants, variables, definitions, and cfg directives.
 
 `isError` is set only for setup errors, because a violation is a successful check. To register
 it in Claude Code:

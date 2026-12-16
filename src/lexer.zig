@@ -445,3 +445,23 @@ test "lexer: rejects unterminated string and preserves unknown escapes" {
     var col: u32 = 0;
     try std.testing.expectError(error.LexError, tokenize(a, "---- MODULE T ----\nA == \"unterminated\n====\n", &msg, &line, &col));
 }
+
+test "fuzz lexer never panics" {
+    const Context = struct {
+        fn testOne(_: @This(), smith: *std.testing.Smith) anyerror!void {
+            var buf: [4096]u8 = undefined;
+            const input = buf[0..smith.slice(&buf)];
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            var msg: []const u8 = "";
+            var line: u32 = 0;
+            var col: u32 = 0;
+            _ = tokenize(arena.allocator(), input, &msg, &line, &col) catch {};
+        }
+    };
+    try std.testing.fuzz(Context{}, Context.testOne, .{ .corpus = &.{
+        "---- MODULE M ----\nInit == x = 0\n====\n",
+        "\"\\n\\\"\\\\\"",
+        "(* (* nested *) *)",
+    } });
+}

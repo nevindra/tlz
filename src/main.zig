@@ -7,6 +7,7 @@
 const std = @import("std");
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
+const cfgp = @import("cfg.zig");
 const E = @import("eval.zig");
 const V = @import("value.zig");
 const check = @import("check.zig");
@@ -30,14 +31,18 @@ const usage =
     \\  tlz [check] [options] SPEC
     \\  tlz eval [-config FILE] [-state STATE] [-json] SPEC 'EXPR'
     \\  tlz conform -trace FILE [options] SPEC
+    \\  tlz inspect [-config FILE] [-I DIR] [-json] SPEC
+    \\  tlz cache [path | size | list | clean] [-json]
     \\  tlz mcp                                  MCP server over stdio
     \\  tlz version                              print the version
     \\
     \\Options:
     \\  -config FILE             cfg file (default: SPEC.cfg)
+    \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
     \\  -workers N | auto        worker threads (default: all cores)
     \\  -deadlock                do not check for deadlock
     \\  -coverage                report distinct/generated counts per action
+    \\  -dumpTrace itf|dot FILE  export counterexample trace as Apalache ITF JSON or Graphviz DOT
     \\  -maxstates N             stop after N distinct states (exit 98)
     \\  -maxdepth N              stop at BFS depth N (exit 98)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
@@ -140,6 +145,9 @@ const Opts = struct {
     eval_mode: bool = false,
     eval_expr: ?[]const u8 = null,
     eval_state: ?[]const u8 = null,
+    inspect: bool = false,
+    dump_trace_fmt: ?[]const u8 = null,
+    dump_trace_path: ?[]const u8 = null,
     simulate: bool = false,
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
@@ -205,6 +213,19 @@ fn runInterp(
     const secs = format.secsSince(io, t0);
     const code = format.exitCode(res);
     if (path_note) |n| note(o, "{s}", .{n});
+    if (o.dump_trace_fmt) |dfmt| if (o.dump_trace_path) |dpath| {
+        const tr_opt: ?[]const []const V.Value = res.trace orelse if (res.bad_state) |b| blk: {
+            const one = try a.alloc([]const V.Value, 1);
+            one[0] = b;
+            break :blk one;
+        } else null;
+        if (tr_opt) |tr| {
+            format.dumpTraceFile(a, io, dfmt, dpath, p, tr, res.trace_labels, res.back_to) catch |e| {
+                const rep = Rep{ .a = a, .io = io, .json = o.json };
+                return rep.fail("config", 151, "cannot write {s} trace to {s}: {s}", .{ dfmt, dpath, @errorName(e) });
+            };
+        }
+    };
 
     var buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(io, &buf);
@@ -468,8 +489,8 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     }, bin.?, cpath, epr.spath, epr.p.src_files);
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I" };
-const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "dumpTrace", "tool-dir" };
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
+const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -503,10 +524,14 @@ fn realMain(init: std.process.Init) !u8 {
     } else if (i < args.len and std.mem.eql(u8, args[i], "eval")) {
         o.eval_mode = true;
         i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "inspect")) {
+        o.inspect = true;
+        i += 1;
     }
     var bad: ?[]const u8 = null;
     var bad_hint: ?[]const u8 = null;
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
+    if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "cache")) return cache.runCmd(a, io, init.environ_map, args[2..]);
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "version")) {
         var vb: [64]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &vb);
@@ -563,6 +588,19 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             try inc_paths.append(a, args[i]);
+        } else if (eq(u8, name, "dumpTrace")) {
+            if (i + 2 >= args.len) {
+                bad = "-dumpTrace needs a format (itf or dot) and an output file";
+                break;
+            }
+            const df = args[i + 1];
+            if (!eq(u8, df, "itf") and !eq(u8, df, "dot")) {
+                bad = "-dumpTrace format must be 'itf' or 'dot'";
+                break;
+            }
+            o.dump_trace_fmt = df;
+            o.dump_trace_path = args[i + 2];
+            i += 2;
         } else if (eq(u8, name, "budget")) {
             i += 1;
             if (i >= args.len) {
@@ -746,14 +784,45 @@ fn realMain(init: std.process.Init) !u8 {
         defer pr.deinit();
         return evalcmd.run(a, io, &pr.p, .{ .json = o.json, .expr_text = o.eval_expr.?, .has_state = o.eval_state != null }, pr.line_base);
     }
+    if (o.inspect) {
+        if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz inspect [-config FILE] [-I DIR] [-json] SPEC" }, "no spec file given", .{});
+        const arg = o.spec.?;
+        var base = arg;
+        var spath = arg;
+        if (std.mem.endsWith(u8, arg, ".tla")) {
+            base = arg[0 .. arg.len - 4];
+        } else {
+            const t = try std.fmt.allocPrint(a, "{s}.tla", .{arg});
+            if (cache.exists(io, t) or !cache.exists(io, arg)) spath = t;
+        }
+        const src = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
+            return rep.failAt("semantic", 150, .{ .file = spath }, "Cannot find source file {s}.", .{spath});
+        var diag: parser.Diag = .{};
+        const m = parser.parse(a, src, &diag) catch
+            return rep.failAt("parse", 150, .{ .file = spath, .line = diag.line, .col = diag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
+        const cpath = o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
+        var cfg_val: ?cfgp.Config = null;
+        if (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22))) |csrc| {
+            var cdiag: cfgp.Diag = .{};
+            if (cfgp.parse(a, csrc, &cdiag)) |parsed| cfg_val = parsed else |_| {}
+        } else |_| {}
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        try format.writeInspect(&fw.interface, &m, if (cfg_val) |*cv| cv else null, spath, o.json);
+        try fw.interface.flush();
+        return 0;
+    }
     if (o.spec == null) {
         if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});
         std.debug.print("{s}", .{usage});
         return 2;
     }
 
-    if (o.coverage) {
-        if (o.mode == .compiled) return rep.fail("config", 151, "-coverage needs the interpreter (it cannot be combined with -compiled)", .{});
+    if (o.coverage or o.dump_trace_fmt != null) {
+        if (o.mode == .compiled) {
+            if (o.coverage) return rep.fail("config", 151, "-coverage needs the interpreter (it cannot be combined with -compiled)", .{});
+            return rep.fail("config", 151, "-dumpTrace needs the interpreter (it cannot be combined with -compiled)", .{});
+        }
         o.mode = .interp;
     }
 

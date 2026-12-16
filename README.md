@@ -170,6 +170,7 @@ goes.
 tlz [check] [options] SPEC[.tla]
 
   -config FILE        configuration file (default: SPEC.cfg)
+  -I DIR              add directory to module search path (repeatable; also TLA_LIBRARY)
   -workers N|auto     threads (default: one per core)
   -deadlock           do not check for deadlock
   -json               print one JSON result object instead of TLC-style text
@@ -178,7 +179,8 @@ tlz [check] [options] SPEC[.tla]
   -maxstates N        stop after about N distinct states
   -maxdepth N         do not expand states deeper than N
   -timeout SECS       stop after SECS seconds, compiling included
-  -simulate [num=N]   random simulation: N behaviours (default 1000)
+  -dumpTrace FMT FILE export counterexample trace as Apalache ITF (`itf`) or Graphviz (`dot`)
+  -simulate [num=N]   random simulation: N behaviours (default 1000), parallel across -workers
   -depth N            simulation: steps per behaviour (default 100)
   -seed N             simulation and RandomElement: the seed (the same seed repeats the run)
   -budget SECS        interpreter time before compiling (default 2)
@@ -190,7 +192,9 @@ tlz [check] [options] SPEC[.tla]
 
   tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
   tlz eval [options] SPEC 'EXPR'           evaluate an expression, in a state with -state
-  tlz mcp                                  MCP server (stdio): tlz_check, tlz_eval, tlz_simulate, tlz_conform
+  tlz inspect [-config FILE] [-json] SPEC  inspect spec structure (constants, vars, defs, cfg)
+  tlz cache [path | size | list | clean]   inspect or clean compiled-checker cache
+  tlz mcp                                  MCP server (stdio): tlz_check, tlz_eval, tlz_simulate, tlz_conform, tlz_inspect
   tlz --parse Spec.tla...                  parse only
   tlz --emit-zig DIR Spec.tla              write the generated checker to DIR
 ```
