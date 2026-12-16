@@ -513,6 +513,82 @@ fn formatValue(e: *const Eng, v: Value) []const u8 {
 
 // ------------------------------------------------------------------ loading
 
+const ParsedEntry = union(enum) {
+    obs: Obs,
+    ignored,
+    err: TraceError,
+};
+
+fn parseEntry(e: *Eng, line: usize, v: J, actions: []const []const u8) ParsedEntry {
+    const a = e.a;
+    if (v != .object) {
+        return .{ .err = .{ .line = line, .msg = "an observation must be a JSON object such as {\"action\": \"Send\", \"state\": {\"sent\": 1}}" } };
+    }
+    const o = v.object;
+    const aj = o.get("action");
+    const sj = o.get("state");
+    const has_a = aj != null and aj.? != .null;
+    const has_s = sj != null and sj.? != .null;
+    if (!has_a and !has_s) return .ignored;
+    var ob = Obs{ .line = line, .raw = stringify(a, v) };
+    if (has_a) {
+        if (aj.? != .string) {
+            return .{ .err = .{ .line = line, .msg = "\"action\" must be a string (the name of an action of the spec)" } };
+        }
+        const nm = aj.?.string;
+        const known = for (actions) |x| {
+            if (std.mem.eql(u8, x, nm)) break true;
+        } else false;
+        if (!known) {
+            return .{ .err = .{ .line = line, .msg = std.fmt.allocPrint(a, "\"{s}\" is not an action of {s}. Its actions are: {s}.", .{ nm, e.p.m.name, std.mem.join(a, ", ", actions) catch "" }) catch "unknown action" } };
+        }
+        ob.action = nm;
+        if (o.get("params")) |pj| if (pj != .null) {
+            if (pj != .array and pj != .object) {
+                return .{ .err = .{ .line = line, .msg = "\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)" } };
+            }
+            if (pj == .object) {
+                for (pj.object.keys()) |k| {
+                    var ok = false;
+                    var plist: std.ArrayList([]const u8) = .empty;
+                    for (e.p.m.defs) |d| if (std.mem.eql(u8, d.name, nm)) {
+                        for (d.params) |pn| {
+                            plist.append(a, pn) catch {};
+                            if (std.mem.eql(u8, pn, k)) ok = true;
+                        }
+                        break;
+                    };
+                    if (!ok) {
+                        return .{ .err = .{ .line = line, .msg = std.fmt.allocPrint(a, "\"{s}\" is not a parameter of action {s}. Its parameters are: {s}.", .{ k, nm, std.mem.join(a, ", ", plist.items) catch "" }) catch "unknown parameter" } };
+                    }
+                }
+            }
+            ob.params = pj;
+        };
+    } else if (o.get("params")) |pj| if (pj != .null and pj != .array and pj != .object) {
+        return .{ .err = .{ .line = line, .msg = "\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)" } };
+    };
+    if (has_s) {
+        if (sj.? != .object) {
+            return .{ .err = .{ .line = line, .msg = "\"state\" must be a JSON object mapping variable names to values" } };
+        }
+        var sv: std.ArrayList(StVar) = .empty;
+        var it = sj.?.object.iterator();
+        while (it.next()) |kv| {
+            const idx = for (e.p.m.variables, 0..) |vn, i| {
+                if (std.mem.eql(u8, vn, kv.key_ptr.*)) break i;
+            } else {
+                const sorted = a.dupe([]const u8, e.p.m.variables) catch continue;
+                std.mem.sort([]const u8, sorted, {}, strLess);
+                return .{ .err = .{ .line = line, .msg = std.fmt.allocPrint(a, "\"{s}\" is not a variable of {s}. Its variables are: {s}.", .{ kv.key_ptr.*, e.p.m.name, std.mem.join(a, ", ", sorted) catch "" }) catch "unknown variable" } };
+            };
+            sv.append(a, .{ .idx = @intCast(idx), .val = kv.value_ptr.* }) catch {};
+        }
+        ob.state = sv.items;
+    }
+    return .{ .obs = ob };
+}
+
 fn loadTrace(e: *Eng, src: []const u8, actions: []const []const u8) Loaded {
     const a = e.a;
     var l = Loaded{};
@@ -548,83 +624,14 @@ fn loadTrace(e: *Eng, src: []const u8, actions: []const []const u8) Loaded {
     }
     var obs: std.ArrayList(Obs) = .empty;
     for (entries.items) |en| {
-        if (en.v != .object) {
-            terr(&l, en.line, "an observation must be a JSON object such as {\"action\": \"Send\", \"state\": {\"sent\": 1}}");
-            return l;
-        }
-        const o = en.v.object;
-        const aj = o.get("action");
-        const sj = o.get("state");
-        const has_a = aj != null and aj.? != .null;
-        const has_s = sj != null and sj.? != .null;
-        if (!has_a and !has_s) {
-            l.ignored += 1;
-            continue;
-        }
-        var ob = Obs{ .line = en.line, .raw = stringify(a, en.v) };
-        if (has_a) {
-            if (aj.? != .string) {
-                terr(&l, en.line, "\"action\" must be a string (the name of an action of the spec)");
+        switch (parseEntry(e, en.line, en.v, actions)) {
+            .obs => |ob| obs.append(a, ob) catch {},
+            .ignored => l.ignored += 1,
+            .err => |te| {
+                l.err = te;
                 return l;
-            }
-            const nm = aj.?.string;
-            const known = for (actions) |x| {
-                if (std.mem.eql(u8, x, nm)) break true;
-            } else false;
-            if (!known) {
-                terr(&l, en.line, std.fmt.allocPrint(a, "\"{s}\" is not an action of {s}. Its actions are: {s}.", .{ nm, e.p.m.name, std.mem.join(a, ", ", actions) catch "" }) catch "unknown action");
-                return l;
-            }
-            ob.action = nm;
-            if (o.get("params")) |pj| if (pj != .null) {
-                if (pj != .array and pj != .object) {
-                    terr(&l, en.line, "\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)");
-                    return l;
-                }
-                if (pj == .object) {
-                    for (pj.object.keys()) |k| {
-                        var ok = false;
-                        var plist: std.ArrayList([]const u8) = .empty;
-                        for (e.p.m.defs) |d| if (std.mem.eql(u8, d.name, nm)) {
-                            for (d.params) |pn| {
-                                plist.append(a, pn) catch {};
-                                if (std.mem.eql(u8, pn, k)) ok = true;
-                            }
-                            break;
-                        };
-                        if (!ok) {
-                            terr(&l, en.line, std.fmt.allocPrint(a, "\"{s}\" is not a parameter of action {s}. Its parameters are: {s}.", .{ k, nm, std.mem.join(a, ", ", plist.items) catch "" }) catch "unknown parameter");
-                            return l;
-                        }
-                    }
-                }
-                ob.params = pj;
-            };
-        } else if (o.get("params")) |pj| if (pj != .null and pj != .array and pj != .object) {
-            terr(&l, en.line, "\"params\" must be an array (in the order of the action's parameters) or an object (by parameter name)");
-            return l;
-        };
-        if (has_s) {
-            if (sj.? != .object) {
-                terr(&l, en.line, "\"state\" must be a JSON object mapping variable names to values");
-                return l;
-            }
-            var sv: std.ArrayList(StVar) = .empty;
-            var it = sj.?.object.iterator();
-            while (it.next()) |kv| {
-                const idx = for (e.p.m.variables, 0..) |vn, i| {
-                    if (std.mem.eql(u8, vn, kv.key_ptr.*)) break i;
-                } else {
-                    const sorted = a.dupe([]const u8, e.p.m.variables) catch continue;
-                    std.mem.sort([]const u8, sorted, {}, strLess);
-                    terr(&l, en.line, std.fmt.allocPrint(a, "\"{s}\" is not a variable of {s}. Its variables are: {s}.", .{ kv.key_ptr.*, e.p.m.name, std.mem.join(a, ", ", sorted) catch "" }) catch "unknown variable");
-                    return l;
-                };
-                sv.append(a, .{ .idx = @intCast(idx), .val = kv.value_ptr.* }) catch {};
-            }
-            ob.state = sv.items;
+            },
         }
-        obs.append(a, ob) catch {};
     }
     if (obs.items.len == 0) {
         terr(&l, null, std.fmt.allocPrint(a, "the trace has no observations: none of its {d} entries has an \"action\" or a \"state\" key", .{entries.items.len}) catch "the trace has no observations");
@@ -1098,15 +1105,199 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *const E.Program, o: Options) !u
     return code;
 }
 
-fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {
+fn stepObs(
+    e: *Eng,
+    r: *const Report,
+    w: *std.Io.Writer,
+    ob: *const Obs,
+    k: usize,
+    frontier: *std.ArrayList(u32),
+    matched_line: *?usize,
+    notes: *std.ArrayList([]const u8),
+) !?u8 {
     const a = e.a;
     const o = e.o;
-    const src = std.Io.Dir.cwd().readFileAlloc(e.io, o.trace, a, .limited(1 << 30)) catch |er| {
-        const te = TraceError{ .line = null, .msg = try std.fmt.allocPrint(a, "cannot read the trace file {s} ({s})", .{ o.trace, @errorName(er) }) };
-        try traceErrorOut(r.*, te, 0);
-        return 21;
+    const from = frontier.items;
+    const as_state = k == 0 and ob.action == null;
+    const next = advance(e, from, ob, o.hidden, as_state) catch |er| {
+        if (er == error.Limit) {
+            try limitOut(r.*, k, ob, matched_line.*, from.len);
+            return 22;
+        }
+        return er;
     };
-    const actions = try actionNames(e);
+    if (next.items.len == 0) {
+        var hints: Hints = .empty;
+        // would unlogged steps explain it?
+        var kk = o.hidden + 1;
+        while (kk <= o.hidden + 3) : (kk += 1) {
+            const probe = advance(e, from, ob, kk, as_state) catch break;
+            if (probe.items.len > 0) {
+                try hints.append(a, try std.fmt.allocPrint(a, "The observation can be matched if {d} step{s} went unlogged before it. If the log does not record every step, rerun with -hidden {d}.", .{ kk - o.hidden, if (kk - o.hidden == 1) "" else "s", kk }));
+                break;
+            }
+        }
+        try reportMismatch(r.*, k, ob, from, matched_line.*, hints);
+        return 20;
+    }
+    frontier.* = next;
+    matched_line.* = ob.line;
+    // invariants on the candidates
+    if (e.p.invariants.len > 0) {
+        var bad: usize = 0;
+        var first_bad: u32 = NONE;
+        var bad_name: []const u8 = "";
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        for (frontier.items) |n| {
+            _ = arena.reset(.retain_capacity);
+            var ic = E.Ctx{ .p = e.p, .a = arena.allocator(), .cur = e.nodes.items[n].vals, .next = &.{}, .level = @intCast(k + 1) };
+            for (e.p.invariants, e.p.invariant_names) |inv, name| {
+                const ok = ic.evalBool(inv, null) catch |er| {
+                    e.err_msg = try a.dupe(u8, ic.err_msg);
+                    e.err_line = ic.err_line;
+                    return er;
+                };
+                if (!ok) {
+                    bad += 1;
+                    if (first_bad == NONE) {
+                        first_bad = n;
+                        bad_name = name;
+                    }
+                    break;
+                }
+            }
+        }
+        if (bad == frontier.items.len) {
+            const msg = try std.fmt.allocPrint(a, "Invariant {s} is violated by the recorded behaviour at line {d}.", .{ bad_name, ob.line });
+            if (o.json) {
+                try r.head("invariant");
+                try w.writeAll(",\"name\":");
+                try rt.jsonStr(w, bad_name);
+                try w.writeAll(",\"message\":");
+                try rt.jsonStr(w, msg);
+                try w.print(",\"line\":{d}", .{ob.line});
+                try r.tail(k + 1, frontier.items.len);
+                try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k + 1, ob.line, frontier.items.len });
+                try writeBehavior(e, w, first_bad, true);
+                try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+            } else {
+                try w.print("Error: {s}\nThe trace is a behaviour of the spec, so the spec itself allows this state and model checking finds it too: fix the model (or the invariant) first.\n\nThe behaviour up to this point is:\n", .{msg});
+                try writeBehavior(e, w, first_bad, false);
+            }
+            return 12;
+        }
+        if (bad > 0 and notes.items.len < 5) {
+            try notes.append(a, try std.fmt.allocPrint(a, "Invariant {s} is violated in {d} of the {d} spec states consistent with the trace at line {d}. The trace does not say which state the system was in; model-check the spec.", .{ bad_name, bad, frontier.items.len, ob.line }));
+        }
+    }
+    return null;
+}
+
+fn writeConforms(
+    e: *Eng,
+    r: *const Report,
+    w: *std.Io.Writer,
+    n_obs: usize,
+    ignored: usize,
+    frontier: []const u32,
+    notes: []const []const u8,
+) !u8 {
+    const o = e.o;
+    const cands = frontier.len;
+    if (o.json) {
+        try r.head("conforms");
+        try r.tail(n_obs, cands);
+        if (notes.len > 0) {
+            try w.writeAll(",\"notes\":[");
+            for (notes, 0..) |n, i| {
+                if (i > 0) try w.writeByte(',');
+                try rt.jsonStr(w, n);
+            }
+            try w.writeByte(']');
+        }
+        if (o.behavior) try writeBehavior(e, w, frontier[0], true);
+        try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+        return 0;
+    }
+    try w.print("Trace conforms: {d} observation{s} matched; the recorded run is a behaviour of {s}.\n", .{ n_obs, if (n_obs == 1) "" else "s", e.p.m.name });
+    if (cands > 1) try w.print("{d} spec states are consistent with the whole trace.\n", .{cands});
+    if (ignored > 0) try w.print("({d} trace entr{s} without an \"action\" or \"state\" key ignored.)\n", .{ ignored, if (ignored == 1) "y" else "ies" });
+    for (notes) |n| try w.print("Note: {s}\n", .{n});
+    if (o.behavior) {
+        try w.writeAll("\nOne behaviour of the spec that matches the trace:\n");
+        try writeBehavior(e, w, frontier[0], false);
+    }
+    return 0;
+}
+
+fn runStreamStdin(e: *Eng, r: *Report, w: *std.Io.Writer, actions: []const []const u8) !u8 {
+    const a = e.a;
+    const inbuf = try a.alloc(u8, 1 << 20);
+    var in = std.Io.File.stdin().reader(e.io, inbuf);
+    var frontier: std.ArrayList(u32) = .empty;
+    var notes: std.ArrayList([]const u8) = .empty;
+    var matched_line: ?usize = null;
+    var ln: usize = 0;
+    var k: usize = 0;
+    var entries: usize = 0;
+    while (true) {
+        const raw = in.interface.takeDelimiter('\n') catch |er| {
+            const msg = if (er == error.StreamTooLong)
+                "trace line exceeds 1 MiB limit"
+            else
+                try std.fmt.allocPrint(a, "cannot read stdin ({s})", .{@errorName(er)});
+            try traceErrorOut(r.*, .{ .line = ln + 1, .msg = msg }, r.ignored);
+            return 21;
+        } orelse break;
+        ln += 1;
+        const t = std.mem.trim(u8, raw, " \t\r");
+        if (t.len == 0) continue;
+        // If stdin starts with a JSON array, read the remainder and check via loadTrace.
+        if (entries == 0 and t[0] == '[') {
+            var rest: std.ArrayList(u8) = .empty;
+            try rest.appendSlice(a, t);
+            try rest.append(a, '\n');
+            while (in.interface.takeDelimiter('\n') catch null) |more| {
+                try rest.appendSlice(a, more);
+                try rest.append(a, '\n');
+            }
+            return runFromSource(e, r, w, rest.items, actions);
+        }
+        const line_copy = try a.dupe(u8, t);
+        const parsed = std.json.parseFromSliceLeaky(J, a, line_copy, .{}) catch |er| {
+            const msg = std.fmt.allocPrint(a, "not valid JSON: {s}", .{jsonErrText(er)}) catch "not valid JSON";
+            try traceErrorOut(r.*, .{ .line = ln, .msg = msg }, r.ignored);
+            return 21;
+        };
+        entries += 1;
+        switch (parseEntry(e, ln, parsed, actions)) {
+            .ignored => r.ignored += 1,
+            .err => |te| {
+                try traceErrorOut(r.*, te, r.ignored);
+                return 21;
+            },
+            .obs => |ob| {
+                r.n_obs = k + 1;
+                if (k == 0) frontier = try initNodes(e, ob.line);
+                if (try stepObs(e, r, w, &ob, k, &frontier, &matched_line, &notes)) |rc| return rc;
+                k += 1;
+            },
+        }
+    }
+    if (k == 0) {
+        if (entries == 0) {
+            try traceErrorOut(r.*, .{ .line = null, .msg = "the trace is empty" }, 0);
+        } else {
+            const msg = std.fmt.allocPrint(a, "the trace has no observations: none of its {d} entries has an \"action\" or a \"state\" key", .{entries}) catch "the trace has no observations";
+            try traceErrorOut(r.*, .{ .line = null, .msg = msg }, entries);
+        }
+        return 21;
+    }
+    return writeConforms(e, r, w, k, r.ignored, frontier.items, notes.items);
+}
+
+fn runFromSource(e: *Eng, r: *Report, w: *std.Io.Writer, src: []const u8, actions: []const []const u8) !u8 {
     const loaded = loadTrace(e, src, actions);
     r.ignored = loaded.ignored;
     if (loaded.err) |te| {
@@ -1120,105 +1311,20 @@ fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {
     var notes: std.ArrayList([]const u8) = .empty;
     var matched_line: ?usize = null;
     for (obs, 0..) |*ob, k| {
-        const from = frontier.items;
-        const as_state = k == 0 and ob.action == null;
-        const next = advance(e, from, ob, o.hidden, as_state) catch |er| {
-            if (er == error.Limit) {
-                try limitOut(r.*, k, ob, matched_line, from.len);
-                return 22;
-            }
-            return er;
-        };
-        if (next.items.len == 0) {
-            var hints: Hints = .empty;
-            // would unlogged steps explain it?
-            var kk = o.hidden + 1;
-            while (kk <= o.hidden + 3) : (kk += 1) {
-                const probe = advance(e, from, ob, kk, as_state) catch break;
-                if (probe.items.len > 0) {
-                    try hints.append(a, try std.fmt.allocPrint(a, "The observation can be matched if {d} step{s} went unlogged before it. If the log does not record every step, rerun with -hidden {d}.", .{ kk - o.hidden, if (kk - o.hidden == 1) "" else "s", kk }));
-                    break;
-                }
-            }
-            try reportMismatch(r.*, k, ob, from, matched_line, hints);
-            return 20;
-        }
-        frontier = next;
-        matched_line = ob.line;
-        // invariants on the candidates
-        if (e.p.invariants.len > 0) {
-            var bad: usize = 0;
-            var first_bad: u32 = NONE;
-            var bad_name: []const u8 = "";
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            for (frontier.items) |n| {
-                _ = arena.reset(.retain_capacity);
-                var ic = E.Ctx{ .p = e.p, .a = arena.allocator(), .cur = e.nodes.items[n].vals, .next = &.{}, .level = @intCast(k + 1) };
-                for (e.p.invariants, e.p.invariant_names) |inv, name| {
-                    const ok = ic.evalBool(inv, null) catch |er| {
-                        e.err_msg = try a.dupe(u8, ic.err_msg);
-                        e.err_line = ic.err_line;
-                        return er;
-                    };
-                    if (!ok) {
-                        bad += 1;
-                        if (first_bad == NONE) {
-                            first_bad = n;
-                            bad_name = name;
-                        }
-                        break;
-                    }
-                }
-            }
-            if (bad == frontier.items.len) {
-                const msg = try std.fmt.allocPrint(a, "Invariant {s} is violated by the recorded behaviour at line {d}.", .{ bad_name, ob.line });
-                if (o.json) {
-                    try r.head("invariant");
-                    try w.writeAll(",\"name\":");
-                    try rt.jsonStr(w, bad_name);
-                    try w.writeAll(",\"message\":");
-                    try rt.jsonStr(w, msg);
-                    try w.print(",\"line\":{d}", .{ob.line});
-                    try r.tail(k + 1, frontier.items.len);
-                    try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k + 1, ob.line, frontier.items.len });
-                    try writeBehavior(e, w, first_bad, true);
-                    try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
-                } else {
-                    try w.print("Error: {s}\nThe trace is a behaviour of the spec, so the spec itself allows this state and model checking finds it too: fix the model (or the invariant) first.\n\nThe behaviour up to this point is:\n", .{msg});
-                    try writeBehavior(e, w, first_bad, false);
-                }
-                return 12;
-            }
-            if (bad > 0 and notes.items.len < 5) {
-                try notes.append(a, try std.fmt.allocPrint(a, "Invariant {s} is violated in {d} of the {d} spec states consistent with the trace at line {d}. The trace does not say which state the system was in; model-check the spec.", .{ bad_name, bad, frontier.items.len, ob.line }));
-            }
-        }
+        if (try stepObs(e, r, w, ob, k, &frontier, &matched_line, &notes)) |rc| return rc;
     }
+    return writeConforms(e, r, w, obs.len, loaded.ignored, frontier.items, notes.items);
+}
 
-    const cands = frontier.items.len;
-    if (o.json) {
-        try r.head("conforms");
-        try r.tail(obs.len, cands);
-        if (notes.items.len > 0) {
-            try w.writeAll(",\"notes\":[");
-            for (notes.items, 0..) |n, i| {
-                if (i > 0) try w.writeByte(',');
-                try rt.jsonStr(w, n);
-            }
-            try w.writeByte(']');
-        }
-        if (o.behavior) try writeBehavior(e, w, frontier.items[0], true);
-        try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
-        return 0;
-    }
-    try w.print("Trace conforms: {d} observation{s} matched; the recorded run is a behaviour of {s}.\n", .{ obs.len, if (obs.len == 1) "" else "s", e.p.m.name });
-    if (cands > 1) try w.print("{d} spec states are consistent with the whole trace.\n", .{cands});
-    if (loaded.ignored > 0) try w.print("({d} trace entr{s} without an \"action\" or \"state\" key ignored.)\n", .{ loaded.ignored, if (loaded.ignored == 1) "y" else "ies" });
-    for (notes.items) |n| try w.print("Note: {s}\n", .{n});
-    if (o.behavior) {
-        try w.writeAll("\nOne behaviour of the spec that matches the trace:\n");
-        try writeBehavior(e, w, frontier.items[0], false);
-    }
-    return 0;
+fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {
+    const a = e.a;
+    const o = e.o;
+    const actions = try actionNames(e);
+    if (std.mem.eql(u8, o.trace, "-")) return runStreamStdin(e, r, w, actions);
+    const src = std.Io.Dir.cwd().readFileAlloc(e.io, o.trace, a, .limited(1 << 30)) catch |er| {
+        const te = TraceError{ .line = null, .msg = try std.fmt.allocPrint(a, "cannot read the trace file {s} ({s})", .{ o.trace, @errorName(er) }) };
+        try traceErrorOut(r.*, te, 0);
+        return 21;
+    };
+    return runFromSource(e, r, w, src, actions);
 }

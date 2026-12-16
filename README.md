@@ -263,7 +263,10 @@ the interpreter only.
 ```sh
 tlz conform -trace run.jsonl Queue.tla          # uses Queue.cfg
 tlz conform -json -hidden 1 -trace run.jsonl -config Other.cfg Queue.tla
+./run-tests --emit-jsonl | tlz conform -json -trace - Queue.tla   # stream stdin, fail-fast
 ```
+
+Pass `-trace -` to stream JSON Lines incrementally from `stdin`: `tlz conform` updates the candidate frontier line by line and exits immediately with `20` (non-conforming) or `12` (invariant violated) on the first bad observation without waiting for EOF.
 
 The log is JSON Lines, one observation per line (or one JSON array). Every key is optional and
 other keys are ignored:

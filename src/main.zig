@@ -83,7 +83,7 @@ const conform_usage =
     \\Check that a recorded run (JSON Lines) is a behaviour of SPEC.
     \\
     \\Options:
-    \\  -trace FILE              JSON Lines log of observations (required)
+    \\  -trace FILE              JSON Lines log of observations, or '-' for streaming stdin (required)
     \\  -config FILE             cfg file (default: SPEC.cfg)
     \\  -hidden N                allow up to N unobserved steps between entries (default: 0)
     \\  -stutter                 allow an observation to repeat the state

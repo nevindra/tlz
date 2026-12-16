@@ -2880,11 +2880,26 @@ pub const Visited = struct {
     count: std.atomic.Value(usize) = .init(0),
 
     pub fn init(n: usize) !Visited {
+        return initOpts(n, true);
+    }
+
+    pub fn initOpts(n: usize, keep_parents: bool) !Visited {
         const s = try std.heap.page_allocator.alloc(u64, n);
-        const p = try std.heap.page_allocator.alloc(u64, n);
         @memset(s, 0);
-        @memset(p, 0);
+        const p: []u64 = if (keep_parents) blk: {
+            const buf = try std.heap.page_allocator.alloc(u64, n);
+            @memset(buf, 0);
+            break :blk buf;
+        } else &.{};
         return .{ .slots = s, .parents = p };
+    }
+
+    pub fn deinit(v: *Visited) void {
+        const pa = std.heap.page_allocator;
+        if (v.slots.len > 0) pa.free(v.slots);
+        if (v.parents.len > 0) pa.free(v.parents);
+        if (v.fresh.len > 0) pa.free(v.fresh);
+        v.* = .{ .slots = &.{}, .parents = &.{} };
     }
 
     /// Keep the keyed order (several workers): allocates `fresh`.
@@ -2914,7 +2929,7 @@ pub const Visited = struct {
                 if (@cmpxchgStrong(u64, &v.slots[i], 0, fp, .monotonic, .monotonic)) |actual| {
                     if (actual == fp) return false;
                 } else {
-                    v.parents[i] = parent;
+                    if (v.parents.len > 0) v.parents[i] = parent;
                     return true;
                 }
             }
@@ -3007,6 +3022,7 @@ pub const Visited = struct {
 
     /// The parent fingerprint of a stored state (0: initial), null if absent.
     pub fn parentOf(v: *const Visited, fp0: u64) ?u64 {
+        if (v.parents.len == 0) return null;
         const fp = normFp(fp0);
         const mask = v.slots.len - 1;
         var i: usize = @intCast(fp & mask);
@@ -3027,24 +3043,33 @@ pub const Visited = struct {
             const old = v.slots;
             const old_p = v.parents;
             const old_f = v.fresh;
+            const has_p = old_p.len > 0;
             const count = v.count.load(.monotonic);
-            v.* = try init(old.len * 2);
+            v.* = try initOpts(old.len * 2, has_p);
             v.count.store(count, .monotonic);
             if (old_f.len > 0) {
                 v.fresh = try pa.alloc(u64, v.slots.len / 64);
                 @memset(v.fresh, 0);
             }
             const mask = v.slots.len - 1;
-            for (old, old_p, 0..) |fp, par, j| if (fp != 0) {
-                var i: usize = @intCast(fp & mask);
-                while (v.slots[i] != 0) i = (i + 1) & mask;
-                v.slots[i] = fp;
-                v.parents[i] = par;
-                if (old_f.len > 0 and old_f[j / 64] & (@as(u64, 1) << @intCast(j % 64)) != 0)
-                    v.fresh[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-            };
+            if (has_p) {
+                for (old, old_p, 0..) |fp, par, j| if (fp != 0) {
+                    var i: usize = @intCast(fp & mask);
+                    while (v.slots[i] != 0) i = (i + 1) & mask;
+                    v.slots[i] = fp;
+                    v.parents[i] = par;
+                    if (old_f.len > 0 and old_f[j / 64] & (@as(u64, 1) << @intCast(j % 64)) != 0)
+                        v.fresh[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                };
+                pa.free(old_p);
+            } else {
+                for (old) |fp| if (fp != 0) {
+                    var i: usize = @intCast(fp & mask);
+                    while (v.slots[i] != 0) i = (i + 1) & mask;
+                    v.slots[i] = fp;
+                };
+            }
             pa.free(old);
-            pa.free(old_p);
             if (old_f.len > 0) pa.free(old_f);
         }
     }
@@ -4029,21 +4054,36 @@ pub fn Search(comptime S: type) type {
                 S.cactive.len == 0 and S.aactive.len == 0 and
                 (opts.fast or opts.threads <= 1 or opts.max_states == null);
             if (can_dense) {
-                const r = runMode(opts, true) catch |e| switch (e) {
-                    error.DenseOverflow => return runMode(opts, false),
+                const r = runMode(opts, true, false) catch |e| switch (e) {
+                    error.DenseOverflow => return runVisited(opts),
                     else => return e,
                 };
                 if (r.outcome == .ok or r.outcome == .bound) return r;
-                return runMode(opts, false);
+                var replay_opts = opts;
+                replay_opts.progress = false;
+                return runMode(replay_opts, false, true);
             }
-            return runMode(opts, false);
+            return runVisited(opts);
         }
 
-        fn runMode(opts: RunOpts, comptime use_dense: bool) !Result(S) {
+        fn runVisited(opts: RunOpts) !Result(S) {
+            const will_keyed = opts.threads > 1 and !opts.fast;
+            if ((comptime !S.has_live) and !will_keyed) {
+                const r = try runMode(opts, false, false);
+                if (r.outcome == .ok or r.outcome == .bound or r.trace != null or (r.outcome == .eval_error and r.err_fp == 0))
+                    return r;
+                var replay_opts = opts;
+                replay_opts.progress = false;
+                return runMode(replay_opts, false, true);
+            }
+            return runMode(opts, false, true);
+        }
+
+        fn runMode(opts: RunOpts, comptime use_dense: bool, comptime keep_parents: bool) !Result(S) {
             const threads = opts.threads;
             var res = Result(S){};
-            var visited: Visited = if (use_dense) .{ .slots = &.{}, .parents = &.{} } else try Visited.init(1 << 20);
-            defer if (use_dense) {} else {};
+            var visited: Visited = if (use_dense) .{ .slots = &.{}, .parents = &.{} } else try Visited.initOpts(1 << 20, keep_parents);
+            defer if (!use_dense and !keep_parents and res.outcome != .ok and res.outcome != .bound) visited.deinit();
             var dense: DenseVisited = if (use_dense) try DenseVisited.init(S.dense_space) else .{};
             defer if (use_dense) dense.deinit();
             const constrained = S.cactive.len > 0 or S.aactive.len > 0;
@@ -4298,6 +4338,15 @@ pub fn Search(comptime S: type) type {
                 }
             }
             if (use_dense) return res;
+            if (!keep_parents) {
+                if (res.bad_out and res.outcome == .invariant and res.bad_parent == 0) {
+                    if (pa.alloc(S.State, 1)) |one| {
+                        one[0] = res.bad_state.?;
+                        res.trace = one;
+                    } else |_| {}
+                }
+                return res;
+            }
             if (res.bad_out and res.outcome == .invariant) {
                 // outside the model: not stored; the trace is the parent's, then this state
                 if (res.bad_parent == 0) {

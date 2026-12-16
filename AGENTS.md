@@ -88,9 +88,10 @@ A `trace` turned into JSON Lines is a log that `tlz conform` accepts. Keep `acti
 of each step, and drop `action` on the first:
 
 ```sh
-tlz -json Spec.tla | tail -1 | jq -c '.trace[] | if .action then {action, state} else {state} end' > run.jsonl
-tlz conform -json -trace run.jsonl Spec.tla
+tlz -json Spec.tla | tail -1 | jq -c '.trace[] | if .action then {action, state} else {state} end' | tlz conform -json -trace - Spec.tla
 ```
+
+Pass `-trace -` to stream JSON Lines incrementally from `stdin` (or `-trace run.jsonl` to read a file); streaming mode checks each line as it arrives and exits immediately on the first non-conforming observation (`20`) or invariant violation (`12`).
 
 Turned around, an agent that writes both the spec and the code can log the code's steps in the
 same form, and use `tlz conform` to check that the code does what the spec says.

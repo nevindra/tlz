@@ -189,5 +189,68 @@ EOF
 printf 'CONSTANT Nodes = {n1, n2, n3}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/Choose.cfg"
 jcheck "auto-symmetry: soundly rejects unsafe CHOOSE on model values" 'r["status"] == "ok" and r["distinct"] == 8 and code == 0' "$T" -json -interp -auto-symmetry "$ASDIR/Choose.tla"
 
+# --- #62: BitSet domain identifier must not become undeclared across non-cfg candidates
+cat > "$ASDIR/DomBug.tla" <<'EOF'
+---- MODULE DomBug ----
+CONSTANT A, B, S
+VARIABLE x
+Init == x = A
+Next == x' = x
+Cand1 == x \in S
+Cand2 == [y \in S |-> y = x][x]
+====
+EOF
+printf 'INIT Init\nNEXT Next\nCONSTANT\n  A = A\n  B = B\n  S = {A, B}\n' > "$ASDIR/DomBug.cfg"
+jcheck "issue #62: BitSet domain across non-cfg candidates compiles cleanly" 'r["status"] == "ok" and r["distinct"] == 1 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -timeout 30 "$ASDIR/DomBug.tla"
+
+# --- #63: Lazy parent replay on safety Visited (non-dense dynamic seq state)
+cat > "$ASDIR/SeqViol.tla" <<'EOF'
+---- MODULE SeqViol ----
+EXTENDS Sequences, Integers
+VARIABLE q
+Init == q = <<>>
+Next == Len(q) < 4 /\ \E v \in {1, 2} : q' = Append(q, v)
+Inv == Len(q) < 3
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/SeqViol.cfg"
+jcheck "issue #63: lazy parent replay exact shortest invariant trace (-fast)" 'r["status"] == "invariant" and r["name"] == "Inv" and len(r["trace"]) == 4 and r["path"] == "compiled" and code == 12' "$T" -json -compiled -fast -workers 4 -timeout 30 "$ASDIR/SeqViol.tla"
+jcheck "issue #63: lazy parent replay exact shortest invariant trace (-workers 1)" 'r["status"] == "invariant" and r["name"] == "Inv" and len(r["trace"]) == 4 and r["path"] == "compiled" and code == 12' "$T" -json -compiled -workers 1 -timeout 30 "$ASDIR/SeqViol.tla"
+
+cat > "$ASDIR/SeqDead.tla" <<'EOF'
+---- MODULE SeqDead ----
+EXTENDS Sequences, Integers
+VARIABLE q
+Init == q = <<>>
+Next == Len(q) < 2 /\ q' = Append(q, Len(q) + 1)
+====
+EOF
+printf 'INIT Init\nNEXT Next\n' > "$ASDIR/SeqDead.cfg"
+jcheck "issue #63: lazy parent replay exact shortest deadlock trace (-fast)" 'r["status"] == "deadlock" and len(r["trace"]) == 3 and r["path"] == "compiled" and code == 11' "$T" -json -compiled -fast -workers 2 -timeout 30 "$ASDIR/SeqDead.tla"
+
+# --- #67: Outlined pure operators and split Next/inv functions
+cat > "$ASDIR/Outline.tla" <<'EOF'
+---- MODULE Outline ----
+EXTENDS Integers
+VARIABLE x, y
+BigCheck(a, b) ==
+  /\ a >= 0 /\ a <= 5 /\ b >= 0 /\ b <= 5
+  /\ (a + b >= 0) /\ (a * 2 + b >= 0)
+  /\ ((a = 0 \/ a = 1 \/ a = 2 \/ a = 3 \/ a = 4 \/ a = 5))
+  /\ ((b = 0 \/ b = 1 \/ b = 2 \/ b = 3 \/ b = 4 \/ b = 5))
+Init == x = 0 /\ y = 0
+A1 == BigCheck(x, y) /\ x < 3 /\ x' = x + 1 /\ y' = y
+A2 == BigCheck(x, y) /\ y < 3 /\ y' = y + 1 /\ x' = x
+A3 == BigCheck(x, y) /\ x = 3 /\ y = 3 /\ x' = 0 /\ y' = 0
+Next == A1 \/ A2 \/ A3
+Inv1 == BigCheck(x, y)
+Inv2 == BigCheck(y, x) /\ x + y <= 6
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv1\nINVARIANT Inv2\n' > "$ASDIR/Outline.cfg"
+jcheck "issue #67: outlined pure op matches interp (compiled)" 'r["status"] == "ok" and r["distinct"] == 16 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -timeout 30 "$ASDIR/Outline.tla"
+"$T" --emit-zig "$ASDIR/outzig" "$ASDIR/Outline.tla" >/dev/null 2>&1
+if grep -q "fn out_" "$ASDIR/outzig/spec.zig" && grep -q "fn inv0(" "$ASDIR/outzig/spec.zig"; then ok "issue #67: emits outlined out_ and per-invariant invN functions"; else bad "issue #67: missing outlined functions in spec.zig"; fi
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

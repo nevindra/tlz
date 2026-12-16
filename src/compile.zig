@@ -222,6 +222,114 @@ const by_name: []const u8 = "an argument";
 
 const RecFn = struct { d: *ast.Def, kt: T, caps: []const T, ops: []const usize, vt: T, name: []const u8, failed: bool = false };
 
+const OutOp = struct {
+    name: []const u8,
+    ty: T,
+    sid: ?u32 = null,
+};
+
+fn astSize(n: *const Node, cap: usize) usize {
+    if (cap == 0) return 0;
+    var sz: usize = 1;
+    switch (n.data) {
+        .unop => |x| sz += astSize(x.e, cap -| sz),
+        .prime => |e| sz += astSize(e, cap -| sz),
+        .binop => |x| {
+            sz += astSize(x.l, cap -| sz);
+            if (sz < cap) sz += astSize(x.r, cap -| sz);
+        },
+        .app => |x| for (x.args) |e| {
+            sz += astSize(e, cap -| sz);
+            if (sz >= cap) break;
+        },
+        .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
+            sz += astSize(e, cap -| sz);
+            if (sz >= cap) break;
+        },
+        .if_ => |x| {
+            sz += astSize(x.c, cap -| sz);
+            if (sz < cap) sz += astSize(x.t, cap -| sz);
+            if (sz < cap) sz += astSize(x.e, cap -| sz);
+        },
+        .case_ => |x| {
+            for (x.arms) |arm| {
+                sz += astSize(arm.cond, cap -| sz);
+                if (sz < cap) sz += astSize(arm.val, cap -| sz);
+                if (sz >= cap) break;
+            }
+            if (sz < cap) if (x.other) |o| {
+                sz += astSize(o, cap -| sz);
+            };
+        },
+        .let => |x| {
+            for (x.defs) |d| {
+                sz += astSize(d.body, cap -| sz);
+                if (sz >= cap) break;
+            }
+            if (sz < cap) sz += astSize(x.body, cap -| sz);
+        },
+        .exists, .forall => |x| {
+            for (x.binds) |b| {
+                sz += astSize(b.set, cap -| sz);
+                if (sz >= cap) break;
+            }
+            if (sz < cap) sz += astSize(x.body, cap -| sz);
+        },
+        .choose => |x| {
+            sz += astSize(x.set, cap -| sz);
+            if (sz < cap) sz += astSize(x.body, cap -| sz);
+        },
+        .set_filter => |x| {
+            sz += astSize(x.set, cap -| sz);
+            if (sz < cap) sz += astSize(x.pred, cap -| sz);
+        },
+        .set_map => |x| {
+            for (x.binds) |b| {
+                sz += astSize(b.set, cap -| sz);
+                if (sz >= cap) break;
+            }
+            if (sz < cap) sz += astSize(x.e, cap -| sz);
+        },
+        .record, .record_set => |fs| for (fs) |f| {
+            sz += astSize(f.e, cap -| sz);
+            if (sz >= cap) break;
+        },
+        .func => |x| {
+            for (x.binds) |b| {
+                sz += astSize(b.set, cap -| sz);
+                if (sz >= cap) break;
+            }
+            if (sz < cap) sz += astSize(x.body, cap -| sz);
+        },
+        .func_set => |x| {
+            sz += astSize(x.dom, cap -| sz);
+            if (sz < cap) sz += astSize(x.rng, cap -| sz);
+        },
+        .apply => |x| {
+            sz += astSize(x.f, cap -| sz);
+            for (x.args) |e| {
+                if (sz >= cap) break;
+                sz += astSize(e, cap -| sz);
+            }
+        },
+        .dot => |x| sz += astSize(x.e, cap -| sz),
+        .except => |x| {
+            sz += astSize(x.f, cap -| sz);
+            for (x.updates) |u| {
+                if (sz >= cap) break;
+                sz += astSize(u.val, cap -| sz);
+            }
+        },
+        else => {},
+    }
+    return @min(sz, cap);
+}
+
+fn isEmptyPath(p: *const Path) bool {
+    for (p.nx) |slot| if (slot != null) return false;
+    return true;
+}
+
 // --------------------------------------------------------------- compiler
 
 pub const Compiler = struct {
@@ -274,6 +382,8 @@ pub const Compiler = struct {
     /// every definition that may be an invariant (a state predicate), so one
     /// binary serves every cfg of the spec; the cfg picks them at run time
     cands: std.ArrayList(Cand) = .empty,
+    /// outlined non-recursive pure operators emitted in the final pass
+    out_ops: std.StringHashMapUnmanaged(OutOp) = .empty,
     /// the cfg's ACTION_CONSTRAINTs, compiled as predicates over (s, t)
     acands: std.ArrayList(Cand) = .empty,
     cur_cand: ?usize = null,
@@ -387,7 +497,7 @@ pub const Compiler = struct {
                     if (!V.eql(a, b)) break false;
                 } else true;
                 if (same) {
-                    if (const_idx != null and d.const_idx == null) d.const_idx = const_idx;
+                    if (const_idx != null and d.const_idx == null and !c.final) d.const_idx = const_idx;
                     return @intCast(i);
                 }
             }
@@ -1445,6 +1555,16 @@ pub const Compiler = struct {
             if (args.len != 0) return c.fail(n.line, "function definition with parameters", .{});
             return c.buildFunc(n, bs, d.body, cenv, path, expect);
         }
+        // Final-pass monomorphic outlining of large pure operators so repeated calls
+        // don't bloat spec.zig / LLVM compile time.
+        if (c.final and cenv == null and !c.primed and !c.init_mode and !c.in_setup and c.at == null and c.enabled_lbl == null and
+            d.name.ptr != by_name.ptr and !d.higherOrder() and (expect == null or known(expect.?)) and astSize(d.body, 20) >= 20)
+        {
+            var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+            if (statePred(d.body, &seen, c.a)) {
+                if (try c.tryOutlineOp(d, args, env, path, expect)) |res| return res;
+            }
+        }
         if (args.len == 0) {
             try c.inlining.append(c.a, d);
             defer _ = c.inlining.pop();
@@ -1458,6 +1578,66 @@ pub const Compiler = struct {
         const body = try c.expr(d.body, e, path, expect);
         const lbl = try c.fresh("b");
         return c.typed(try c.pr("({s}: {{ {s}break :{s} {s}; }})", .{ lbl, decls.items, lbl, body.code }), body.ty);
+    }
+
+    fn tryOutlineOp(c: *Compiler, d: *ast.Def, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!?Ex {
+        // Check if all arguments can be passed as plain typed Zig values (no lambdas/op params/sid-dependent literals).
+        for (args, 0..) |arg, i| {
+            if (d.opParam(i) or arg.data == .lambda) return null;
+            if (arg.data == .ident and arg.data.ident.ref == .local) {
+                const f = lookup(env, arg.data.ident.ref.local);
+                if (f.b == .op and f.b.op.d.name.ptr == by_name.ptr) return null;
+            }
+        }
+        const evaled = try c.a.alloc(Ex, args.len);
+        const zts = try c.a.alloc([]const u8, args.len);
+        var key_buf: std.ArrayList(u8) = .empty;
+        try key_buf.print(c.a, "{x}:", .{@intFromPtr(d)});
+        for (args, 0..) |arg, i| {
+            const x = try c.expr(arg, env, path, null);
+            if (!known(x.ty) or x.sid != null or x.dom != null) return null;
+            evaled[i] = x;
+            zts[i] = try c.zt(x.ty);
+            if (i > 0) try key_buf.append(c.a, ',');
+            try key_buf.appendSlice(c.a, zts[i]);
+        }
+        try key_buf.append(c.a, '|');
+        if (expect) |e| try key_buf.appendSlice(c.a, try c.zt(e)) else try key_buf.append(c.a, '_');
+        const key = key_buf.items;
+
+        const out_op = if (c.out_ops.get(key)) |existing|
+            existing
+        else blk: {
+            var benv: Env = null;
+            var params: std.ArrayList(u8) = .empty;
+            var touches: std.ArrayList(u8) = .empty;
+            for (evaled, zts, 0..) |x, tz, i| {
+                const pnm = try c.pr("q{d}", .{i});
+                benv = try c.push(benv, .{ .val = .{ .code = pnm, .ty = x.ty } });
+                try params.print(c.a, ", {s}: {s}", .{ pnm, tz });
+                try touches.print(c.a, "rt.touch({s}); ", .{pnm});
+            }
+            try c.inlining.append(c.a, d);
+            defer _ = c.inlining.pop();
+            const body = try c.expr(d.body, benv, null, expect);
+            if (c.restart or !known(body.ty)) {
+                // Fall back to inline expression without caching
+                if (args.len == 0) return body;
+                var decls: std.ArrayList(u8) = .empty;
+                for (evaled, 0..) |x, i| try decls.print(c.a, "const q{d} = {s}; rt.touch(q{d}); ", .{ i, x.code, i });
+                const lbl = try c.fresh("b");
+                return try c.typed(try c.pr("({s}: {{ {s}break :{s} {s}; }})", .{ lbl, decls.items, lbl, body.code }), body.ty);
+            }
+            const fn_name = try c.fresh("out");
+            const noinl: []const u8 = if (body.code.len > 1500) "noinline " else "";
+            try c.fn_decls.print(c.a, "{s}fn {s}(c: *rt.Ctx, s: *const State{s}) anyerror!{s} {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    {s}\n    return {s};\n}}\n\n", .{ noinl, fn_name, params.items, try c.zt(body.ty), touches.items, body.code });
+            const entry = OutOp{ .name = fn_name, .ty = body.ty, .sid = body.sid };
+            try c.out_ops.put(c.a, key, entry);
+            break :blk entry;
+        };
+        var call_args: std.ArrayList(u8) = .empty;
+        for (evaled) |x| try call_args.print(c.a, ", {s}", .{x.code});
+        return Ex{ .code = try c.pr("(try {s}(c, s{s}))", .{ out_op.name, call_args.items }), .ty = out_op.ty, .sid = out_op.sid };
     }
 
     /// What parameter i of d is bound to for the argument arg, as the
@@ -1850,7 +2030,8 @@ pub const Compiler = struct {
         if (n.line != 0) c.line = n.line;
         if (n.kval) |kp| if (c.no_hoist != n) {
             const kv = @as(*const Value, @ptrCast(@alignCast(kp))).*;
-            if (allowsBitSet(expect)) if (try c.registerDom(kv, null)) |dom_id| {
+            const ci: ?u32 = if (n.data == .ident and n.data.ident.ref == .constant) n.data.ident.ref.constant else null;
+            if (allowsBitSet(expect)) if (try c.registerDom(kv, ci)) |dom_id| {
                 const bt = try c.mk(.{ .bitset = dom_id });
                 return .{ .code = if (c.final) try c.pr("{s}.full()", .{try c.zt(bt)}) else "", .ty = bt };
             };
@@ -3725,10 +3906,19 @@ pub const Compiler = struct {
                 const saved = c.lab_branch;
                 if (c.lab_on) c.lab_branch = true;
                 defer c.lab_branch = saved;
+                const split_top = c.final and !c.init_mode and c.in_fair == 0 and c.enabled_lbl == null and rest == null and env == null and xs.len > 1 and isEmptyPath(path);
                 var s: std.ArrayList(u8) = .empty;
                 for (xs) |x| {
                     var p2 = try c.copyPath(path);
-                    try s.print(c.a, "{{ {s}}} ", .{try c.act(x, env, rest, &p2)});
+                    const sub = try c.act(x, env, rest, &p2);
+                    if (split_top and sub.len > 512) {
+                        const fn_name = try c.fresh("act");
+                        const noinl: []const u8 = if (sub.len > 1500) "noinline " else "";
+                        try c.fn_decls.print(c.a, "{s}fn {s}(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    {s}\n}}\n\n", .{ noinl, fn_name, sub });
+                        try s.print(c.a, "try {s}(c, s, w); ", .{fn_name});
+                    } else {
+                        try s.print(c.a, "{{ {s}}} ", .{sub});
+                    }
                 }
                 return s.items;
             },
@@ -3977,6 +4167,7 @@ pub const Compiler = struct {
         c.recfns.clearRetainingCapacity();
         c.round += 1;
         c.fn_decls.clearRetainingCapacity();
+        c.out_ops.clearRetainingCapacity();
         c.init_mode = true;
         var p0 = try c.freshPath();
         const init = try c.act(c.p.init, null, null, &p0);
@@ -4935,10 +5126,15 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.appendSlice(a, "pub const inv_names = [_][]const u8{ ");
     for (c.cands.items) |cd| try out.print(a, "{s}, ", .{try quoted(a, cd.name)});
     try out.appendSlice(a, "};\npub var active: []const u32 = &.{};\n\n");
-    try out.appendSlice(a, "fn holds(c: *rt.Ctx, s: *const State, i: u32) anyerror!bool {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    switch (i) {\n");
     for (c.cands.items, parts.invs, 0..) |cd, code, i| {
         if (cd.excluded) continue;
-        try out.print(a, "        {d} => return {s},\n", .{ i, code });
+        const noinl: []const u8 = if (code.len > 1500) "noinline " else "";
+        try out.print(a, "{s}fn inv{d}(c: *rt.Ctx, s: *const State) anyerror!bool {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    return {s};\n}}\n\n", .{ noinl, i, code });
+    }
+    try out.appendSlice(a, "fn holds(c: *rt.Ctx, s: *const State, i: u32) anyerror!bool {\n    rt.touch(c);\n    rt.touch(s);\n    switch (i) {\n");
+    for (c.cands.items, 0..) |cd, i| {
+        if (cd.excluded) continue;
+        try out.print(a, "        {d} => return inv{d}(c, s),\n", .{ i, i });
     }
     try out.appendSlice(a, "        else => return error.NotAnInvariant,\n    }\n}\n\n");
     try out.appendSlice(a, "pub fn invariant(c: *rt.Ctx, s: *const State) anyerror!?[]const u8 {\n    rt.touch(c);\n    rt.touch(s);\n    for (active) |i| if (!try holds(c, s, i)) return inv_names[i];\n");
@@ -4952,8 +5148,12 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     // CONSTRAINT (state predicates among the candidates) and ACTION_CONSTRAINT (over s and t = s')
     try out.appendSlice(a, "pub var cactive: []const u32 = &.{};\npub var aactive: []const u32 = &.{};\n\n");
     try out.appendSlice(a, "pub fn constraintOk(c: *rt.Ctx, s: *const State) anyerror!bool {\n    for (cactive) |i| if (!try holds(c, s, i)) return false;\n    return true;\n}\n\n");
-    try out.appendSlice(a, "fn aholds(c: *rt.Ctx, s: *const State, t: *const State, i: u32) anyerror!bool {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n    switch (i) {\n");
-    for (parts.acs, 0..) |code, i| try out.print(a, "        {d} => return {s},\n", .{ i, code });
+    for (parts.acs, 0..) |code, i| {
+        const noinl: []const u8 = if (code.len > 1500) "noinline " else "";
+        try out.print(a, "{s}fn ainv{d}(c: *rt.Ctx, s: *const State, t: *const State) anyerror!bool {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n    return {s};\n}}\n\n", .{ noinl, i, code });
+    }
+    try out.appendSlice(a, "fn aholds(c: *rt.Ctx, s: *const State, t: *const State, i: u32) anyerror!bool {\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n    switch (i) {\n");
+    for (parts.acs, 0..) |_, i| try out.print(a, "        {d} => return ainv{d}(c, s, t),\n", .{ i, i });
     try out.appendSlice(a, "        else => return error.NotAnActionConstraint,\n    }\n}\n\n");
     try out.appendSlice(a, "pub fn actionOk(c: *rt.Ctx, s: *const State, t: *const State) anyerror!bool {\n    for (aactive) |i| if (!try aholds(c, s, t, i)) return false;\n    return true;\n}\n\n");
     // VIEW (its value's hash) and SYMMETRY (the group's permutations, from the cfg)
