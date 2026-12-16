@@ -1002,7 +1002,7 @@ const Worker = struct {
 
     fn expandAll(w: *Worker) void {
         const sh = w.sh;
-        const chunk = 256;
+        const chunk: usize = @max(1, @min(256, sh.frontier.len / (sh.opts.threads * 8) + 1));
         while (!sh.stop.load(.acquire)) {
             const start = sh.cursor.fetchAdd(chunk, .monotonic);
             if (start >= sh.frontier.len) break;
@@ -1035,6 +1035,11 @@ const Worker = struct {
     /// first when it is half full.
     fn insert(w: *Worker, fp: u64) !Visited.Found {
         const sh = w.sh;
+        if (!sh.keyed) {
+            const v = sh.visited;
+            if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+            return if (v.insert(fp, w.cur_fp)) .new else .old;
+        }
         while (true) {
             // through the gate: no grower may move the table while we probe it
             w.in_insert.store(true, .seq_cst);
@@ -1046,8 +1051,7 @@ const Worker = struct {
             const v = sh.visited;
             if (v.count.load(.monotonic) * 2 < v.slots.len) {
                 defer w.in_insert.store(false, .release);
-                if (sh.keyed) return v.insertKeyed(fp, w.emitKey());
-                return if (v.insert(fp, w.cur_fp)) .new else .old;
+                return v.insertKeyed(fp, w.emitKey());
             }
             w.in_insert.store(false, .seq_cst);
             try w.grow();
@@ -1141,7 +1145,6 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     // look for a violation among the states expanded so far (see liveCheck).
     var next_live_check: usize = 20000;
     var last_frontier: usize = 0;
-    var last_generated: usize = 0;
     while (true) {
         // Collect the states the last step produced.
         for (prev_bufs.items) |*b| b.deinit(pa);
@@ -1196,10 +1199,13 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         }
 
         const t_res0 = nowNs(opts.io);
-        // room for what the level may add, from the successors per state of
+        // room for what the level may add, from the distinct expansion ratio of
         // the last one (when it adds more, the workers pause while it grows)
-        const per_state: usize = if (last_frontier > 0) @min(16, last_generated / last_frontier + 1) else 2;
-        try visited.reserve(frontier.items.len * per_state);
+        const est: usize = if (last_frontier > 0)
+            @min(frontier.items.len *| 4, @max(frontier.items.len, (frontier.items.len *| frontier.items.len) / last_frontier))
+        else
+            frontier.items.len *| 2;
+        try visited.reserve(est);
         const t_res1 = nowNs(opts.io);
         var fbytes: usize = 0;
         for (prev_bufs.items) |b| fbytes += b.items.len;
@@ -1215,6 +1221,8 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             pa.free(sh.gen_at);
             sh.level_fps = try pa.alloc(u64, frontier.items.len);
             sh.gen_at = try pa.alloc(u32, frontier.items.len);
+            @memset(sh.level_fps, 0);
+            @memset(sh.gen_at, 0);
         }
         for (workers) |*w| w.expanded = 0;
         if (opts.threads == 1) {
@@ -1226,7 +1234,6 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             for (ts) |t| t.join();
         }
         last_frontier = frontier.items.len;
-        last_generated = res.generated - gen_before;
         const won = settle(workers, &res);
         for (workers) |*w| if (w.err) |e| {
             if (res.outcome == .ok or e == error.NeedVarHashes) return e;

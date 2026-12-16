@@ -15,7 +15,26 @@ pub const version = "0.3.0";
 pub const schema = 2;
 
 pub const Str = enum(u32) { _ };
-pub const Model = enum(u32) { _ };
+
+/// High bit of a `Str` value marks a model value (disjoint from string IDs).
+pub const model_bit: u32 = 1 << 31;
+
+pub inline fn isModel(s: Str) bool {
+    return (@intFromEnum(s) & model_bit) != 0;
+}
+
+pub inline fn strId(s: Str) u32 {
+    return @intFromEnum(s) & ~model_bit;
+}
+
+/// Packs `(id, is_model)` with the model bit in LSB so small IDs encode in 1 byte.
+pub inline fn encodeAtom(raw: u32) u64 {
+    return (@as(u64, raw & ~model_bit) << 1) | (raw >> 31);
+}
+
+pub inline fn decodeAtom(v: u64) u32 {
+    return @as(u32, @intCast(v >> 1)) | (@as(u32, @intCast(v & 1)) << 31);
+}
 
 pub fn Fn(comptime K: type, comptime V: type) type {
     return struct {
@@ -24,9 +43,6 @@ pub fn Fn(comptime K: type, comptime V: type) type {
         pub const is_fn = true;
     };
 }
-
-/// is_model[id]: name id is a model value (printed bare, not quoted)
-pub var is_model: []const bool = &.{};
 
 /// Marks a generated local as used (Zig rejects unused locals).
 pub inline fn touch(_: anytype) void {}
@@ -122,10 +138,10 @@ pub fn zero(comptime T: type) T {
 }
 
 /// Field i of a record is there: always, except in a variant (a struct with
-/// the mask `__has` first, whose bit i-1 is field i).
+/// the mask `$has` first, whose bit i-1 is field i).
 inline fn present(comptime T: type, v: T, comptime i: usize) bool {
-    if (comptime !@hasField(T, "__has")) return true;
-    return v.__has & (@as(i64, 1) << @intCast(i - 1)) != 0;
+    if (comptime !@hasField(T, "$has")) return true;
+    return v.@"$has" & (@as(i64, 1) << @intCast(i - 1)) != 0;
 }
 
 fn lessThan(comptime T: type) fn (void, T, T) bool {
@@ -188,7 +204,7 @@ pub fn encodedLen(comptime T: type, v: T) usize {
     switch (@typeInfo(T)) {
         .bool => return 1,
         .int => return varLen(zig(v)),
-        .@"enum" => return varLen(@intFromEnum(v)),
+        .@"enum" => return varLen(encodeAtom(@intFromEnum(v))),
         .pointer => |p| {
             var n = varLen(v.len);
             for (v) |e| n += encodedLen(p.child, e);
@@ -207,7 +223,7 @@ pub fn write(comptime T: type, out: *std.ArrayList(u8), v: T) void {
     switch (@typeInfo(T)) {
         .bool => out.appendAssumeCapacity(@intFromBool(v)),
         .int => putVar(out, zig(v)),
-        .@"enum" => putVar(out, @intFromEnum(v)),
+        .@"enum" => putVar(out, encodeAtom(@intFromEnum(v))),
         .pointer => |p| {
             putVar(out, v.len);
             for (v) |e| write(p.child, out, e);
@@ -245,7 +261,7 @@ pub const Reader = struct {
                 const z = r.getVar();
                 return @bitCast((z >> 1) ^ (0 -% (z & 1)));
             },
-            .@"enum" => return @enumFromInt(@as(u32, @intCast(r.getVar()))),
+            .@"enum" => return @enumFromInt(decodeAtom(r.getVar())),
             .pointer => |p| {
                 const n = r.getVar();
                 const xs = try a.alloc(p.child, n);
@@ -363,16 +379,47 @@ pub fn cap(comptime T: type, a: std.mem.Allocator, x: []const T, y: []const T) !
     return out[0..k];
 }
 
-pub fn subseteq(comptime T: type, x: []const T, y: []const T) bool {
-    if (x.len > y.len) return false;
-    for (x) |v| if (!member(T, y, v)) return false;
-    return true;
+pub inline fn add(c: *Ctx, line: u32, a: i64, b: i64) error{EvalFailed}!i64 {
+    const r = @addWithOverflow(a, b);
+    if (r[1] != 0) return c.fail(line, "integer overflow in +");
+    return r[0];
+}
+
+pub inline fn sub(c: *Ctx, line: u32, a: i64, b: i64) error{EvalFailed}!i64 {
+    const r = @subWithOverflow(a, b);
+    if (r[1] != 0) return c.fail(line, "integer overflow in -");
+    return r[0];
+}
+
+pub inline fn mul(c: *Ctx, line: u32, a: i64, b: i64) error{EvalFailed}!i64 {
+    const r = @mulWithOverflow(a, b);
+    if (r[1] != 0) return c.fail(line, "integer overflow in *");
+    return r[0];
+}
+
+pub inline fn neg(c: *Ctx, line: u32, a: i64) error{EvalFailed}!i64 {
+    const r = @subWithOverflow(@as(i64, 0), a);
+    if (r[1] != 0) return c.fail(line, "integer overflow in unary -");
+    return r[0];
+}
+
+pub inline fn divFloor(c: *Ctx, line: u32, a: i64, b: i64) error{EvalFailed}!i64 {
+    if (b == 0) return c.fail(line, "division by zero");
+    if (a == std.math.minInt(i64) and b == -1) return c.fail(line, "integer overflow in \\div");
+    return @divFloor(a, b);
+}
+
+pub inline fn modPos(c: *Ctx, line: u32, a: i64, b: i64) error{EvalFailed}!i64 {
+    if (b <= 0) return c.fail(line, "modulus must be positive");
+    return @mod(a, b);
 }
 
 pub fn range(a: std.mem.Allocator, lo: i64, hi: i64) ![]const i64 {
     if (hi < lo) return &.{};
-    const xs = try a.alloc(i64, @intCast(hi - lo + 1));
-    for (xs, 0..) |*x, i| x.* = lo + @as(i64, @intCast(i));
+    const span: i128 = @as(i128, hi) - @as(i128, lo) + 1;
+    if (span > std.math.maxInt(usize)) return error.OutOfMemory;
+    const xs = try a.alloc(i64, @intCast(span));
+    for (xs, 0..) |*x, i| x.* = @intCast(@as(i128, lo) + @as(i128, i));
     return xs;
 }
 
@@ -454,9 +501,17 @@ pub fn append(comptime T: type, a: std.mem.Allocator, s: []const T, x: T) ![]con
 
 // ---------------------------------------------------------------- printing
 
-fn isModel(s: Str) bool {
-    const i = @intFromEnum(s);
-    return i < is_model.len and is_model[i];
+fn writeTlaStr(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    for (s) |ch| switch (ch) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\t' => try w.writeAll("\\t"),
+        '\r' => try w.writeAll("\\r"),
+        else => try w.writeByte(ch),
+    };
+    try w.writeByte('"');
 }
 
 /// A function whose keys are all strings is printed as a record, as TLC does.
@@ -470,7 +525,7 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
     switch (@typeInfo(T)) {
         .bool => try w.writeAll(if (v) "TRUE" else "FALSE"),
         .int => try w.print("{d}", .{v}),
-        .@"enum" => if (T == Str and !isModel(v)) try w.print("\"{s}\"", .{names[@intFromEnum(v)]}) else try w.writeAll(names[@intFromEnum(v)]),
+        .@"enum" => if (T == Str and !isModel(v)) try writeTlaStr(w, names[strId(v)]) else try w.writeAll(names[strId(v)]),
         .pointer => |p| {
             try w.writeAll("{");
             for (v, 0..) |e, i| {
@@ -508,7 +563,7 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                     try w.writeAll("[");
                     for (v.keys, v.vals, 0..) |k, x, i| {
                         if (i > 0) try w.writeAll(", ");
-                        try w.print("{s} |-> ", .{names[@intFromEnum(k)]});
+                        try w.print("{s} |-> ", .{names[strId(k)]});
                         try print(@typeInfo(@TypeOf(v.vals)).pointer.child, x, names, w);
                     }
                     return w.writeAll("]");
@@ -532,7 +587,7 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                 try w.writeAll("[");
                 var first = true;
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
-                    if (comptime std.mem.eql(u8, f, "__has")) continue;
+                    if (comptime std.mem.eql(u8, f, "$has")) continue;
                     if (!present(T, v, i)) continue;
                     if (!first) try w.writeAll(", ");
                     first = false;
@@ -586,8 +641,9 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
     if (comptime !hasIds(T)) return v;
     switch (@typeInfo(T)) {
         .@"enum" => {
-            const m = @intFromEnum(v);
-            return @enumFromInt(if (m < p.len) p[m] else m);
+            if (!isModel(v)) return v;
+            const m = strId(v);
+            return @enumFromInt((if (m < p.len) p[m] else m) | model_bit);
         },
         .pointer => |pt| {
             const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -621,7 +677,7 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
             var out = v;
             comptime var off: usize = 1;
             inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
-                if (comptime std.mem.eql(u8, f, "__has")) continue;
+                if (comptime std.mem.eql(u8, f, "$has")) continue;
                 const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
                 off += fsh.len;
                 if (present(T, v, i)) @field(out, f) = try permute(FT, fsh, a, @field(v, f), p);
@@ -691,7 +747,7 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
                     try w.writeAll("[");
                     for (v.keys, v.vals, 0..) |k, x, i| {
                         if (i > 0) try w.writeAll(", ");
-                        try w.print("{s} |-> ", .{names[@intFromEnum(k)]});
+                        try w.print("{s} |-> ", .{names[strId(k)]});
                         try printS(VT, vsh, x, names, w);
                     }
                     return w.writeAll("]");
@@ -710,7 +766,7 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
             comptime var off: usize = 1;
             var first = true;
             inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
-                if (comptime std.mem.eql(u8, f, "__has")) continue;
+                if (comptime std.mem.eql(u8, f, "$has")) continue;
                 const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
                 off += fsh.len;
                 if (present(T, v, i)) {
@@ -739,7 +795,7 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
     switch (@typeInfo(T)) {
         .bool => try w.writeAll(if (v) "true" else "false"),
         .int => try w.print("{d}", .{v}),
-        .@"enum" => try jsonStr(w, names[@intFromEnum(v)]),
+        .@"enum" => try jsonStr(w, names[strId(v)]),
         .pointer => |p| {
             try w.writeByte('[');
             for (v, 0..) |e, i| {
@@ -772,7 +828,7 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                     if (i > 0) try w.writeByte(',');
                     switch (@typeInfo(KT)) {
                         .int => try w.print("\"{d}\"", .{k}),
-                        .@"enum" => try jsonStr(w, names[@intFromEnum(k)]),
+                        .@"enum" => try jsonStr(w, names[strId(k)]),
                         else => {
                             var buf: [256]u8 = undefined;
                             var fw = std.Io.Writer.fixed(&buf);
@@ -795,7 +851,7 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                 try w.writeByte('{');
                 var first = true;
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
-                    if (comptime std.mem.eql(u8, f, "__has")) continue;
+                    if (comptime std.mem.eql(u8, f, "$has")) continue;
                     if (present(T, v, i)) {
                         if (!first) try w.writeByte(',');
                         first = false;
@@ -1022,6 +1078,7 @@ pub const Visited = struct {
         const s = try std.heap.page_allocator.alloc(u64, n);
         const p = try std.heap.page_allocator.alloc(u64, n);
         @memset(s, 0);
+        @memset(p, 0);
         return .{ .slots = s, .parents = p };
     }
 
@@ -1238,6 +1295,9 @@ pub fn Search(comptime S: type) type {
             next: std.ArrayList([]const u8) = .empty,
             lists: [][]const KeyedState = &.{},
             next_len: std.atomic.Value(usize) = .init(0),
+            /// set while one worker grows `visited` mid-level
+            growing: std.atomic.Value(bool) = .init(false),
+            workers: []Worker = &.{},
 
             /// An error with key `key` was found in the level.
             fn lowerFail(sh: *Shared, key: u64) void {
@@ -1327,6 +1387,8 @@ pub fn Search(comptime S: type) type {
             sorted: std.ArrayList(KeyedState) = .empty,
             /// this worker's share of the table in fixLevel
             part: usize = 0,
+            /// held while probing `visited` so a mid-level grow waits for us
+            in_insert: std.atomic.Value(bool) align(64) = .init(false),
 
             /// The key of the successor just generated.
             inline fn emitKey(w: *const Worker) u64 {
@@ -1335,13 +1397,42 @@ pub fn Search(comptime S: type) type {
 
             /// TRUE if the state is to be kept: it is new, or (see out_keys)
             /// found with a smaller key than the one with its fingerprint.
-            inline fn insertFp(w: *Worker, fp: u64) bool {
-                if (w.sh.keyed) return switch (w.sh.visited.insertKeyed(fp, w.emitKey())) {
-                    .old => false,
-                    .new => true,
-                    .lowered => reduced(),
-                };
-                return w.sh.visited.insert(fp, w.cur_fp);
+            /// Grows `visited` safely if it is half full (including during Init).
+            fn insertFp(w: *Worker, fp: u64) !bool {
+                const sh = w.sh;
+                if (!sh.keyed) {
+                    const v = sh.visited;
+                    if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+                    return v.insert(fp, w.cur_fp);
+                }
+                while (true) {
+                    w.in_insert.store(true, .seq_cst);
+                    if (sh.growing.load(.seq_cst)) {
+                        w.in_insert.store(false, .seq_cst);
+                        while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
+                        continue;
+                    }
+                    const v = sh.visited;
+                    if (v.count.load(.monotonic) * 2 < v.slots.len) {
+                        defer w.in_insert.store(false, .release);
+                        return switch (v.insertKeyed(fp, w.emitKey())) {
+                            .old => false,
+                            .new => true,
+                            .lowered => reduced(),
+                        };
+                    }
+                    w.in_insert.store(false, .seq_cst);
+                    try w.grow();
+                }
+            }
+
+            fn grow(w: *Worker) !void {
+                const sh = w.sh;
+                if (sh.growing.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return;
+                defer sh.growing.store(false, .seq_cst);
+                for (sh.workers) |*o| while (o.in_insert.load(.seq_cst)) std.atomic.spinLoopHint();
+                const v = sh.visited;
+                if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
             }
 
             /// How many states this worker stored in the level just done.
@@ -1381,11 +1472,11 @@ pub fn Search(comptime S: type) type {
 
             /// The fingerprint of a successor (or initial state); `same` has
             /// bit i set when field i is the current state's, so its hash is reused.
-            inline fn fpOf(w: *Worker, st: *const S.State, comptime same: u64) !u64 {
+            inline fn fpOf(w: *Worker, st: *const S.State, comptime same: comptime_int) !u64 {
                 if (reduced()) return reducedFp(w.ctx, st);
                 var fp: u64 = fp_seed;
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
-                    const h = if ((same >> i) & 1 != 0) w.cur_h[i] else hash(FT, var_seed, @field(st.*, f));
+                    const h = if (((same >> i) & 1) != 0) w.cur_h[i] else hash(FT, var_seed, @field(st.*, f));
                     fp = mix(fp, h);
                 }
                 return fp;
@@ -1393,7 +1484,7 @@ pub fn Search(comptime S: type) type {
 
             /// A successor (or initial state); `same` has bit i set when
             /// field i is the current state's, so its hash is reused.
-            pub fn emit(w: *Worker, st: S.State, comptime same: u64, comptime label: u32) !void {
+            pub fn emit(w: *Worker, st: S.State, comptime same: comptime_int, comptime label: u32) !void {
                 if (w.mode != 0) return w.specialEmit(st, same, label);
                 w.generated += 1;
                 w.successors += 1;
@@ -1406,7 +1497,7 @@ pub fn Search(comptime S: type) type {
                     return;
                 }
                 if (comptime S.has_graph) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
-                if (!w.insertFp(fp)) return;
+                if (!try w.insertFp(fp)) return;
                 if (try w.violates(&st, fp)) return;
                 try w.keep(&st, fp);
             }
@@ -1434,7 +1525,7 @@ pub fn Search(comptime S: type) type {
                 }
             }
 
-            fn specialEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
+            fn specialEmit(w: *Worker, st: S.State, comptime same: comptime_int, label: u32) !void {
                 if (w.mode == 1) return w.replayEmit(st, same, label);
                 if (comptime S.has_graph) return w.fairEmit(st, same);
                 unreachable;
@@ -1442,7 +1533,7 @@ pub fn Search(comptime S: type) type {
 
             /// One successor of fairness action `fair_k` from the current state:
             /// a <<A>>_v step makes A enabled and marks its edge.
-            fn fairEmit(w: *Worker, st: S.State, comptime same: u64) !void {
+            fn fairEmit(w: *Worker, st: S.State, comptime same: comptime_int) !void {
                 const fp = normFp(try w.fpOf(&st, same));
                 const k = w.fair_k;
                 if (S.fair_all.len > 0 and S.fair_all[k]) {
@@ -1492,7 +1583,7 @@ pub fn Search(comptime S: type) type {
                 try w.rec.add(w.cur_fp, w.fair_enabled, w.pbits, w.succ.items, w.masks.items);
             }
 
-            fn replayEmit(w: *Worker, st: S.State, comptime same: u64, label: u32) !void {
+            fn replayEmit(w: *Worker, st: S.State, comptime same: comptime_int, label: u32) !void {
                 if (w.replay_found != null) return;
                 if (normFp(try w.fpOf(&st, same)) != w.replay_target) return;
                 var buf: std.ArrayList(u8) = .empty;
@@ -1646,7 +1737,7 @@ pub fn Search(comptime S: type) type {
 
             fn expandAll(w: *Worker) void {
                 const sh = w.sh;
-                const chunk = 256;
+                const chunk: usize = @max(1, @min(256, sh.frontier.len / (sh.threads * 8) + 1));
                 while (!sh.stop.load(.acquire)) {
                     const start = sh.cursor.fetchAdd(chunk, .monotonic);
                     if (start >= sh.frontier.len) break;
@@ -1820,6 +1911,7 @@ pub fn Search(comptime S: type) type {
             var last_progress: f64 = 0;
             var sh = Shared{ .visited = &visited, .result = &res, .constrained = S.cactive.len > 0 or S.aactive.len > 0, .opts = opts };
             const workers = try pa.alloc(Worker, threads);
+            sh.workers = workers;
             const npw: usize = if (S.has_live) (S.npreds + 63) / 64 else 0;
             for (workers) |*w| w.* = .{ .sh = &sh, .arena = .init(pa), .pbits = try pa.alloc(u64, npw) };
 
@@ -1860,6 +1952,7 @@ pub fn Search(comptime S: type) type {
             // Early liveness: when the stored states have doubled since the last
             // time, look for a violation among the states expanded so far.
             var next_live_check: usize = 20000;
+            var last_frontier: usize = 0;
             while (true) {
                 for (prev.items) |*b| b.deinit(pa);
                 prev.clearRetainingCapacity();
@@ -1906,7 +1999,12 @@ pub fn Search(comptime S: type) type {
                     res.queue_left = frontier.items.len;
                     break;
                 }
-                try visited.reserve(frontier.items.len * 16);
+                const est: usize = if (last_frontier > 0)
+                    @min(frontier.items.len *| 4, @max(frontier.items.len, (frontier.items.len *| frontier.items.len) / last_frontier))
+                else
+                    frontier.items.len *| 2;
+                try visited.reserve(est);
+                last_frontier = frontier.items.len;
                 sh.frontier = frontier.items;
                 sh.cursor.store(0, .monotonic);
                 sh.fail_key.store(Key.none, .monotonic);
@@ -1917,6 +2015,8 @@ pub fn Search(comptime S: type) type {
                     pa.free(sh.gen_at);
                     sh.level_fps = try pa.alloc(u64, frontier.items.len);
                     sh.gen_at = try pa.alloc(u32, frontier.items.len);
+                    @memset(sh.level_fps, 0);
+                    @memset(sh.gen_at, 0);
                 }
                 for (workers) |*w| w.expanded = 0;
                 if (threads == 1) {
@@ -2200,10 +2300,6 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
         rd.i += n;
     }
     S.names = names;
-    const flags = try a.alloc(bool, names.len);
-    @memset(flags, false);
-    for (0..rd.getVar()) |_| flags[rd.getVar()] = true;
-    is_model = flags;
     try S.loadConsts(&rd, a);
     S.check_deadlock = rd.b[rd.i] != 0 and !no_deadlock;
     rd.i += 1;
