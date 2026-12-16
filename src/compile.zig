@@ -344,10 +344,20 @@ pub const Compiler = struct {
             if (!ok) return null;
         }
         // Under SYMMETRY, only specialize domains closed under all symmetry permutations.
-        if (c.p.sym.len > 0 and elem == t_str) {
+        if (!c.p.sym.isEmpty() and elem == t_str) {
+            for (c.p.sym.orbits) |orb| {
+                var hits: usize = 0;
+                for (orb) |m| {
+                    for (xs) |y| if (y == .model and y.model == m) {
+                        hits += 1;
+                        break;
+                    };
+                }
+                if (hits != 0 and hits != orb.len) return null;
+            }
             for (xs) |x| if (x == .model) {
                 const m = x.model;
-                for (c.p.sym) |perm| {
+                for (c.p.sym.maps) |perm| {
                     const img: u32 = if (m < perm.len) perm[m] else m;
                     const found = for (xs) |y| {
                         if (y == .model and y.model == img) break true;
@@ -4056,9 +4066,14 @@ pub fn constsBlob(c: *Compiler, check_deadlock: bool) Err![]const u8 {
     }
     try putVar(&out, c.a, c.acands.items.len);
     for (0..c.acands.items.len) |i| try putVar(&out, c.a, i);
-    // SYMMETRY: the group's permutations of model values, as tables
-    try putVar(&out, c.a, c.p.sym.len);
-    for (c.p.sym) |m| {
+    // SYMMETRY: product-of-symmetric-groups orbits, plus fallback permutation tables
+    try putVar(&out, c.a, c.p.sym.orbits.len);
+    for (c.p.sym.orbits) |orb| {
+        try putVar(&out, c.a, orb.len);
+        for (orb) |x| try putVar(&out, c.a, x);
+    }
+    try putVar(&out, c.a, c.p.sym.maps.len);
+    for (c.p.sym.maps) |m| {
         try putVar(&out, c.a, m.len);
         for (m) |x| try putVar(&out, c.a, x);
     }
@@ -4250,9 +4265,9 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
         var vsh: std.ArrayList(u8) = .empty;
         try c.shape(&vsh, v.ty);
         const vt = try c.zt(v.ty);
-        try out.print(a, "    const vv = {s};\n    const cv = if (sym_maps.len > 0) try rt.canonicalVal({s}, \"{s}\", c.a, vv, sym_maps) else vv;\n    return rt.hash({s}, h, cv);\n}}\n\n", .{ v.code, vt, vsh.items, vt });
+        try out.print(a, "    const vv = {s};\n    const cv = if (sym_orbits.len > 0 or sym_maps.len > 0) try rt.canonicalVal({s}, \"{s}\", c.a, vv, sym_orbits, sym_maps) else vv;\n    return rt.hash({s}, h, cv);\n}}\n\n", .{ v.code, vt, vsh.items, vt });
     } else try out.appendSlice(a, "    return h;\n}\n\n");
-    try out.appendSlice(a, "pub var sym_maps: []const []const u32 = &.{};\n\n");
+    try out.appendSlice(a, "pub var sym_orbits: []const []const u32 = &.{};\npub var sym_maps: []const []const u32 = &.{};\n\n");
     try out.appendSlice(a, c.fn_decls.items);
     // record types (zt may have added more while printing the above)
     var i: usize = 0;

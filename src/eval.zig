@@ -10,6 +10,7 @@
 const std = @import("std");
 const hint = @import("hint.zig");
 const ast = @import("ast.zig");
+const Sym = @import("symmetry.zig");
 const V = @import("value.zig");
 const Value = V.Value;
 const Node = ast.Node;
@@ -92,8 +93,8 @@ pub const Program = struct {
     /// POSTCONDITION (cfg): predicate evaluated after the full search completes
     postcondition: ?*Node = null,
     postcondition_name: []const u8 = "",
-    /// SYMMETRY (cfg): the permutation group (see symmetry.zig), identity left out
-    sym: []const []const u32 = &.{},
+    /// SYMMETRY (cfg): the permutation group (see symmetry.zig)
+    sym: Sym.Group = .{},
     /// RandomElement's generator (-seed)
     seed: u64 = 0,
     /// TLCGet("config"): how the run searches

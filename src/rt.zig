@@ -1610,9 +1610,413 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
     }
 }
 
-/// The smallest image of a single value under `maps` (used for VIEW + SYMMETRY).
-pub fn canonicalVal(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, v: T, maps: []const []const u32) !T {
+const SymOrbitInfo = struct {
+    max_id: usize,
+    total_atoms: usize,
+    orbit_of: []i32,
+    slot_of: []u32,
+};
+
+fn buildOrbitInfo(a: std.mem.Allocator, orbits: []const []const u32) std.mem.Allocator.Error!SymOrbitInfo {
+    var max_id: usize = 0;
+    var total: usize = 0;
+    for (orbits) |orb| {
+        total += orb.len;
+        for (orb) |m| max_id = @max(max_id, @as(usize, m) + 1);
+    }
+    const orbit_of = try a.alloc(i32, max_id);
+    const slot_of = try a.alloc(u32, max_id);
+    @memset(orbit_of, -1);
+    @memset(slot_of, 0);
+    var sl: u32 = 0;
+    for (orbits, 0..) |orb, oidx| {
+        for (orb) |m| {
+            orbit_of[m] = @intCast(oidx);
+            slot_of[m] = sl;
+            sl += 1;
+        }
+    }
+    return .{ .max_id = max_id, .total_atoms = total, .orbit_of = orbit_of, .slot_of = slot_of };
+}
+
+fn invHashT(comptime T: type, comptime sh: []const u8, v: T, self_slot: ?u32, colors: []const u32, oi: SymOrbitInfo) u64 {
+    if (comptime !hasIds(T)) return hash(T, 0x1111, v);
+    switch (@typeInfo(T)) {
+        .bool => return mix(0x11, @intFromBool(v)),
+        .int => return mix(0x22, @bitCast(@as(i64, v))),
+        .@"enum" => {
+            if (!isModel(v)) return mix(0x33, strId(v));
+            const m = strId(v);
+            if (m < oi.max_id and oi.orbit_of[m] >= 0) {
+                const sl = oi.slot_of[m];
+                const is_self: u64 = if (self_slot != null and sl == self_slot.?) 1 else 0;
+                return mix(mix(0x44, @as(u64, @intCast(oi.orbit_of[m]))), (@as(u64, colors[sl]) << 1) | is_self);
+            }
+            return mix(0x45, m);
+        },
+        .pointer => |p| {
+            const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+            if (sh[0] == 'Q') {
+                var h: u64 = mix(0x66, v.len);
+                for (v, 0..) |e, i| h = mix(h, invHashT(p.child, esh, e, self_slot, colors, oi) ^ @as(u64, i));
+                return h;
+            }
+            var acc: u64 = 0;
+            var xr: u64 = 0;
+            for (v) |e| {
+                const eh = mix(0x55, invHashT(p.child, esh, e, self_slot, colors, oi));
+                acc +%= eh;
+                xr ^= eh;
+            }
+            return mix(mix(0x56 +% v.len, acc), xr);
+        },
+        .@"struct" => |s| {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                var acc: u64 = 0;
+                var xr: u64 = 0;
+                var m = v.bits;
+                while (m != 0) : (m &= m - 1) {
+                    const eh = mix(0x55, invHashT(T.Elem, esh, dom[@ctz(m)], self_slot, colors, oi));
+                    acc +%= eh;
+                    xr ^= eh;
+                }
+                return mix(mix(@as(u64, 0x56) +% @as(u64, @popCount(v.bits)), acc), xr);
+            }
+            if (comptime isDomFn(T)) {
+                const dom = T.keys();
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                var acc: u64 = 0;
+                var xr: u64 = 0;
+                for (dom, v.vals) |k, val| {
+                    const ph = mix(invHashT(T.Key, ksh, k, self_slot, colors, oi), invHashT(T.ValT, vsh, val, self_slot, colors, oi));
+                    acc +%= ph;
+                    xr ^= ph;
+                }
+                return mix(mix(0x77 +% T.dom_len, acc), xr);
+            }
+            if (comptime isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                var acc: u64 = 0;
+                var xr: u64 = 0;
+                for (v.keys, v.vals) |k, val| {
+                    const ph = mix(invHashT(KT, ksh, k, self_slot, colors, oi), invHashT(VT, vsh, val, self_slot, colors, oi));
+                    acc +%= ph;
+                    xr ^= ph;
+                }
+                return mix(mix(0x77 +% v.keys.len, acc), xr);
+            }
+            var h: u64 = 0x88;
+            if (comptime @hasField(T, "$has")) h = mix(h, @bitCast(v.@"$has"));
+            comptime var off: usize = 1;
+            inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                if (comptime std.mem.eql(u8, f, "$has")) continue;
+                const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
+                off += fsh.len;
+                if (present(T, v, i)) h = mix(h, invHashT(FT, fsh, @field(v, f), self_slot, colors, oi) ^ @as(u64, i));
+            }
+            return h;
+        },
+        .@"union" => return switch (v) {
+            .boolean => |b| mix(0x11, @intFromBool(b)),
+            .int => |n| mix(0x22, @bitCast(n)),
+            .str => |st| invHashT(Str, "s", st, self_slot, colors, oi),
+            .set => |xs| invHashT([]const Val, "Sv", xs, self_slot, colors, oi),
+            .seq => |xs| invHashT([]const Val, "Qv", xs, self_slot, colors, oi),
+            .func => |f| invHashT(Fn(Val, Val), "Fvv", f, self_slot, colors, oi),
+        },
+        else => return 0,
+    }
+}
+
+fn symKeySlot(comptime KT: type, k: KT, oi: SymOrbitInfo) ?u32 {
+    if (KT == Str) {
+        if (!isModel(k)) return null;
+        const m = strId(k);
+        if (m < oi.max_id and oi.orbit_of[m] >= 0) return oi.slot_of[m];
+    } else if (KT == Val) {
+        if (k == .str and isModel(k.str)) {
+            const m = strId(k.str);
+            if (m < oi.max_id and oi.orbit_of[m] >= 0) return oi.slot_of[m];
+        }
+    }
+    return null;
+}
+
+fn accumSigsT(comptime T: type, comptime sh: []const u8, v: T, ctx: u64, sigs: []u64, used: []bool, colors: []const u32, oi: SymOrbitInfo) void {
+    if (comptime !hasIds(T)) return;
+    switch (@typeInfo(T)) {
+        .@"enum" => {
+            if (!isModel(v)) return;
+            const m = strId(v);
+            if (m < oi.max_id and oi.orbit_of[m] >= 0) {
+                const sl = oi.slot_of[m];
+                used[sl] = true;
+                sigs[sl] +%= mix(ctx, 0x41544f4d);
+            }
+        },
+        .pointer => |p| {
+            const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+            if (sh[0] == 'Q') {
+                for (v, 0..) |e, i| accumSigsT(p.child, esh, e, mix(ctx, 0x51455300 +% i), sigs, used, colors, oi);
+            } else {
+                const sc = mix(ctx, 0x53455400 +% v.len);
+                for (v) |e| accumSigsT(p.child, esh, e, sc, sigs, used, colors, oi);
+            }
+        },
+        .@"struct" => |s| {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const sc = mix(ctx, @as(u64, 0x53455400) +% @as(u64, @popCount(v.bits)));
+                var m = v.bits;
+                while (m != 0) : (m &= m - 1) accumSigsT(T.Elem, esh, dom[@ctz(m)], sc, sigs, used, colors, oi);
+                return;
+            }
+            if (comptime isDomFn(T)) {
+                const dom = T.keys();
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                const fc = mix(ctx, 0x46554e00 +% T.dom_len);
+                for (dom, v.vals) |k, val| {
+                    const kh = invHashT(T.Key, ksh, k, null, colors, oi);
+                    if (symKeySlot(T.Key, k, oi)) |sl| {
+                        used[sl] = true;
+                        const vh_self = invHashT(T.ValT, vsh, val, sl, colors, oi);
+                        sigs[sl] +%= mix(fc, vh_self);
+                        accumSigsT(T.ValT, vsh, val, mix(fc, kh ^ 0x56414c00), sigs, used, colors, oi);
+                    } else {
+                        const vh = invHashT(T.ValT, vsh, val, null, colors, oi);
+                        accumSigsT(T.Key, ksh, k, mix(fc, vh ^ 0x4b455900), sigs, used, colors, oi);
+                        accumSigsT(T.ValT, vsh, val, mix(fc, kh ^ 0x56414c00), sigs, used, colors, oi);
+                    }
+                }
+                return;
+            }
+            if (comptime isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                const fc = mix(ctx, 0x46554e00 +% v.keys.len);
+                for (v.keys, v.vals) |k, val| {
+                    const kh = invHashT(KT, ksh, k, null, colors, oi);
+                    if (symKeySlot(KT, k, oi)) |sl| {
+                        used[sl] = true;
+                        const vh_self = invHashT(VT, vsh, val, sl, colors, oi);
+                        sigs[sl] +%= mix(fc, vh_self);
+                        accumSigsT(VT, vsh, val, mix(fc, kh ^ 0x56414c00), sigs, used, colors, oi);
+                    } else {
+                        const vh = invHashT(VT, vsh, val, null, colors, oi);
+                        accumSigsT(KT, ksh, k, mix(fc, vh ^ 0x4b455900), sigs, used, colors, oi);
+                        accumSigsT(VT, vsh, val, mix(fc, kh ^ 0x56414c00), sigs, used, colors, oi);
+                    }
+                }
+                return;
+            }
+            comptime var off: usize = 1;
+            inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                if (comptime std.mem.eql(u8, f, "$has")) continue;
+                const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
+                off += fsh.len;
+                if (present(T, v, i)) accumSigsT(FT, fsh, @field(v, f), mix(ctx, 0x52454300 +% i), sigs, used, colors, oi);
+            }
+        },
+        .@"union" => switch (v) {
+            .boolean, .int => {},
+            .str => |st| accumSigsT(Str, "s", st, ctx, sigs, used, colors, oi),
+            .set => |xs| accumSigsT([]const Val, "Sv", xs, ctx, sigs, used, colors, oi),
+            .seq => |xs| accumSigsT([]const Val, "Qv", xs, ctx, sigs, used, colors, oi),
+            .func => |f| accumSigsT(Fn(Val, Val), "Fvv", f, ctx, sigs, used, colors, oi),
+        },
+        else => {},
+    }
+}
+
+const RtBranchCell = struct {
+    targets: []const u32,
+    classes: []const []const u32,
+    used_counts: []usize,
+};
+
+fn canonicalOrbitsGeneric(
+    comptime Target: type,
+    comptime ops: type,
+    a: std.mem.Allocator,
+    val: Target,
+    orbits: []const []const u32,
+) std.mem.Allocator.Error!Target {
+    const oi = try buildOrbitInfo(a, orbits);
+    if (oi.total_atoms == 0) return val;
+
+    const sigs = try a.alloc(u64, oi.total_atoms);
+    const used = try a.alloc(bool, oi.total_atoms);
+    const colors = try a.alloc(u32, oi.total_atoms);
+    @memset(used, false);
+    for (orbits, 0..) |orb, oidx| {
+        for (orb) |m| colors[oi.slot_of[m]] = @intCast(oidx);
+    }
+
+    const AtomSig = struct { atom: u32, sig: u64 };
+    const sorted_orbits = try a.alloc([]AtomSig, orbits.len);
+    for (orbits, sorted_orbits) |orb, *so| {
+        so.* = try a.alloc(AtomSig, orb.len);
+        for (orb, so.*) |m, *entry| entry.* = .{ .atom = m, .sig = 0 };
+    }
+
+    var round: usize = 0;
+    var prev_cells: usize = orbits.len;
+    while (round < 2) : (round += 1) {
+        for (sigs, colors) |*sg, col| sg.* = mix(0x9e3779b9, col);
+        ops.accum(val, sigs, used, colors, oi);
+        var total_cells: usize = 0;
+        var next_color: u32 = 0;
+        for (sorted_orbits) |so| {
+            for (so) |*e| e.sig = sigs[oi.slot_of[e.atom]];
+            std.mem.sort(AtomSig, so, {}, struct {
+                fn lt(_: void, x: AtomSig, y: AtomSig) bool {
+                    return x.sig < y.sig;
+                }
+            }.lt);
+            for (so, 0..) |e, i| {
+                if (i == 0 or e.sig != so[i - 1].sig) {
+                    next_color += 1;
+                    total_cells += 1;
+                }
+                colors[oi.slot_of[e.atom]] = next_color;
+            }
+        }
+        if (total_cells == oi.total_atoms or total_cells == prev_cells) break;
+        prev_cells = total_cells;
+    }
+
+    const perm = try a.alloc(u32, oi.max_id);
+    for (perm, 0..) |*x, i| x.* = @intCast(i);
+    const swap_buf = try a.alloc(u32, oi.max_id);
+    for (swap_buf, 0..) |*x, i| x.* = @intCast(i);
+
+    var branch_cells: std.ArrayList(RtBranchCell) = .empty;
+    for (orbits, sorted_orbits) |orb, so| {
+        var i: usize = 0;
+        while (i < so.len) {
+            var j = i + 1;
+            while (j < so.len and so[j].sig == so[i].sig) : (j += 1) {}
+            const len = j - i;
+            if (len == 1) {
+                perm[so[i].atom] = orb[i];
+            } else {
+                const any_used = for (so[i..j]) |e| {
+                    if (used[oi.slot_of[e.atom]]) break true;
+                } else false;
+                if (!any_used) {
+                    for (0..len) |k| perm[so[i + k].atom] = orb[i + k];
+                } else {
+                    var cls_list: std.ArrayList(std.ArrayList(u32)) = .empty;
+                    for (so[i..j]) |e| {
+                        const u = e.atom;
+                        var placed = false;
+                        for (cls_list.items) |*cls| {
+                            swap_buf[cls.items[0]] = u;
+                            swap_buf[u] = cls.items[0];
+                            const twin = try ops.isSwapFixed(a, val, swap_buf);
+                            swap_buf[cls.items[0]] = cls.items[0];
+                            swap_buf[u] = u;
+                            if (twin) {
+                                try cls.append(a, u);
+                                placed = true;
+                                break;
+                            }
+                        }
+                        if (!placed) {
+                            var nc: std.ArrayList(u32) = .empty;
+                            try nc.append(a, u);
+                            try cls_list.append(a, nc);
+                        }
+                    }
+                    if (cls_list.items.len == 1) {
+                        for (0..len) |k| perm[so[i + k].atom] = orb[i + k];
+                    } else {
+                        const classes = try a.alloc([]const u32, cls_list.items.len);
+                        for (cls_list.items, classes) |cls, *dst| dst.* = cls.items;
+                        const uc = try a.alloc(usize, classes.len);
+                        @memset(uc, 0);
+                        try branch_cells.append(a, .{
+                            .targets = orb[i..j],
+                            .classes = classes,
+                            .used_counts = uc,
+                        });
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+
+    if (branch_cells.items.len == 0) {
+        var moved = false;
+        for (perm, 0..) |to, from| if (to != from) {
+            moved = true;
+            break;
+        };
+        if (!moved) return val;
+        return ops.applyPerm(a, val, perm);
+    }
+
+    const BT = struct {
+        fn run(al: std.mem.Allocator, v0: Target, cells: []RtBranchCell, ci: usize, pos: usize, p: []u32, has_best: *bool, best: *Target) std.mem.Allocator.Error!void {
+            if (ci == cells.len) {
+                try ops.tryBetter(al, v0, p, has_best, best);
+                return;
+            }
+            const cell = &cells[ci];
+            if (pos == cell.targets.len) return run(al, v0, cells, ci + 1, 0, p, has_best, best);
+            const target = cell.targets[pos];
+            for (cell.classes, 0..) |cls, k| {
+                const u = cell.used_counts[k];
+                if (u >= cls.len) continue;
+                p[cls[u]] = target;
+                cell.used_counts[k] = u + 1;
+                try run(al, v0, cells, ci, pos + 1, p, has_best, best);
+                cell.used_counts[k] = u;
+            }
+        }
+    };
+    var has_best = false;
+    var best = val;
+    try BT.run(a, val, branch_cells.items, 0, 0, perm, &has_best, &best);
+    return best;
+}
+
+/// The smallest image of a single value under symmetry (used for VIEW + SYMMETRY).
+pub fn canonicalVal(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, v: T, orbits: []const []const u32, maps: []const []const u32) !T {
     if (comptime !hasIds(T)) return v;
+    if (orbits.len > 0) {
+        const Ops = struct {
+            fn accum(val: T, sigs: []u64, used: []bool, colors: []const u32, oi: SymOrbitInfo) void {
+                accumSigsT(T, sh, val, 0x13579bdf, sigs, used, colors, oi);
+            }
+            fn isSwapFixed(al: std.mem.Allocator, val: T, p: []const u32) std.mem.Allocator.Error!bool {
+                const img = try permute(T, sh, al, val, p);
+                return eql(T, val, img);
+            }
+            fn applyPerm(al: std.mem.Allocator, val: T, p: []const u32) std.mem.Allocator.Error!T {
+                return permute(T, sh, al, val, p);
+            }
+            fn tryBetter(al: std.mem.Allocator, val: T, p: []const u32, has_best: *bool, best: *T) std.mem.Allocator.Error!void {
+                const cand = try permute(T, sh, al, val, p);
+                if (!has_best.* or cmp(T, cand, best.*) == .lt) {
+                    has_best.* = true;
+                    best.* = cand;
+                }
+            }
+        };
+        return canonicalOrbitsGeneric(T, Ops, a, v, orbits);
+    }
     var best = v;
     for (maps) |p| {
         const cand = try permute(T, sh, a, v, p);
@@ -1621,11 +2025,47 @@ pub fn canonicalVal(comptime T: type, comptime sh: []const u8, a: std.mem.Alloca
     return best;
 }
 
-/// The smallest image of a state under the SYMMETRY group (S.sym_maps, the
-/// identity left out), as symmetry.zig's canonical. Any total order gives one
-/// state per orbit; this is rt's.
+/// The canonical orbit representative of a state under the SYMMETRY group.
 fn canonical(comptime S: type, a: std.mem.Allocator, st: S.State) !S.State {
     const fields = @typeInfo(S.State).@"struct";
+    if (S.sym_orbits.len > 0) {
+        const Ops = struct {
+            fn accum(val: S.State, sigs: []u64, used: []bool, colors: []const u32, oi: SymOrbitInfo) void {
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                    accumSigsT(FT, S.var_shapes[i], @field(val, f), mix(0x13579bdf, i), sigs, used, colors, oi);
+                }
+            }
+            fn isSwapFixed(al: std.mem.Allocator, val: S.State, p: []const u32) std.mem.Allocator.Error!bool {
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                    const img = try permute(FT, S.var_shapes[i], al, @field(val, f), p);
+                    if (!eql(FT, @field(val, f), img)) return false;
+                }
+                return true;
+            }
+            fn applyPerm(al: std.mem.Allocator, val: S.State, p: []const u32) std.mem.Allocator.Error!S.State {
+                var out: S.State = undefined;
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                    @field(out, f) = try permute(FT, S.var_shapes[i], al, @field(val, f), p);
+                }
+                return out;
+            }
+            fn tryBetter(al: std.mem.Allocator, val: S.State, p: []const u32, has_best: *bool, best: *S.State) std.mem.Allocator.Error!void {
+                var cand: S.State = undefined;
+                var order: std.math.Order = .eq;
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                    if (!has_best.* or order != .gt) {
+                        @field(cand, f) = try permute(FT, S.var_shapes[i], al, @field(val, f), p);
+                        if (has_best.* and order == .eq) order = cmp(FT, @field(cand, f), @field(best.*, f));
+                    }
+                }
+                if (!has_best.* or order == .lt) {
+                    has_best.* = true;
+                    best.* = cand;
+                }
+            }
+        };
+        return canonicalOrbitsGeneric(S.State, Ops, a, st, S.sym_orbits);
+    }
     var best = st;
     for (S.sym_maps) |p| {
         var cand: S.State = undefined;
@@ -2340,7 +2780,7 @@ pub fn Search(comptime S: type) type {
 
         /// VIEW or SYMMETRY in the cfg: a state's fingerprint is not that of its values.
         inline fn reduced() bool {
-            return S.has_view or S.sym_maps.len > 0;
+            return S.has_view or S.sym_orbits.len > 0 or S.sym_maps.len > 0;
         }
 
         /// The fingerprint under VIEW / SYMMETRY: when VIEW is set, S.view
@@ -2348,7 +2788,7 @@ pub fn Search(comptime S: type) type {
         fn reducedFp(c: *Ctx, st: *const S.State) !u64 {
             if (S.has_view) return mix(fp_seed, try S.view(c, st, var_seed));
             var s = st.*;
-            if (S.sym_maps.len > 0) s = try canonical(S, c.a, s);
+            if (S.sym_orbits.len > 0 or S.sym_maps.len > 0) s = try canonical(S, c.a, s);
             var fp: u64 = fp_seed;
             inline for (fields.field_names, fields.field_types) |f, FT| fp = mix(fp, hash(FT, var_seed, @field(s, f)));
             return fp;
@@ -3778,6 +4218,13 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     const acons = try a.alloc(u32, rd.getVar());
     for (acons) |*x| x.* = @intCast(rd.getVar());
     S.aactive = acons;
+    const orbits = try a.alloc([]const u32, rd.getVar());
+    for (orbits) |*orb| {
+        const t = try a.alloc(u32, rd.getVar());
+        for (t) |*x| x.* = @intCast(rd.getVar());
+        orb.* = t;
+    }
+    S.sym_orbits = orbits;
     const maps = try a.alloc([]const u32, rd.getVar());
     for (maps) |*m| {
         const t = try a.alloc(u32, rd.getVar());

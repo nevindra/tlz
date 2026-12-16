@@ -530,8 +530,12 @@ pub fn prepareBuffers(
             E.markUsed(n);
         } else if (comptime std.mem.eql(u8, what, "symmetry")) {
             var sc = E.Ctx{ .p = p, .a = a, .next = &.{} };
-            const set = sc.eval(n, null) catch return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col }, "evaluating the symmetry {s}: {s}", .{ nm.name, sc.err_msg });
-            p.sym = Sym.group(a, set) catch |err| return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col, .hint = "SYMMETRY Perms with Perms == Permutations(S) for a set S of model values (\\cup for several sets)" }, "the symmetry {s} is not a set of permutations of model values ({s})", .{ nm.name, @errorName(err) });
+            if (try extractSymOrbits(&sc, a, n)) |grp| {
+                p.sym = grp;
+            } else {
+                const set = sc.eval(n, null) catch return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col }, "evaluating the symmetry {s}: {s}", .{ nm.name, sc.err_msg });
+                p.sym = Sym.groupFromSet(a, set) catch |err| return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col, .hint = "SYMMETRY Perms with Perms == Permutations(S) for a set S of model values (\\cup for several sets)" }, "the symmetry {s} is not a set of permutations of model values ({s})", .{ nm.name, @errorName(err) });
+            }
         }
     };
 
@@ -611,6 +615,49 @@ pub fn prepareBuffers(
         pr.live = try lc.finish();
     }
     return 0;
+}
+
+/// Symbolically extracts orbits from `Permutations(S)` and unions
+/// `Permutations(S1) \cup Permutations(S2)` without materializing N! maps.
+/// Returns null for arbitrary symmetry expressions (falling back to evaluation).
+fn extractSymOrbits(sc: *E.Ctx, a: std.mem.Allocator, root: *const ast.Node) error{OutOfMemory}!?Sym.Group {
+    var raw: std.ArrayList([]const u32) = .empty;
+    if (!try collectPermSets(sc, a, root, &raw, 0)) return null;
+    return try Sym.fromOrbitSets(a, raw.items);
+}
+
+fn collectPermSets(sc: *E.Ctx, a: std.mem.Allocator, n: *const ast.Node, out: *std.ArrayList([]const u32), depth: usize) error{OutOfMemory}!bool {
+    if (depth > 32) return false;
+    switch (n.data) {
+        .ident => |id| {
+            if (id.ref == .op and id.ref.op.params.len == 0 and id.ref.op.fn_binds == null) {
+                return collectPermSets(sc, a, id.ref.op.body, out, depth + 1);
+            }
+            return false;
+        },
+        .binop => |b| {
+            if (b.op == .cup) {
+                return (try collectPermSets(sc, a, b.l, out, depth + 1)) and
+                    (try collectPermSets(sc, a, b.r, out, depth + 1));
+            }
+            return false;
+        },
+        .app => |ap| {
+            if (ap.ref == .builtin and ap.ref.builtin == .permutations and ap.args.len == 1) {
+                const v = sc.eval(ap.args[0], null) catch return false;
+                if (v != .set) return false;
+                const ids = try a.alloc(u32, v.set.len);
+                for (v.set, ids) |e, *dst| {
+                    if (e != .model) return false;
+                    dst.* = e.model;
+                }
+                try out.append(a, ids);
+                return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 /// Why the compiler cannot take a prepared spec although it parses it, or null.

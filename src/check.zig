@@ -368,7 +368,7 @@ const var_seed: u64 = 0x7a1a_5eed;
 
 /// VIEW or SYMMETRY in the cfg: a state's fingerprint is not that of its values.
 fn reduced(p: *const E.Program) bool {
-    return p.view != null or p.sym.len > 0;
+    return p.view != null or !p.sym.isEmpty();
 }
 
 /// The fingerprint under VIEW / SYMMETRY: when VIEW is set, evaluate VIEW first
@@ -378,10 +378,10 @@ fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, lev
     if (p.view) |vn| {
         err.* = E.Ctx{ .p = p, .a = a, .cur = vals, .next = &.{}, .level = level };
         var k = try err.eval(vn, null);
-        if (p.sym.len > 0) k = try Sym.canonicalValue(a, k, p.sym);
+        if (!p.sym.isEmpty()) k = try Sym.canonicalValueGroup(a, k, p.sym);
         return V.mix(fp_seed, V.hash(var_seed, k));
     }
-    const s = if (p.sym.len > 0) try Sym.canonical(a, vals, p.sym) else vals;
+    const s = if (!p.sym.isEmpty()) try Sym.canonicalGroup(a, vals, p.sym) else vals;
     var fp: u64 = fp_seed;
     for (s) |v| fp = V.mix(fp, V.hash(var_seed, v));
     return fp;
