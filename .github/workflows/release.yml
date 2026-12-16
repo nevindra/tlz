@@ -27,7 +27,12 @@ jobs:
       - name: Tag matches the version
         run: |
           v=$(sed -n 's/^pub const version = "\(.*\)";/\1/p' src/rt.zig)
+          zv=$(sed -n 's/^[[:space:]]*\.version = "\(.*\)",/\1/p' build.zig.zon)
           test "v$v" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME but src/rt.zig says $v"; exit 1; }
+          test "$v" = "$zv" || { echo "src/rt.zig says $v but build.zig.zon says $zv"; exit 1; }
+      - name: Unit tests
+        if: matrix.target == 'x86_64-linux'
+        run: zig build test --summary all
       - name: Build
         run: |
           zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.target }} -Dstrip=true -p out

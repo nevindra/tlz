@@ -522,3 +522,34 @@ pub fn format(v: Value, names: []const []const u8, w: *std.Io.Writer) !void {
         },
     }
 }
+
+test "value: normalize, total order, serialize round-trip, and shapes interning" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const raw = try a.dupe(Value, &.{ .{ .int = 3 }, .{ .int = 1 }, .{ .int = 2 }, .{ .int = 1 } });
+    const s = normalize(raw);
+    try std.testing.expectEqual(@as(usize, 3), s.len);
+    try std.testing.expectEqual(@as(i64, 1), s[0].int);
+    try std.testing.expectEqual(@as(i64, 3), s[2].int);
+
+    const ks = try a.dupe(Value, &.{ .{ .str = 0 }, .{ .str = 1 } });
+    const id1 = shapes.intern(ks);
+    const id2 = shapes.intern(ks);
+    try std.testing.expect(id1 != 0 and id1 == id2);
+
+    const f = try a.create(Func);
+    f.* = .{ .keys = shapes.get(id1).keys, .vals = &.{ .{ .int = 42 }, .{ .boolean = true } }, .shape = id1 };
+    const st = [_]Value{ .{ .set = s }, .{ .func = f }, .{ .seq = &.{ .{ .model = 0 }, .{ .str = 1 } } } };
+
+    var buf: std.ArrayList(u8) = .empty;
+    for (st) |v| try serialize(&buf, a, v);
+    var r = Reader{ .b = buf.items };
+    for (st) |orig| {
+        const got = try r.read(a);
+        try std.testing.expect(eql(orig, got));
+        try std.testing.expectEqual(hash(0x1234, orig), hash(0x1234, got));
+    }
+    try std.testing.expectEqual(buf.items.len, r.i);
+}

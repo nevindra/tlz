@@ -267,3 +267,33 @@ fn value(a: std.mem.Allocator, ts: []const lx.Token, i: *usize, err: *[]const u8
         },
     }
 }
+
+test "cfg: parses standard directives, qualified names, and rejects truncated input" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    const c = try parse(a,
+        \\SPECIFICATION Spec
+        \\CONSTANTS
+        \\  N = 3
+        \\  Procs = {p1, p2}
+        \\  Op <- [M] MyOp
+        \\INVARIANT M!Inv
+        \\PROPERTY Live
+        \\SYMMETRY Perms
+        \\VIEW V
+        \\CHECK_DEADLOCK FALSE
+    , &diag);
+    try std.testing.expectEqualStrings("Spec", c.specification.?);
+    try std.testing.expectEqual(@as(usize, 2), c.constants.items.len);
+    try std.testing.expectEqual(@as(usize, 1), c.substs.items.len);
+    try std.testing.expectEqualStrings("M!Inv", c.invariants.items[0]);
+    try std.testing.expect(!c.check_deadlock);
+
+    // Truncated / malformed cfg inputs must return CfgError, never panic OOB
+    const bads = [_][]const u8{ "INIT", "CONSTANTS X =", "CONSTANTS X = {1,", "CHECK_DEADLOCK MAYBE", "SYMMETRY" };
+    for (bads) |src| {
+        try std.testing.expectError(error.CfgError, parse(a, src, &diag));
+    }
+}

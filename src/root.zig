@@ -81,7 +81,7 @@ pub const Spec = struct {
         const a = arena.allocator();
         const pr = try a.create(prep.Prep);
         const rep = format.Rep{ .a = a, .io = io, .json = false };
-        const code = prep.prepareBuffers(a, null, .{
+        const code = prep.prepareBuffers(a, io, .{
             .workers = opts.workers,
             .no_deadlock = opts.no_deadlock,
             .simulate = opts.simulate,
@@ -276,4 +276,112 @@ test "concurrent multi-spec checks have zero global state interference" {
     }
     for (threads) |t| t.join();
     for (oks) |o| try std.testing.expect(o);
+}
+
+test "eval: checked arithmetic, multi-def LET, recursive function domain check, stdlib" {
+    const io = std.testing.io;
+    const tla =
+        \\---- MODULE EvalSuite ----
+        \\EXTENDS Integers, Sequences, FiniteSets, Bags, Bitwise
+        \\VARIABLE x
+        \\MultiLet == LET a == 10 b == a + 5 c == b * 2 IN c
+        \\RecFn == LET f[n \in 1..3] == IF n = 1 THEN 1 ELSE n * f[n - 1] IN f[3]
+        \\BagOk == BagCardinality(SetToBag({1, 2}) (+) SetToBag({2})) = 3
+        \\BitOk == (12 & 10) = 8 /\ (12 ^^ 10) = 6
+        \\FinOk == IsFiniteSet({1, 2}) /\ ~IsFiniteSet(Nat)
+        \\Init == x = 0
+        \\Next == x' = x
+        \\====
+    ;
+    var sp = try Spec.loadSource(std.testing.allocator, io, tla, "INIT Init\nNEXT Next\n", .{});
+    defer sp.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqual(@as(i64, 30), (try sp.evalDef(a, "MultiLet")).int);
+    try std.testing.expectEqual(@as(i64, 6), (try sp.evalDef(a, "RecFn")).int);
+    try std.testing.expect((try sp.evalDef(a, "BagOk")).boolean);
+    try std.testing.expect((try sp.evalDef(a, "BitOk")).boolean);
+    try std.testing.expect((try sp.evalDef(a, "FinOk")).boolean);
+
+    // Division by zero & negative modulus must fail cleanly (EvalFailed)
+    const err_tla =
+        \\---- MODULE ArithErr ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Div0 == 1 \div 0
+        \\ModNeg == 5 % -2
+        \\RecOob == LET f[n \in 1..2] == f[0] IN f[1]
+        \\Init == x = 0
+        \\Next == x' = x
+        \\====
+    ;
+    var esp = try Spec.loadSource(std.testing.allocator, io, err_tla, "INIT Init\nNEXT Next\n", .{});
+    defer esp.deinit();
+    try std.testing.expectError(error.EvalFailed, esp.evalDef(a, "Div0"));
+    try std.testing.expectError(error.EvalFailed, esp.evalDef(a, "ModNeg"));
+    try std.testing.expectError(error.EvalFailed, esp.evalDef(a, "RecOob"));
+}
+
+test "liveness, symmetry+view, simulation, and Zig code emission" {
+    const io = std.testing.io;
+    // Liveness: WF ensures x eventually reaches 2; without WF it fails
+    const live_tla =
+        \\---- MODULE Live ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Next == x < 2 /\ x' = x + 1
+        \\SpecFair == Init /\ [][Next]_x /\ WF_x(Next)
+        \\SpecNoFair == Init /\ [][Next]_x
+        \\Goal == <>(x = 2)
+        \\====
+    ;
+    {
+        var sp = try Spec.loadSource(std.testing.allocator, io, live_tla, "SPECIFICATION SpecFair\nPROPERTY Goal\nCHECK_DEADLOCK FALSE\n", .{});
+        defer sp.deinit();
+        const res = try sp.runCheck(io, .{ .workers = 1 });
+        try std.testing.expectEqual(check.Outcome.ok, res.outcome);
+    }
+    {
+        var sp = try Spec.loadSource(std.testing.allocator, io, live_tla, "SPECIFICATION SpecNoFair\nPROPERTY Goal\nCHECK_DEADLOCK FALSE\n", .{});
+        defer sp.deinit();
+        const res = try sp.runCheck(io, .{ .workers = 1 });
+        try std.testing.expectEqual(check.Outcome.property, res.outcome);
+    }
+
+    // Symmetry + VIEW + emitZig + simulation
+    const sym_tla =
+        \\---- MODULE SymView ----
+        \\EXTENDS Integers, TLC
+        \\CONSTANT Nodes
+        \\VARIABLES a, b
+        \\Perms == Permutations(Nodes)
+        \\V == a
+        \\Init == a \in Nodes /\ b \in 0..1
+        \\Next == a' \in Nodes /\ b' = 1 - b
+        \\Inv == a \in Nodes /\ a /= "n1"
+        \\====
+    ;
+    var sp = try Spec.loadSource(
+        std.testing.allocator,
+        io,
+        sym_tla,
+        "CONSTANTS Nodes = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Perms\nVIEW V\n",
+        .{},
+    );
+    defer sp.deinit();
+    const r1 = try sp.runCheck(io, .{ .workers = 1 });
+    const r4 = try sp.runCheck(io, .{ .workers = 4 });
+    try std.testing.expectEqual(check.Outcome.ok, r1.outcome);
+    try std.testing.expectEqual(@as(u64, 1), r1.distinct);
+    try std.testing.expectEqual(r1.distinct, r4.distinct);
+
+    const sres = try sp.runSimulate(io, .{ .traces = 20, .max_depth = 5, .seed = 7 });
+    try std.testing.expectEqual(sim.Outcome.ok, sres.outcome);
+
+    var why: []const u8 = "";
+    const em = sp.emitZig(sp.arena.allocator(), &why);
+    try std.testing.expect(em != null);
+    try std.testing.expect(em.?.code.len > 100);
 }

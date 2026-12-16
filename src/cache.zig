@@ -212,3 +212,11 @@ pub fn timedOutBuilding(rep: format.Rep, json: bool, stats: check.Stats, secs: f
     } else std.debug.print("Search stopped early (-timeout reached while compiling the spec): no error was found, but not every state was explored.\n", .{});
     return 98;
 }
+
+test "cacheKey is deterministic and sensitive to emitted code" {
+    const k1 = cacheKey("pub const x = 1;");
+    const k2 = cacheKey("pub const x = 1;");
+    const k3 = cacheKey("pub const x = 2;");
+    try std.testing.expectEqualSlices(u8, &k1, &k2);
+    try std.testing.expect(!std.mem.eql(u8, &k1, &k3));
+}

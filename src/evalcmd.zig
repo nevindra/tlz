@@ -374,3 +374,19 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
     try fw.interface.flush();
     return 0;
 }
+
+test "evalcmd.statePredicate handles predicates, trace steps, escaping & non-ident keys" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Plain TLA+ predicate passes through unchanged
+    try std.testing.expectEqualStrings("x = 1", try statePredicate(a, "  x = 1  "));
+    // Trace step prefers stateText
+    const p1 = try statePredicate(a, "{\"state\":{\"x\":99},\"stateText\":{\"x\":\"{1, 2}\"}}");
+    try std.testing.expectEqualStrings("x = ({1, 2})", p1);
+    // Escaped string & non-ident record key
+    const p2 = try statePredicate(a, "{\"r\": {\"a b\": \"hi\\n\\\"q\\\"\"}}");
+    try std.testing.expect(std.mem.indexOf(u8, p2, ":>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, p2, "\\n\\\"q\\\"") != null);
+}

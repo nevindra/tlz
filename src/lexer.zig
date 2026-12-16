@@ -349,19 +349,19 @@ pub fn unescapeString(a: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!
     while (i < inner.len) : (i += 1) {
         if (inner[i] == '\\' and i + 1 < inner.len) {
             i += 1;
-            out[n] = switch (inner[i]) {
-                '"' => '"',
-                '\\' => '\\',
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                'f' => '\x0c',
-                else => |ch| blk: {
+            switch (inner[i]) {
+                '"' => out[n] = '"',
+                '\\' => out[n] = '\\',
+                'n' => out[n] = '\n',
+                't' => out[n] = '\t',
+                'r' => out[n] = '\r',
+                'f' => out[n] = '\x0c',
+                else => |ch| {
                     out[n] = '\\';
                     n += 1;
-                    break :blk ch;
+                    out[n] = ch;
                 },
-            };
+            }
         } else {
             out[n] = inner[i];
         }
@@ -408,4 +408,40 @@ pub fn tokenize(gpa: std.mem.Allocator, src0: []const u8, err_out: *[]const u8, 
     if (out.items[out.items.len - 1].tag != .eof)
         try out.append(gpa, .{ .tag = .eof, .text = "", .line = l.line, .col = 1 });
     return out.toOwnedSlice(gpa);
+}
+
+test "lexer: BOM, nested comments, string escapes, and bag operators" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: []const u8 = "";
+    var line: u32 = 0;
+    var col: u32 = 0;
+
+    const src = "\xef\xbb\xbf---- MODULE T ----\n(* outer (* inner *) outer *)\nA == \"a\\\"b\\\\c\\n\\t\" \\* comment\nB == x (+) y (-) z\n====\n";
+    const toks = try tokenize(a, src, &msg, &line, &col);
+    var saw_str = false;
+    var saw_bplus = false;
+    var saw_bminus = false;
+    for (toks) |t| {
+        if (t.tag == .string) {
+            saw_str = true;
+            const unesc = try unescapeString(a, t.text);
+            try std.testing.expectEqualStrings("a\"b\\c\n\t", unesc);
+        }
+        if (t.tag == .infix_op and std.mem.eql(u8, t.text, "(+)")) saw_bplus = true;
+        if (t.tag == .infix_op and std.mem.eql(u8, t.text, "(-)")) saw_bminus = true;
+    }
+    try std.testing.expect(saw_str and saw_bplus and saw_bminus);
+}
+
+test "lexer: rejects unterminated string and preserves unknown escapes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("\\q", try unescapeString(a, "\"\\q\""));
+    var msg: []const u8 = "";
+    var line: u32 = 0;
+    var col: u32 = 0;
+    try std.testing.expectError(error.LexError, tokenize(a, "---- MODULE T ----\nA == \"unterminated\n====\n", &msg, &line, &col));
 }

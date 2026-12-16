@@ -965,3 +965,35 @@ pub fn parseAt(a: std.mem.Allocator, src: []const u8, base: u32, diag: *Diag) Er
 }
 
 pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0, near: []const u8 = "" };
+
+test "parser: precedence of SUBSET/UNION/DOMAIN with set difference and bag ops" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    const m = try parse(a,
+        \\---- MODULE P ----
+        \\A == SUBSET S \ {{}}
+        \\B == UNION X \ Y
+        \\C == DOMAIN f \ {0}
+        \\D == b1 (+) b2 (-) b3
+        \\E == /\ [Next] _v
+        \\     /\ <<Step>> _v
+        \\====
+    , &diag);
+    try std.testing.expectEqualStrings("P", m.name);
+    try std.testing.expectEqual(@as(usize, 5), m.defs.len);
+    // SUBSET S \ {{}} parses as (SUBSET S) \ {{}}, i.e. top-level binop setminus
+    try std.testing.expect(m.findDef("A").?.body.data == .binop);
+    try std.testing.expectEqual(ast.Binop.setminus, m.findDef("A").?.body.data.binop.op);
+    try std.testing.expectEqual(ast.Binop.setminus, m.findDef("B").?.body.data.binop.op);
+    try std.testing.expectEqual(ast.Binop.setminus, m.findDef("C").?.body.data.binop.op);
+}
+
+test "parser: reports diagnostic on syntax error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    try std.testing.expectError(error.ParseError, parse(arena.allocator(), "---- MODULE Bad ----\nA == 1 +\n====\n", &diag));
+    try std.testing.expect(diag.msg.len > 0 and diag.line >= 2);
+}

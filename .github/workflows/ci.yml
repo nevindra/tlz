@@ -14,11 +14,14 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - name: Build
-        run: zig build -Doptimize=ReleaseFast
+      - name: Format check
+        run: zig fmt --check src build.zig
       - name: Unit tests
-        run: zig test src/graph.zig && zig test src/hint.zig && zig test src/symmetry.zig
-      # tests/conform compares against everystate, which CI does not have
+        run: zig build test --summary all
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+      - name: Conform
+        run: bash tests/conform/run_standalone.sh
       - name: Language
         run: bash tests/lang/run.sh
       - name: Checker

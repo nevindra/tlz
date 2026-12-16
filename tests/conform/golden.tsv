@@ -1,0 +1,55 @@
+# spec	cfg	log	flags	exit	status	observations	ignored	matched	candidates
+Q	Q	good		0	conforms	4	0	4	1
+Q	Q	array.json		0	conforms	2	0	2	1
+Q	Q	partial		0	conforms	5	0	5	2
+Q	Q	named_action		0	conforms	4	0	4	1
+Q	Q	ignored_keys		0	conforms	2	1	2	1
+Q	Q	first_action		0	conforms	2	0	2	1
+Q	Q	good	-behavior	0	conforms	4	0	4	1
+Q	Q	bad_init		20	mismatch	1	0	0	1
+Q	Q	bad_step		20	mismatch	2	0	1	1
+Q	Q	wrong_action		20	mismatch	2	0	1	1
+Q	Q	bad_params		20	mismatch	2	0	1	1
+Q	Q	fn_domain		20	mismatch	3	0	2	1
+Q	Q	null		20	mismatch	1	0	0	1
+Q	Q	invariant		12	invariant	7	0	7	1
+R	R	inv_path		12	invariant	4	0	3	1
+S	S	partial_inv		0	conforms	1	0	1	2
+Q	Q	unknown_action		21	trace-error	0	0	0	0
+Q	Q	unknown_var		21	trace-error	0	0	0	0
+Q	Q	malformed		21	trace-error	0	0	0	0
+Q	Q	comment		21	trace-error	0	0	0	0
+Q	Q	empty		21	trace-error	0	0	0	0
+S	S	no_obs		21	trace-error	0	1	0	0
+Q	Q	hidden		20	mismatch	2	0	1	1
+Q	Q	hidden	-hidden 1	0	conforms	2	0	2	8
+Q	Q	hidden	-hidden 2	0	conforms	2	0	2	36
+Q	Q	stutter		0	conforms	2	0	2	3
+Q	Q	stutter	-stutter	0	conforms	2	0	2	4
+Q	Q	wide	-limit 2	22	limit	3	0	1	0
+Q	Q	wide		0	conforms	3	0	3	7
+Q2	Q2	constraint		20	mismatch	5	0	2	2
+Q2	Q2	constraint	-noconstraints	0	conforms	5	0	5	3
+Q	Q	named_action	-behavior	0	conforms	4	0	4	1
+Q	Q	partial	-hidden 1	0	conforms	5	0	5	72
+Q	Q	bad_step	-hidden 1	0	conforms	2	0	2	8
+N	N	keys_full		0	conforms	2	0	2	1
+N	N	keys_partial		0	conforms	2	0	2	1
+N	N	keys_value		20	mismatch	2	0	1	1
+N	N	keys_missing		20	mismatch	1	0	0	1
+N	N	keys_beyond		20	mismatch	1	0	0	1
+N	N	keys_zero		20	mismatch	1	0	0	1
+N	N	inner_name		0	conforms	5	1	5	1
+N	N	wrapper_Work		21	trace-error	0	0	0	0
+N	N	wrapper_Visit		21	trace-error	0	0	0	0
+N	N	wrapper_Next		20	mismatch	2	0	1	1
+U	U	set_order		0	conforms	2	0	2	1
+U	U	set_twice		20	mismatch	1	0	0	1
+U	U	set_twice_later		20	mismatch	2	0	1	1
+U	U	set_twice_nested		20	mismatch	1	0	0	1
+U	U	set_object		20	mismatch	1	0	0	1
+U	U	set_object_partial		20	mismatch	1	0	0	1
+U	U	set_object_nested		20	mismatch	1	0	0	1
+U	U	set_some		20	mismatch	1	0	0	1
+U	U	set_pairs		0	conforms	1	0	1	1
+U	U	set_no_pairs		20	mismatch	1	0	0	1
