@@ -807,21 +807,30 @@ pub const Built = struct {
     }
 };
 
+pub const ShardSlice = struct {
+    slots: []const u64,
+    parents: []const u64,
+};
+
 /// The index of the stored state with fingerprint `fp0`.
-fn stateIndex(slots: []const u64, slot_idx: []const u32, fp0: u64) ?u32 {
+fn stateIndex(shards: []const ShardSlice, shard_off: []const usize, slot_idx: []const u32, fp0: u64) ?u32 {
     const fp = if (fp0 == 0) 1 else fp0;
+    const si: usize = if (shards.len == 1) 0 else @intCast(fp >> 56);
+    const slots = shards[si].slots;
+    const base = shard_off[si];
     const mask = slots.len - 1;
     var i: usize = @intCast(fp & mask);
     while (true) {
         const cur = slots[i];
-        if (cur == fp) return slot_idx[i];
+        if (cur == fp) return slot_idx[base + i];
         if (cur == 0) return null;
         i = (i + 1) & mask;
     }
 }
 
 const BuildJob = struct {
-    slots: []const u64,
+    shards: []const ShardSlice,
+    shard_off: []const usize,
     slot_idx: []const u32,
     buf: []const u64,
     /// the masks of the records' edges, the index in the graph's table of
@@ -835,7 +844,7 @@ const BuildJob = struct {
     err: ?anyerror = null,
 
     fn lookup(j: *const BuildJob, fp: u64) ?u32 {
-        return stateIndex(j.slots, j.slot_idx, fp);
+        return stateIndex(j.shards, j.shard_off, j.slot_idx, fp);
     }
 
     /// Fills the per-state data and the out-degree (in offsets[idx + 1]) of
@@ -907,8 +916,20 @@ fn runJobs(jobs: []BuildJob, comptime f: fn (*BuildJob) void) !void {
 /// here, whose edges are those of the one that is stored; a path is sure to be
 /// a behaviour only where it goes as the search went, so record that (`parent`).
 pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *const Records, npw: usize, view: bool) !Built {
-    // states in a dense numbering: the occupied slots, in table order
-    const slot_idx = try pa.alloc(u32, slots.len);
+    const one = [_]ShardSlice{.{ .slots = slots, .parents = parents }};
+    return buildSharded(&one, n, recs, npw, view);
+}
+
+pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []const *const Records, npw: usize, view: bool) !Built {
+    const shard_off = try pa.alloc(usize, shards.len);
+    defer pa.free(shard_off);
+    var total_slots: usize = 0;
+    for (shards, 0..) |sd, si| {
+        shard_off[si] = total_slots;
+        total_slots += sd.slots.len;
+    }
+    // states in a dense numbering: the occupied slots, in shard/table order
+    const slot_idx = try pa.alloc(u32, total_slots);
     var b = Built{
         .g = .{
             .n = @intCast(n),
@@ -928,25 +949,31 @@ pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *
     @memset(b.expanded, false);
     {
         var k: u32 = 0;
-        for (slots, parents, 0..) |fp, par, i| if (fp != 0) {
-            if (k >= n) return error.BrokenGraph;
-            slot_idx[i] = k;
-            b.g.fps[k] = fp;
-            b.g.init[k] = par == 0;
-            k += 1;
-        };
+        for (shards, 0..) |sd, si| {
+            const base = shard_off[si];
+            for (sd.slots, sd.parents, 0..) |fp, par, i| if (fp != 0) {
+                if (k >= n) return error.BrokenGraph;
+                slot_idx[base + i] = k;
+                b.g.fps[k] = fp;
+                b.g.init[k] = par == 0;
+                k += 1;
+            };
+        }
         if (k != n) return error.BrokenGraph;
     }
     if (view) {
         b.g.parent = try pa.alloc(u32, n);
-        for (slots, parents, 0..) |fp, par, i| if (fp != 0) {
-            b.g.parent[slot_idx[i]] = if (par == 0) unreached else stateIndex(slots, slot_idx, par) orelse return error.BrokenGraph;
-        };
+        for (shards, 0..) |sd, si| {
+            const base = shard_off[si];
+            for (sd.slots, sd.parents, 0..) |fp, par, i| if (fp != 0) {
+                b.g.parent[slot_idx[base + i]] = if (par == 0) unreached else stateIndex(shards, shard_off, slot_idx, par) orelse return error.BrokenGraph;
+            };
+        }
     }
     @memset(b.g.offsets, 0);
     const jobs = try pa.alloc(BuildJob, recs.len);
     defer pa.free(jobs);
-    for (jobs, recs) |*j, r| j.* = .{ .slots = slots, .slot_idx = slot_idx, .buf = r.words.items, .masks = r.masks.view(), .remap = &.{}, .npw = npw, .g = &b.g, .expanded = b.expanded };
+    for (jobs, recs) |*j, r| j.* = .{ .shards = shards, .shard_off = shard_off, .slot_idx = slot_idx, .buf = r.words.items, .masks = r.masks.view(), .remap = &.{}, .npw = npw, .g = &b.g, .expanded = b.expanded };
     defer for (jobs) |j| if (j.remap.len > 0) pa.free(j.remap);
     try runJobs(jobs, BuildJob.pass1);
     var total: u64 = 0;

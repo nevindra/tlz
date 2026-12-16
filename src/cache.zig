@@ -100,7 +100,7 @@ pub const RunOpts = struct {
     workers: usize,
     json: bool,
     progress: bool,
-    fast: bool = false,
+    fast: bool = true,
     simulate: bool = false,
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
@@ -116,7 +116,7 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
     if (src_files.len > 1) for (src_files[1..]) |f| try argv.appendSlice(a, &.{ "-file", f.path });
     if (o.json) try argv.append(a, "-json");
     if (o.progress) try argv.append(a, "-progress");
-    if (o.fast) try argv.append(a, "-fast");
+    if (o.fast) try argv.append(a, "-fast") else try argv.append(a, "-deterministic");
     if (o.simulate) {
         try argv.appendSlice(a, &.{
             "-simulate", try std.fmt.allocPrint(a, "{d}", .{o.sim_num}),

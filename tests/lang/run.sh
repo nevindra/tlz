@@ -32,7 +32,7 @@ cmp_paths() { # name args...: interpreter and compiled give the same result and 
   # (-compiled goes on in the interpreter when the generated code does not build)
   local name=$1; shift
   local a b
-  a=$("$T" -json -interp "$@" 2>/dev/null | tail -1); b=$("$T" -json -compiled "$@" 2>/dev/null | tail -1)
+  a=$("$T" -json -interp "$@" 2>/dev/null | tail -1); b=$("$T" -json -compiled -deterministic "$@" 2>/dev/null | tail -1)
   if A="$a" B="$b" python3 -c '
 import json, os
 def key(r):

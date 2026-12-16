@@ -42,7 +42,7 @@ jcheck "json missing cfg" 'r["kind"] == "config" and "hint" in r' "$T" -json -co
 # --- structured traces: the same on both paths, actions named
 cmp_paths() { # spec
   local a b
-  a=$("$T" -json -interp "$1.tla" 2>/dev/null | tail -1); b=$("$T" -json -compiled "$1.tla" 2>/dev/null | tail -1)
+  a=$("$T" -json -interp "$1.tla" 2>/dev/null | tail -1); b=$("$T" -json -compiled -deterministic "$1.tla" 2>/dev/null | tail -1)
   if A="$a" B="$b" python3 -c '
 import json, os
 def key(r):
@@ -58,10 +58,11 @@ cmp_paths Labels
 
 # --- several workers report what one worker does: counts, error and trace (#4)
 cmp_workers() { # spec cfg path [flag]
-  local a b w
-  a=$("$T" -json -$3 $4 -workers 1 -config "$2.cfg" "$1.tla" 2>/dev/null | tail -1)
+  local a b w det=""
+  [ "$3" = "compiled" ] && det="-deterministic"
+  a=$("$T" -json -$3 $det $4 -workers 1 -config "$2.cfg" "$1.tla" 2>/dev/null | tail -1)
   for w in 2 4 8 8 8 8 8 8; do
-    b=$("$T" -json -$3 $4 -workers $w -config "$2.cfg" "$1.tla" 2>/dev/null | tail -1)
+    b=$("$T" -json -$3 $det $4 -workers $w -config "$2.cfg" "$1.tla" 2>/dev/null | tail -1)
     if ! A="$a" B="$b" python3 -c '
 import json, os
 def key(r):

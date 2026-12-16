@@ -54,7 +54,8 @@ const usage =
     \\  -seed N                  PRNG seed for -simulate and RandomElement
     \\  -interp                  interpreter only (do not compile)
     \\  -compiled                compiled only (build or use cache)
-    \\  -fast                    non-deterministic parallel BFS (faster on many cores)
+    \\  -fast                    parallel safety BFS (default; kept for compatibility)
+    \\  -deterministic           match 1-worker violation tie-breaking across -workers N
     \\  -auto-symmetry           auto-detect symmetric model-value CONSTANT sets (safety)
     \\  -budget SECS             interpreter time before compiling (default: 2)
     \\  -v                       show the path taken (interp / compiled)
@@ -130,7 +131,7 @@ const Opts = struct {
     json: bool = false,
     no_deadlock: bool = false,
     mode: Mode = .auto,
-    fast: bool = false,
+    fast: bool = true,
     auto_symmetry: bool = false,
     verbose: bool = false,
     coverage: bool = false,
@@ -514,7 +515,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -761,6 +762,8 @@ fn realMain(init: std.process.Init) !u8 {
             o.mode = .compiled;
         } else if (eq(u8, name, "fast")) {
             o.fast = true;
+        } else if (eq(u8, name, "deterministic")) {
+            o.fast = false;
         } else if (eq(u8, name, "auto-symmetry")) {
             o.auto_symmetry = true;
         } else if (eq(u8, name, "v") or eq(u8, name, "verbose")) {

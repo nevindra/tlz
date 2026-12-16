@@ -1091,13 +1091,13 @@ const Worker = struct {
         }
     }
 
-    /// Inserts fp into the visited table (TRUE if new), growing the table
-    /// first when it is half full.
+    /// Inserts fp into the visited table (TRUE if new), growing the target
+    /// shard when it approaches its 80% load limit.
     fn insert(w: *Worker, fp: u64) !Visited.Found {
         const sh = w.sh;
         if (!sh.keyed) {
             const v = sh.visited;
-            if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+            if (v.needsGrow(fp, 1)) try v.growOverloaded(1);
             return if (v.insert(fp, w.cur_fp)) .new else .old;
         }
         while (true) {
@@ -1109,7 +1109,7 @@ const Worker = struct {
                 continue;
             }
             const v = sh.visited;
-            if (v.count.load(.monotonic) * 2 < v.slots.len) {
+            if (!v.needsGrow(fp, 1)) {
                 defer w.in_insert.store(false, .release);
                 return v.insertKeyed(fp, w.emitKey());
             }
@@ -1123,8 +1123,7 @@ const Worker = struct {
         if (sh.growing.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return; // another worker grows it
         defer sh.growing.store(false, .seq_cst);
         for (sh.workers) |*o| while (o.in_insert.load(.seq_cst)) std.atomic.spinLoopHint();
-        const v = sh.visited;
-        if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+        try sh.visited.growOverloaded(32);
     }
 };
 
@@ -1140,7 +1139,7 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
 fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     var res = Result{};
     const t_start = nowNs(opts.io);
-    var visited = try Visited.init(1 << 20);
+    var visited = try Visited.init(1 << 19);
     const nvars = p.m.variables.len;
     const pa = std.heap.page_allocator;
 
@@ -1206,9 +1205,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     const pool: []std.Thread = if (opts.threads > 1) try pa.alloc(std.Thread, opts.threads - 1) else &.{};
     defer if (opts.threads > 1) pa.free(pool);
     errdefer {
-        pa.free(visited.slots);
-        pa.free(visited.parents);
-        if (visited.fresh.len > 0) pa.free(visited.fresh);
+        visited.deinit();
         for (prev_bufs.items) |*b| b.deinit(pa);
         prev_bufs.deinit(pa);
         frontier.deinit(pa);
@@ -1228,7 +1225,6 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     // Early liveness: when the stored states have doubled since the last time,
     // look for a violation among the states expanded so far (see liveCheck).
     var next_live_check: usize = 20000;
-    var last_frontier: usize = 0;
     while (true) {
         // Collect the states the last step produced.
         for (prev_bufs.items) |*b| b.deinit(pa);
@@ -1283,13 +1279,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         }
 
         const t_res0 = nowNs(opts.io);
-        // room for what the level may add, from the distinct expansion ratio of
-        // the last one (when it adds more, the workers pause while it grows)
-        const est: usize = if (last_frontier > 0)
-            @min(frontier.items.len *| 4, @max(frontier.items.len, (frontier.items.len *| frontier.items.len) / last_frontier))
-        else
-            frontier.items.len *| 2;
-        try visited.reserve(est);
+        try visited.growOverloaded(32);
         const t_res1 = nowNs(opts.io);
         var fbytes: usize = 0;
         for (prev_bufs.items) |b| fbytes += b.items.len;
@@ -1316,7 +1306,6 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             workers[0].run();
             sh.level_barrier.wait(opts.io, opts.threads);
         }
-        last_frontier = frontier.items.len;
         const won = settle(workers, &res);
         for (workers) |*w| if (w.err) |e| {
             if (res.outcome == .ok or e == error.NeedVarHashes) return e;
@@ -1346,7 +1335,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
                 fbytes >> 20,                                   if (frontier.items.len > 0) fbytes / frontier.items.len else 0,
                 res.generated - gen_before,                     @as(f64, @floatFromInt(t_end - t_res1)) / 1e9,
                 @as(f64, @floatFromInt(t_res1 - t_res0)) / 1e9, visited.count.load(.monotonic),
-                visited.slots.len,                              (visited.slots.len * 16) >> 20,
+                visited.totalSlots(),                           visited.totalBytes() >> 20,
             });
         }
         if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
@@ -1393,9 +1382,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             sh.level_barrier.wait(opts.io, opts.threads);
             for (pool) |t| t.join();
         }
-        pa.free(visited.slots);
-        pa.free(visited.parents);
-        if (visited.fresh.len > 0) pa.free(visited.fresh);
+        visited.deinit();
         for (prev_bufs.items) |*b| b.deinit(pa);
         prev_bufs.deinit(pa);
         frontier.deinit(pa);
@@ -1541,7 +1528,8 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
     const recs = try pa.alloc(*const G.Records, workers.len);
     defer pa.free(recs);
     for (recs, workers) |*x, *w| x.* = &w.rec;
-    var built = G.build(visited.slots, visited.parents, n, recs, npw, p.view != null) catch |e| {
+    var shard_views: [Visited.num_shards]G.ShardSlice = undefined;
+    var built = G.buildSharded(visited.shardViews(&shard_views), n, recs, npw, p.view != null) catch |e| {
         if (partial and e == error.BrokenGraph) return false;
         return e;
     };

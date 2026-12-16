@@ -2691,7 +2691,7 @@ pub const RunOpts = struct {
     progress: bool = false,
     json: bool = false,
     /// Non-deterministic lock-free parallel BFS (skips keyed sort/merge/fixLevel)
-    fast: bool = false,
+    fast: bool = true,
     t0: std.Io.Timestamp = undefined,
 };
 
@@ -2873,40 +2873,111 @@ pub const Barrier = struct {
 /// that level found holds its key + 1 instead, `fresh` marks those slots, and
 /// the workers turn the keys into parents (`fixLevel`) once every key is read.
 pub const Visited = struct {
-    slots: []u64,
-    parents: []u64,
-    /// one bit per slot: claimed in the level being expanded (keyed only)
-    fresh: []u64 = &.{},
+    pub const num_shards = 256;
+    pub const shard_shift = 56;
+
+    pub const Shard = struct {
+        slots: []u64 = &.{},
+        parents: []u64 = &.{},
+        /// one bit per slot: claimed in the level being expanded (keyed only)
+        fresh: []u64 = &.{},
+        /// max entries before this shard grows (80% load factor, keeping >= 1024 free slots above 2048)
+        limit: usize = 0,
+        count: std.atomic.Value(usize) = .init(0),
+    };
+
+    shards: [num_shards]Shard = @splat(.{}),
+    keep_parents: bool = true,
+    is_keyed: bool = false,
     count: std.atomic.Value(usize) = .init(0),
+
+    inline fn shardLimit(n: usize) usize {
+        const eighty = (n * 4) / 5;
+        const safe = if (n > 1024) n - 1024 else n / 2;
+        return @min(eighty, safe);
+    }
+
+    pub inline fn shardIdx(fp: u64) usize {
+        return @intCast(fp >> shard_shift);
+    }
+
+    pub inline fn shardOf(v: *Visited, fp0: u64) *Shard {
+        return &v.shards[shardIdx(normFp(fp0))];
+    }
 
     pub fn init(n: usize) !Visited {
         return initOpts(n, true);
     }
 
     pub fn initOpts(n: usize, keep_parents: bool) !Visited {
-        const s = try std.heap.page_allocator.alloc(u64, n);
-        @memset(s, 0);
-        const p: []u64 = if (keep_parents) blk: {
-            const buf = try std.heap.page_allocator.alloc(u64, n);
-            @memset(buf, 0);
-            break :blk buf;
-        } else &.{};
-        return .{ .slots = s, .parents = p };
+        const pa = std.heap.page_allocator;
+        const want_per = @max(@as(usize, 2048), (n + num_shards - 1) / num_shards);
+        const per = std.math.ceilPowerOfTwoAssert(usize, want_per);
+        var v = Visited{ .keep_parents = keep_parents };
+        errdefer v.deinit();
+        const lim = shardLimit(per);
+        for (&v.shards) |*sd| {
+            const s = try pa.alloc(u64, per);
+            @memset(s, 0);
+            const p: []u64 = if (keep_parents) blk: {
+                const buf = try pa.alloc(u64, per);
+                @memset(buf, 0);
+                break :blk buf;
+            } else &.{};
+            sd.* = .{ .slots = s, .parents = p, .limit = lim };
+        }
+        return v;
     }
 
     pub fn deinit(v: *Visited) void {
         const pa = std.heap.page_allocator;
-        if (v.slots.len > 0) pa.free(v.slots);
-        if (v.parents.len > 0) pa.free(v.parents);
-        if (v.fresh.len > 0) pa.free(v.fresh);
-        v.* = .{ .slots = &.{}, .parents = &.{} };
+        for (&v.shards) |*sd| {
+            if (sd.slots.len > 0) pa.free(sd.slots);
+            if (sd.parents.len > 0) pa.free(sd.parents);
+            if (sd.fresh.len > 0) pa.free(sd.fresh);
+            sd.* = .{};
+        }
+        v.count.store(0, .monotonic);
     }
 
-    /// Keep the keyed order (several workers): allocates `fresh`.
+    pub fn totalSlots(v: *const Visited) usize {
+        var tot: usize = 0;
+        for (&v.shards) |*sd| tot += sd.slots.len;
+        return tot;
+    }
+
+    pub fn totalBytes(v: *const Visited) usize {
+        var tot: usize = 0;
+        for (&v.shards) |*sd| {
+            tot += sd.slots.len * @sizeOf(u64);
+            tot += sd.parents.len * @sizeOf(u64);
+            tot += sd.fresh.len * @sizeOf(u64);
+        }
+        return tot;
+    }
+
+    pub fn shardViews(v: *const Visited, out: *[num_shards]G.ShardSlice) []const G.ShardSlice {
+        for (&v.shards, out) |*sd, *dst| {
+            dst.* = .{ .slots = sd.slots, .parents = sd.parents };
+        }
+        return out;
+    }
+
+    /// Keep the keyed order (several workers): allocates `fresh` per shard.
     pub fn keyed(v: *Visited) !void {
-        if (v.fresh.len > 0) return;
-        v.fresh = try std.heap.page_allocator.alloc(u64, v.slots.len / 64);
-        @memset(v.fresh, 0);
+        if (v.is_keyed) return;
+        const pa = std.heap.page_allocator;
+        for (&v.shards) |*sd| {
+            if (sd.fresh.len > 0) continue;
+            sd.fresh = try pa.alloc(u64, sd.slots.len / 64);
+            @memset(sd.fresh, 0);
+        }
+        v.is_keyed = true;
+    }
+
+    pub inline fn needsGrow(v: *const Visited, fp0: u64, slack: usize) bool {
+        const sd = &v.shards[shardIdx(normFp(fp0))];
+        return sd.count.load(.monotonic) + slack >= sd.limit;
     }
 
     /// TRUE if fp was not there before. `parent` is normalised (or 0).
@@ -2916,20 +2987,22 @@ pub const Visited = struct {
         return true;
     }
 
-    /// Lock-free insert without touching the shared `count` cache line; caller
-    /// batches count updates once per chunk/batch to avoid multi-core RFO contention.
+    /// Lock-free insert without touching the global `count` cache line; caller
+    /// batches global count updates once per chunk/batch to avoid multi-core RFO contention.
     pub fn insertNoCount(v: *Visited, fp0: u64, parent: u64) bool {
         const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
+        const sd = &v.shards[shardIdx(fp)];
+        const mask = sd.slots.len - 1;
         var i: usize = @intCast(fp & mask);
         while (true) {
-            const cur = @atomicLoad(u64, &v.slots[i], .monotonic);
+            const cur = @atomicLoad(u64, &sd.slots[i], .monotonic);
             if (cur == fp) return false;
             if (cur == 0) {
-                if (@cmpxchgStrong(u64, &v.slots[i], 0, fp, .monotonic, .monotonic)) |actual| {
+                if (@cmpxchgStrong(u64, &sd.slots[i], 0, fp, .monotonic, .monotonic)) |actual| {
                     if (actual == fp) return false;
                 } else {
-                    if (v.parents.len > 0) v.parents[i] = parent;
+                    if (sd.parents.len > 0) sd.parents[i] = parent;
+                    _ = sd.count.fetchAdd(1, .monotonic);
                     return true;
                 }
             }
@@ -2937,8 +3010,8 @@ pub const Visited = struct {
         }
     }
 
-    inline fn isFresh(v: *const Visited, i: usize) bool {
-        return @atomicLoad(u64, &v.fresh[i / 64], .acquire) & (@as(u64, 1) << @intCast(i % 64)) != 0;
+    inline fn isFresh(sd: *const Shard, i: usize) bool {
+        return @atomicLoad(u64, &sd.fresh[i / 64], .acquire) & (@as(u64, 1) << @intCast(i % 64)) != 0;
     }
 
     /// What insertKeyed found: a state of an earlier level, or of this one
@@ -2949,21 +3022,23 @@ pub const Visited = struct {
     /// smaller key.
     pub fn insertKeyed(v: *Visited, fp0: u64, key: u64) Found {
         const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
+        const sd = &v.shards[shardIdx(fp)];
+        const mask = sd.slots.len - 1;
         var i: usize = @intCast(fp & mask);
         while (true) {
-            const cur = @atomicLoad(u64, &v.slots[i], .acquire);
-            if (cur == fp) return if (v.lowerKey(i, key)) .lowered else .old;
+            const cur = @atomicLoad(u64, &sd.slots[i], .acquire);
+            if (cur == fp) return if (lowerKey(sd, i, key)) .lowered else .old;
             if (cur == 0) {
                 // Marked before the CAS: whoever fills an empty slot now, it is
                 // a state of this level, and a thread that sees the fingerprint
                 // (acquire) sees the mark.
-                _ = @atomicRmw(u64, &v.fresh[i / 64], .Or, @as(u64, 1) << @intCast(i % 64), .release);
-                if (@cmpxchgStrong(u64, &v.slots[i], 0, fp, .acq_rel, .acquire)) |actual| {
-                    if (actual == fp) return if (v.lowerKey(i, key)) .lowered else .old;
+                _ = @atomicRmw(u64, &sd.fresh[i / 64], .Or, @as(u64, 1) << @intCast(i % 64), .release);
+                if (@cmpxchgStrong(u64, &sd.slots[i], 0, fp, .acq_rel, .acquire)) |actual| {
+                    if (actual == fp) return if (lowerKey(sd, i, key)) .lowered else .old;
                 } else {
                     // nobody lowers it before it is non-zero (lowerKey waits)
-                    @atomicStore(u64, &v.parents[i], key + 1, .release);
+                    @atomicStore(u64, &sd.parents[i], key + 1, .release);
+                    _ = sd.count.fetchAdd(1, .monotonic);
                     _ = v.count.fetchAdd(1, .monotonic);
                     return .new;
                 }
@@ -2974,22 +3049,21 @@ pub const Visited = struct {
 
     /// The parent slot of a state this level found keeps the smallest key:
     /// TRUE if that is now `key`.
-    fn lowerKey(v: *Visited, i: usize, key: u64) bool {
-        if (!v.isFresh(i)) return false; // found in an earlier level
+    fn lowerKey(sd: *Shard, i: usize, key: u64) bool {
+        if (!isFresh(sd, i)) return false; // found in an earlier level
         const k1 = key + 1;
         // the thread that claimed the slot writes its key right after the CAS
-        var q = @atomicLoad(u64, &v.parents[i], .acquire);
-        while (q == 0) : (q = @atomicLoad(u64, &v.parents[i], .acquire)) std.atomic.spinLoopHint();
-        while (k1 < q) q = @cmpxchgWeak(u64, &v.parents[i], q, k1, .acq_rel, .acquire) orelse return true;
+        var q = @atomicLoad(u64, &sd.parents[i], .acquire);
+        while (q == 0) : (q = @atomicLoad(u64, &sd.parents[i], .acquire)) std.atomic.spinLoopHint();
+        while (k1 < q) q = @cmpxchgWeak(u64, &sd.parents[i], q, k1, .acq_rel, .acquire) orelse return true;
         return false;
     }
 
-    fn slotOf(v: *const Visited, fp0: u64) ?usize {
-        const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
+    fn slotOf(sd: *const Shard, fp: u64) ?usize {
+        const mask = sd.slots.len - 1;
         var i: usize = @intCast(fp & mask);
         while (true) {
-            const cur = v.slots[i];
+            const cur = sd.slots[i];
             if (cur == fp) return i;
             if (cur == 0) return null;
             i = (i + 1) & mask;
@@ -2998,79 +3072,112 @@ pub const Visited = struct {
 
     /// The key of a state the level being expanded found (before fixLevel);
     /// Key.none if it is not one.
-    pub fn keyOf(v: *const Visited, fp: u64) u64 {
-        const i = v.slotOf(fp) orelse return Key.none;
-        if (v.fresh.len == 0 or !v.isFresh(i)) return Key.none;
-        return v.parents[i] - 1;
+    pub fn keyOf(v: *const Visited, fp0: u64) u64 {
+        const fp = normFp(fp0);
+        const sd = &v.shards[shardIdx(fp)];
+        const i = slotOf(sd, fp) orelse return Key.none;
+        if (sd.fresh.len == 0 or !isFresh(sd, i)) return Key.none;
+        return sd.parents[i] - 1;
     }
 
     /// After a keyed level, every key read: the parent of each state it found
     /// is the frontier state its key names (`level_fps[index]`). Part `part`
     /// of `parts`, so that the workers share it.
     pub fn fixLevel(v: *Visited, level_fps: []const u64, part: usize, parts: usize) void {
-        const from = v.fresh.len * part / parts;
-        const to = v.fresh.len * (part + 1) / parts;
-        for (v.fresh[from..to], from..) |*word, wi| {
-            var bits = word.*;
-            while (bits != 0) : (bits &= bits - 1) {
-                const i = wi * 64 + @ctz(bits);
-                v.parents[i] = level_fps[Key.index(v.parents[i] - 1)];
+        const from = num_shards * part / parts;
+        const to = num_shards * (part + 1) / parts;
+        for (v.shards[from..to]) |*sd| {
+            for (sd.fresh, 0..) |*word, wi| {
+                var bits = word.*;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const i = wi * 64 + @ctz(bits);
+                    sd.parents[i] = level_fps[Key.index(sd.parents[i] - 1)];
+                }
+                word.* = 0;
             }
-            word.* = 0;
         }
     }
 
     /// The parent fingerprint of a stored state (0: initial), null if absent.
     pub fn parentOf(v: *const Visited, fp0: u64) ?u64 {
-        if (v.parents.len == 0) return null;
+        if (!v.keep_parents) return null;
         const fp = normFp(fp0);
-        const mask = v.slots.len - 1;
-        var i: usize = @intCast(fp & mask);
-        while (true) {
-            const cur = v.slots[i];
-            if (cur == fp) return v.parents[i];
-            if (cur == 0) return null;
-            i = (i + 1) & mask;
+        const sd = &v.shards[shardIdx(fp)];
+        if (sd.parents.len == 0) return null;
+        const i = slotOf(sd, fp) orelse return null;
+        return sd.parents[i];
+    }
+
+    /// Doubles a single shard and immediately frees its old backing memory,
+    /// keeping peak resize memory overhead to 1/256th of the table.
+    fn growShard(v: *Visited, si: usize) !void {
+        const pa = std.heap.page_allocator;
+        const sd = &v.shards[si];
+        const old = sd.slots;
+        const old_p = sd.parents;
+        const old_f = sd.fresh;
+        const new_len = old.len * 2;
+        const new_slots = try pa.alloc(u64, new_len);
+        errdefer pa.free(new_slots);
+        @memset(new_slots, 0);
+        const new_parents: []u64 = if (old_p.len > 0) blk: {
+            const buf = try pa.alloc(u64, new_len);
+            @memset(buf, 0);
+            break :blk buf;
+        } else &.{};
+        errdefer if (new_parents.len > 0) pa.free(new_parents);
+        const new_fresh: []u64 = if (old_f.len > 0) blk: {
+            const buf = try pa.alloc(u64, new_len / 64);
+            @memset(buf, 0);
+            break :blk buf;
+        } else &.{};
+        const mask = new_len - 1;
+        if (old_p.len > 0) {
+            for (old, old_p, 0..) |fp, par, j| if (fp != 0) {
+                var i: usize = @intCast(fp & mask);
+                while (new_slots[i] != 0) i = (i + 1) & mask;
+                new_slots[i] = fp;
+                new_parents[i] = par;
+                if (old_f.len > 0 and old_f[j / 64] & (@as(u64, 1) << @intCast(j % 64)) != 0)
+                    new_fresh[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            };
+        } else {
+            for (old) |fp| if (fp != 0) {
+                var i: usize = @intCast(fp & mask);
+                while (new_slots[i] != 0) i = (i + 1) & mask;
+                new_slots[i] = fp;
+            };
+        }
+        sd.slots = new_slots;
+        sd.parents = new_parents;
+        sd.fresh = new_fresh;
+        sd.limit = shardLimit(new_len);
+        pa.free(old);
+        if (old_p.len > 0) pa.free(old_p);
+        if (old_f.len > 0) pa.free(old_f);
+    }
+
+    /// Grows only shards that reached their load limit (or are within 2% of it),
+    /// freeing each old shard immediately so resize spikes stay ~1/256th of total RAM.
+    pub fn growOverloaded(v: *Visited, slack: usize) !void {
+        for (&v.shards, 0..) |*sd, si| {
+            while (true) {
+                const c = sd.count.load(.monotonic);
+                const near = (sd.limit * 49) / 50;
+                if (c + slack < near) break;
+                try v.growShard(si);
+            }
         }
     }
 
-    /// Doubles the table when more than half of it could be used by the next
-    /// level. Single-threaded: between levels, or with the workers held at
-    /// the insert gate (the marks of a keyed level move with their states).
+    /// Ensures each shard has room for its share of `extra` additional entries
+    /// without exceeding its 80% load limit. Grows shards one at a time.
     pub fn reserve(v: *Visited, extra: usize) !void {
-        const pa = std.heap.page_allocator;
-        while ((v.count.load(.monotonic) + extra) * 2 > v.slots.len) {
-            const old = v.slots;
-            const old_p = v.parents;
-            const old_f = v.fresh;
-            const has_p = old_p.len > 0;
-            const count = v.count.load(.monotonic);
-            v.* = try initOpts(old.len * 2, has_p);
-            v.count.store(count, .monotonic);
-            if (old_f.len > 0) {
-                v.fresh = try pa.alloc(u64, v.slots.len / 64);
-                @memset(v.fresh, 0);
+        const per_extra = if (extra == 0) 0 else (extra + num_shards - 1) / num_shards;
+        for (&v.shards, 0..) |*sd, si| {
+            while (sd.count.load(.monotonic) + per_extra >= sd.limit) {
+                try v.growShard(si);
             }
-            const mask = v.slots.len - 1;
-            if (has_p) {
-                for (old, old_p, 0..) |fp, par, j| if (fp != 0) {
-                    var i: usize = @intCast(fp & mask);
-                    while (v.slots[i] != 0) i = (i + 1) & mask;
-                    v.slots[i] = fp;
-                    v.parents[i] = par;
-                    if (old_f.len > 0 and old_f[j / 64] & (@as(u64, 1) << @intCast(j % 64)) != 0)
-                        v.fresh[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-                };
-                pa.free(old_p);
-            } else {
-                for (old) |fp| if (fp != 0) {
-                    var i: usize = @intCast(fp & mask);
-                    while (v.slots[i] != 0) i = (i + 1) & mask;
-                    v.slots[i] = fp;
-                };
-            }
-            pa.free(old);
-            if (old_f.len > 0) pa.free(old_f);
         }
     }
 
@@ -3078,12 +3185,13 @@ pub const Visited = struct {
     pub fn path(v: *const Visited, a: std.mem.Allocator, fp: u64) ![]u64 {
         var rev: std.ArrayList(u64) = .empty;
         var cur = normFp(fp);
+        const max_steps = v.count.load(.monotonic) + 1;
         while (true) {
             try rev.append(a, cur);
             const par = v.parentOf(cur) orelse return error.BrokenTrace;
             if (par == 0) break;
             cur = par;
-            if (rev.items.len > v.slots.len) return error.BrokenTrace;
+            if (rev.items.len > max_steps) return error.BrokenTrace;
         }
         std.mem.reverse(u64, rev.items);
         return rev.items;
@@ -3295,12 +3403,12 @@ pub fn Search(comptime S: type) type {
                 const sh = w.sh;
                 if (sh.threads <= 1) {
                     const v = sh.visited;
-                    if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+                    if (v.needsGrow(fp, 1)) try v.growOverloaded(1);
                     return v.insert(fp, w.cur_fp);
                 }
                 while (true) {
                     const v = sh.visited;
-                    if (!sh.growing.load(.monotonic) and v.count.load(.monotonic) * 2 < v.slots.len) {
+                    if (!sh.growing.load(.monotonic) and !v.needsGrow(fp, 1)) {
                         if (!sh.keyed) return v.insert(fp, w.cur_fp);
                         return switch (v.insertKeyed(fp, w.emitKey())) {
                             .old => false,
@@ -3320,8 +3428,7 @@ pub fn Search(comptime S: type) type {
                 if (sh.growing.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return;
                 defer sh.growing.store(false, .seq_cst);
                 for (sh.workers) |*o| while (o.in_insert.load(.seq_cst)) std.atomic.spinLoopHint();
-                const v = sh.visited;
-                if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+                try sh.visited.growOverloaded(batch_cap);
             }
 
             /// How many states this worker stored in the level just done.
@@ -3393,21 +3500,36 @@ pub fn Search(comptime S: type) type {
                 if (n == 0) return;
                 w.batch_len = 0;
                 const sh = w.sh;
+                const v = sh.visited;
                 if (sh.threads <= 1) {
-                    const v = sh.visited;
-                    if ((v.count.load(.monotonic) + n) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+                    for (w.batch[0..n]) |item| {
+                        if (v.needsGrow(item.fp, n)) {
+                            try v.growOverloaded(n);
+                            break;
+                        }
+                    }
                 } else {
-                    while (sh.growing.load(.monotonic) or (sh.visited.count.load(.monotonic) + n) * 2 >= sh.visited.slots.len) {
+                    while (true) {
+                        if (!sh.growing.load(.monotonic)) {
+                            var need = false;
+                            for (w.batch[0..n]) |item| {
+                                if (v.needsGrow(item.fp, n)) {
+                                    need = true;
+                                    break;
+                                }
+                            }
+                            if (!need) break;
+                        }
                         w.in_insert.store(false, .seq_cst);
                         try w.grow();
                         w.acquireInsert();
                     }
                 }
-                const v = sh.visited;
-                const mask = v.slots.len - 1;
                 for (w.batch[0..n]) |item| {
-                    const slot: usize = @intCast(normFp(item.fp) & mask);
-                    @prefetch(&v.slots[slot], .{ .rw = .read, .locality = 1, .cache = .data });
+                    const fp = normFp(item.fp);
+                    const sd = &v.shards[Visited.shardIdx(fp)];
+                    const slot: usize = @intCast(fp & (sd.slots.len - 1));
+                    @prefetch(&sd.slots[slot], .{ .rw = .read, .locality = 1, .cache = .data });
                 }
                 var c = Ctx{ .a = w.arena.allocator() };
                 const saved_ctx = w.ctx;
@@ -4082,7 +4204,7 @@ pub fn Search(comptime S: type) type {
         fn runMode(opts: RunOpts, comptime use_dense: bool, comptime keep_parents: bool) !Result(S) {
             const threads = opts.threads;
             var res = Result(S){};
-            var visited: Visited = if (use_dense) .{ .slots = &.{}, .parents = &.{} } else try Visited.initOpts(1 << 20, keep_parents);
+            var visited: Visited = if (use_dense) .{} else try Visited.initOpts(1 << 19, keep_parents);
             defer if (!use_dense and !keep_parents and res.outcome != .ok and res.outcome != .bound) visited.deinit();
             var dense: DenseVisited = if (use_dense) try DenseVisited.init(S.dense_space) else .{};
             defer if (use_dense) dense.deinit();
@@ -4186,7 +4308,6 @@ pub fn Search(comptime S: type) type {
             // Early liveness: when the stored states have doubled since the last
             // time, look for a violation among the states expanded so far.
             var next_live_check: usize = 20000;
-            var last_frontier: usize = 0;
             while (true) {
                 var level_count: usize = 0;
                 if (use_fixed_shards) {
@@ -4253,13 +4374,8 @@ pub fn Search(comptime S: type) type {
                     break;
                 }
                 if (!use_dense) {
-                    const est: usize = if (last_frontier > 0)
-                        @min(level_count *| 4, @max(level_count, (level_count *| level_count) / last_frontier))
-                    else
-                        level_count *| 2;
-                    try visited.reserve(est);
+                    try visited.growOverloaded(batch_cap);
                 }
-                last_frontier = level_count;
                 sh.frontier = frontier.items;
                 sh.cursor.store(0, .monotonic);
                 sh.fail_key.store(Key.none, .monotonic);
@@ -4445,7 +4561,8 @@ pub fn Search(comptime S: type) type {
             const recs = try pa.alloc(*const G.Records, workers.len);
             defer pa.free(recs);
             for (recs, workers) |*x, *w| x.* = &w.rec;
-            var built = G.build(visited.slots, visited.parents, n, recs, npw, S.has_view) catch |e| {
+            var shard_views: [Visited.num_shards]G.ShardSlice = undefined;
+            var built = G.buildSharded(visited.shardViews(&shard_views), n, recs, npw, S.has_view) catch |e| {
                 if (partial and e == error.BrokenGraph) return false;
                 return e;
             };
@@ -4930,6 +5047,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             ro.progress = true;
         } else if (std.mem.eql(u8, x, "-fast") or std.mem.eql(u8, x, "--fast")) {
             ro.fast = true;
+        } else if (std.mem.eql(u8, x, "-deterministic") or std.mem.eql(u8, x, "--deterministic")) {
+            ro.fast = false;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-simulate")) {
             i += 1;
             sim_mode = true;
@@ -5296,4 +5415,55 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     try w.print("Finished in {d:.2} s ({d:.1} M states/s).\n", .{ secs, rate });
     try w.flush();
     return code;
+}
+
+test "Visited sharded growth preserves entries, parents, and keyed fixLevel" {
+    // 1. Without parents (safety BFS default): grow several shards past 2048 -> 4096 -> 8192
+    {
+        var v = try Visited.initOpts(1 << 18, false);
+        defer v.deinit();
+        const n: u64 = 12000;
+        // Concentrate entries into shard 0 (top 8 bits = 0) and shard 42 to force multi-doubling
+        var i: u64 = 1;
+        while (i <= n) : (i += 1) {
+            const shard: u64 = if (i & 1 == 0) 0 else 42;
+            const fp = (shard << 56) | (mix(0x12345678, i) & 0x00ff_ffff_ffff_ffff);
+            if (v.needsGrow(fp, 1)) try v.growOverloaded(1);
+            try std.testing.expect(v.insert(fp, 0));
+        }
+        try std.testing.expectEqual(@as(usize, n), v.count.load(.monotonic));
+        try std.testing.expect(v.shards[0].slots.len >= 8192);
+        try std.testing.expect(v.shards[42].slots.len >= 8192);
+        // Untouched shards must NOT have grown!
+        try std.testing.expectEqual(@as(usize, 2048), v.shards[1].slots.len);
+        // Duplicate check after multiple shard resizes
+        i = 1;
+        while (i <= n) : (i += 1) {
+            const shard: u64 = if (i & 1 == 0) 0 else 42;
+            const fp = (shard << 56) | (mix(0x12345678, i) & 0x00ff_ffff_ffff_ffff);
+            try std.testing.expect(!v.insert(fp, 0));
+        }
+    }
+    // 2. With parents + keyed + fixLevel across shard growth
+    {
+        var v = try Visited.initOpts(1 << 18, true);
+        defer v.deinit();
+        try v.keyed();
+        const root_fp = mix(99, 1);
+        try std.testing.expect(v.insert(root_fp, 0));
+        const level_fps = [_]u64{normFp(root_fp)};
+        var fps: [3000]u64 = undefined;
+        for (&fps, 0..) |*slot, k| {
+            // All in shard 7 to force shard growth while `fresh` bits are live
+            const fp = (@as(u64, 7) << 56) | (mix(777, @intCast(k + 1)) & 0x00ff_ffff_ffff_ffff);
+            slot.* = fp;
+            if (v.needsGrow(fp, 1)) try v.growOverloaded(1);
+            try std.testing.expectEqual(Visited.Found.new, v.insertKeyed(fp, Key.of(0, @intCast(k))));
+        }
+        v.fixLevel(&level_fps, 0, 2);
+        v.fixLevel(&level_fps, 1, 2);
+        for (fps) |fp| {
+            try std.testing.expectEqual(@as(?u64, normFp(root_fp)), v.parentOf(fp));
+        }
+    }
 }

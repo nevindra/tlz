@@ -142,7 +142,8 @@ tlz [check] [options] SPEC[.tla]
   -budget SECS        interpreter time before compiling (default 2)
   -interp             interpreter only
   -compiled           compiled only
-  -fast               non-deterministic parallel BFS (batched prefetch, faster on many cores)
+  -fast               parallel safety BFS (default; kept for compatibility)
+  -deterministic      match 1-worker violation tie-breaking across -workers N
   -auto-symmetry      auto-detect symmetric model-value CONSTANT sets (sound for safety/deadlock)
   -v                  say which path was taken (and auto-symmetry orbits detected)
   -coverage           report states found per action and warn about actions never enabled
@@ -164,13 +165,13 @@ server. Compiled binaries are cached in `$TLZ_CACHE`, or in `~/.cache/tlz` if th
 
 | scenario | recommended command | why |
 |---|---|---|
-| Everyday check / unknown size | `tlz check Spec.tla` | Hybrid mode: finishes small specs in milliseconds in the interpreter, compiles big ones automatically |
+| Everyday check / unknown size | `tlz check Spec.tla` | Hybrid mode: finishes small specs in milliseconds in the interpreter, compiles big ones with batched `@prefetch`, sharded visited table, and lazy parent replay |
 | Small spec / fast edit-check loop | `tlz -interp Spec.tla` | Skips Zig compilation overhead completely; repeatable timing |
-| Large safety spec (1M–100M+ states) | `tlz -compiled -fast Spec.tla` | Skips 2 s interpreter budget; enables 32-way batched `@prefetch` probing and zero-copy frontier shards |
-| Symmetric protocol (model-value `CONSTANTS`) | `tlz -fast -auto-symmetry Spec.tla` | Soundly detects symmetric constant sets (`Nodes`, `Key`, `Val`, `TxId`) for 10×–40,000× state & RAM reduction |
-| Deterministic counterexample order (CI / diffing) | `tlz check Spec.tla` (no `-fast`) | Multi-worker keyed BFS guarantees the exact same first counterexample trace as 1 worker |
+| Large safety spec (1M–100M+ states) | `tlz -compiled Spec.tla` | Skips 2 s interpreter budget and runs the cached native binary directly |
+| Symmetric protocol (model-value `CONSTANTS`) | `tlz -auto-symmetry Spec.tla` | Soundly detects symmetric constant sets (`Nodes`, `Key`, `Val`, `TxId`) for 10×–40,000× state & RAM reduction |
+| Deterministic counterexample order (CI / diffing) | `tlz -deterministic Spec.tla` | Multi-worker keyed BFS guarantees the exact same first counterexample trace as 1 worker |
 | Huge / unbounded state space | `tlz -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel random walks (automatically compiled for large step budgets) |
-| Coding agents / scripts | `tlz -json -timeout 120 -fast Spec.tla` | Bounded run, schema-2 JSON on the last line of stdout |
+| Coding agents / scripts | `tlz -json -timeout 120 Spec.tla` | Bounded run, schema-2 JSON on the last line of stdout |
 
 ### Exit codes
 
