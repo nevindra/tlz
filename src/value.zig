@@ -166,6 +166,7 @@ pub fn cmp(a: Value, b: Value) std.math.Order {
 
 fn cmpSlices(a: []const Value, b: []const Value) std.math.Order {
     if (a.len != b.len) return std.math.order(a.len, b.len);
+    if (a.ptr == b.ptr) return .eq;
     for (a, b) |x, y| {
         const o = cmp(x, y);
         if (o != .eq) return o;
@@ -270,28 +271,65 @@ pub fn setMinus(a: std.mem.Allocator, x: []const Value, y: []const Value) ![]con
         return out;
     }
     const out = try a.alloc(Value, x.len);
+    var i: usize = 0;
+    var j: usize = 0;
     var k: usize = 0;
-    for (x) |v| if (!member(y, v)) {
-        out[k] = v;
-        k += 1;
+    while (i < x.len and j < y.len) switch (cmp(x[i], y[j])) {
+        .lt => {
+            out[k] = x[i];
+            k += 1;
+            i += 1;
+        },
+        .gt => j += 1,
+        .eq => {
+            i += 1;
+            j += 1;
+        },
     };
+    if (i < x.len) {
+        const rem = x.len - i;
+        @memcpy(out[k .. k + rem], x[i..]);
+        k += rem;
+    }
     return out[0..k];
 }
 
 pub fn setInter(a: std.mem.Allocator, x: []const Value, y: []const Value) ![]const Value {
+    if (x.len == 0 or y.len == 0) return &.{};
     const out = try a.alloc(Value, @min(x.len, y.len));
+    var i: usize = 0;
+    var j: usize = 0;
     var k: usize = 0;
-    for (x) |v| if (member(y, v)) {
-        out[k] = v;
-        k += 1;
+    while (i < x.len and j < y.len) switch (cmp(x[i], y[j])) {
+        .lt => i += 1,
+        .gt => j += 1,
+        .eq => {
+            out[k] = x[i];
+            k += 1;
+            i += 1;
+            j += 1;
+        },
     };
     return out[0..k];
 }
 
 pub fn subseteq(x: []const Value, y: []const Value) bool {
     if (x.len > y.len) return false;
-    for (x) |v| if (!member(y, v)) return false;
-    return true;
+    if (x.len == 0 or x.ptr == y.ptr) return true;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < x.len and j < y.len) {
+        if (x.len - i > y.len - j) return false;
+        switch (cmp(x[i], y[j])) {
+            .lt => return false,
+            .gt => j += 1,
+            .eq => {
+                i += 1;
+                j += 1;
+            },
+        }
+    }
+    return i == x.len;
 }
 
 /// f[k], or null when k is outside the domain.
@@ -311,8 +349,10 @@ pub fn apply(f: *const Func, k: Value) ?Value {
 // canonical), so a state's fingerprint needs no serialization.
 
 pub inline fn mix(h: u64, x: u64) u64 {
-    const m = @as(u128, h ^ x) *% 0x9E3779B97F4A7C15;
-    return @as(u64, @truncate(m)) ^ @as(u64, @truncate(m >> 64)) ^ 0x2545F4914F6CDD1D;
+    var z = (h +% 0x9e3779b97f4a7c15) ^ x;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
 }
 
 pub fn hash(h0: u64, v: Value) u64 {
@@ -336,11 +376,34 @@ pub fn hash(h0: u64, v: Value) u64 {
 
 // ------------------------------------------------------------- serialization
 //
-// tag byte, then: bool 1 byte, int 8 bytes, str/model 4 bytes,
-// set/seq u32 count + items, func u32 count + key,value pairs; a func with a
-// shape is tag `shaped_tag`, u32 shape id, then its values.
+// Compact varint + ZigZag encoding: tag byte, then varint-encoded payload.
+// A func with an interned shape is `shaped_tag`, varint shape id, then vals.
 
 const shaped_tag: u8 = 0xF0;
+
+inline fn zig(x: i64) u64 {
+    return @bitCast((x << 1) ^ (x >> 63));
+}
+
+inline fn unzig(z: u64) i64 {
+    return @bitCast((z >> 1) ^ (0 -% (z & 1)));
+}
+
+fn varLen(x0: u64) usize {
+    var x = x0;
+    var n: usize = 1;
+    while (x >= 0x80) : (x >>= 7) n += 1;
+    return n;
+}
+
+fn putVar(out: *std.ArrayList(u8), x0: u64) void {
+    var x = x0;
+    while (x >= 0x80) {
+        out.appendAssumeCapacity(@as(u8, @truncate(x)) | 0x80);
+        x >>= 7;
+    }
+    out.appendAssumeCapacity(@truncate(x));
+}
 
 pub fn serialize(out: *std.ArrayList(u8), a: std.mem.Allocator, v: Value) !void {
     try out.ensureUnusedCapacity(a, encodedLen(v));
@@ -350,18 +413,21 @@ pub fn serialize(out: *std.ArrayList(u8), a: std.mem.Allocator, v: Value) !void 
 pub fn encodedLen(v: Value) usize {
     return 1 + switch (v) {
         .boolean => @as(usize, 1),
-        .int => 8,
-        .str, .model => 4,
+        .int => |x| varLen(zig(x)),
+        .str, .model => |x| varLen(x),
         .set, .seq => |xs| blk: {
-            var n: usize = 4;
+            var n: usize = varLen(xs.len);
             for (xs) |x| n += encodedLen(x);
             break :blk n;
         },
         .func => |f| blk: {
-            var n: usize = 4;
-            if (f.shape == 0) for (f.keys) |k| {
-                n += encodedLen(k);
-            };
+            if (f.shape != 0) {
+                var n: usize = varLen(f.shape);
+                for (f.vals) |x| n += encodedLen(x);
+                break :blk n;
+            }
+            var n: usize = varLen(f.keys.len);
+            for (f.keys) |k| n += encodedLen(k);
             for (f.vals) |x| n += encodedLen(x);
             break :blk n;
         },
@@ -371,23 +437,21 @@ pub fn encodedLen(v: Value) usize {
 fn writeAssume(out: *std.ArrayList(u8), v: Value) void {
     if (v == .func and v.func.shape != 0) {
         out.appendAssumeCapacity(shaped_tag);
-        out.appendSliceAssumeCapacity(std.mem.asBytes(&v.func.shape));
+        putVar(out, v.func.shape);
         for (v.func.vals) |x| writeAssume(out, x);
         return;
     }
     out.appendAssumeCapacity(@backingInt(std.meta.activeTag(v)));
     switch (v) {
         .boolean => |b| out.appendAssumeCapacity(@intFromBool(b)),
-        .int => |x| out.appendSliceAssumeCapacity(std.mem.asBytes(&x)),
-        .str, .model => |x| out.appendSliceAssumeCapacity(std.mem.asBytes(&x)),
+        .int => |x| putVar(out, zig(x)),
+        .str, .model => |x| putVar(out, x),
         .set, .seq => |xs| {
-            const n: u32 = @intCast(xs.len);
-            out.appendSliceAssumeCapacity(std.mem.asBytes(&n));
+            putVar(out, xs.len);
             for (xs) |x| writeAssume(out, x);
         },
         .func => |f| {
-            const n: u32 = @intCast(f.keys.len);
-            out.appendSliceAssumeCapacity(std.mem.asBytes(&n));
+            putVar(out, f.keys.len);
             for (f.keys, f.vals) |k, x| {
                 writeAssume(out, k);
                 writeAssume(out, x);
@@ -400,16 +464,22 @@ pub const Reader = struct {
     b: []const u8,
     i: usize = 0,
 
-    fn int(r: *Reader, comptime T: type) T {
-        const x = std.mem.readInt(T, r.b[r.i..][0..@sizeOf(T)], .little);
-        r.i += @sizeOf(T);
-        return x;
+    fn getVar(r: *Reader) u64 {
+        var x: u64 = 0;
+        var shift: u6 = 0;
+        while (true) {
+            const byte = r.b[r.i];
+            r.i += 1;
+            x |= @as(u64, byte & 0x7f) << shift;
+            if (byte < 0x80) return x;
+            shift += 7;
+        }
     }
 
     pub fn read(r: *Reader, a: std.mem.Allocator) !Value {
         if (r.b[r.i] == shaped_tag) {
             r.i += 1;
-            const id = r.int(u32);
+            const id: u32 = @intCast(r.getVar());
             const ks = shapes.get(id).keys;
             const vs = try a.alloc(Value, ks.len);
             for (vs) |*x| x.* = try r.read(a);
@@ -424,17 +494,17 @@ pub const Reader = struct {
                 r.i += 1;
                 return .{ .boolean = r.b[r.i - 1] != 0 };
             },
-            .int => return .{ .int = r.int(i64) },
-            .str => return .{ .str = r.int(u32) },
-            .model => return .{ .model = r.int(u32) },
+            .int => return .{ .int = unzig(r.getVar()) },
+            .str => return .{ .str = @intCast(r.getVar()) },
+            .model => return .{ .model = @intCast(r.getVar()) },
             .set, .seq => {
-                const n = r.int(u32);
+                const n: usize = @intCast(r.getVar());
                 const xs = try a.alloc(Value, n);
                 for (xs) |*x| x.* = try r.read(a);
                 return if (tag == .set) .{ .set = xs } else .{ .seq = xs };
             },
             .func => {
-                const n = r.int(u32);
+                const n: usize = @intCast(r.getVar());
                 const ks = try a.alloc(Value, n);
                 const vs = try a.alloc(Value, n);
                 for (ks, vs) |*k, *x| {

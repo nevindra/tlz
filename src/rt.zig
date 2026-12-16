@@ -155,8 +155,10 @@ fn lessThan(comptime T: type) fn (void, T, T) bool {
 // -------------------------------------------------------------------- hash
 
 pub inline fn mix(h: u64, x: u64) u64 {
-    const m = @as(u128, h ^ x) *% 0x9E3779B97F4A7C15;
-    return @as(u64, @truncate(m)) ^ @as(u64, @truncate(m >> 64)) ^ 0x2545F4914F6CDD1D;
+    var z = (h +% 0x9e3779b97f4a7c15) ^ x;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
 }
 
 pub fn hash(comptime T: type, h: u64, v: T) u64 {
@@ -171,11 +173,86 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
         },
         .@"struct" => |s| {
             var x = h;
-            inline for (s.field_names, s.field_types) |f, FT| x = hash(FT, x, @field(v, f));
+            if (comptime @hasField(T, "$has")) {
+                x = hash(i64, x, v.@"$has");
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    if (comptime i == 0) continue;
+                    if (present(T, v, i)) x = hash(FT, x, @field(v, f));
+                }
+            } else {
+                inline for (s.field_names, s.field_types) |f, FT| x = hash(FT, x, @field(v, f));
+            }
             return x;
         },
         else => @compileError("no hash on " ++ @typeName(T)),
     }
+}
+
+/// Lock-free intern table for Fn(K, V) domain key slices, so frontier states
+/// store a compact varint shape ID instead of repeating domain keys.
+fn FnShapes(comptime K: type) type {
+    return struct {
+        const shape_cap = 4096;
+        const max_keys = 64;
+        const Entry = struct { keys: []const K, kh: u64 };
+        var entries: [shape_cap]Entry = undefined;
+        var slots: [2 * shape_cap]u32 = @splat(0);
+        var len: u32 = 1; // 0 = not interned
+        var lock: std.atomic.Value(bool) = .init(false);
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+
+        fn copyVal(comptime T: type, a: std.mem.Allocator, v: T) !T {
+            switch (@typeInfo(T)) {
+                .bool, .int, .@"enum" => return v,
+                .pointer => |p| {
+                    const out = try a.alloc(p.child, v.len);
+                    for (out, v) |*d, e| d.* = try copyVal(p.child, a, e);
+                    return out;
+                },
+                .@"struct" => |s| {
+                    var res: T = undefined;
+                    inline for (s.field_names, s.field_types) |f, FT| {
+                        @field(res, f) = try copyVal(FT, a, @field(v, f));
+                    }
+                    return res;
+                },
+                else => @compileError("cannot copy " ++ @typeName(T)),
+            }
+        }
+
+        fn find(ks: []const K, kh: u64) struct { id: u32, slot: usize } {
+            var i: usize = @intCast(kh & (2 * shape_cap - 1));
+            while (true) : (i = (i + 1) & (2 * shape_cap - 1)) {
+                const id = @atomicLoad(u32, &slots[i], .acquire);
+                if (id == 0) return .{ .id = 0, .slot = i };
+                const e = entries[id];
+                if (e.kh == kh and eql([]const K, e.keys, ks)) return .{ .id = id, .slot = i };
+            }
+        }
+
+        fn intern(ks: []const K) u32 {
+            if (ks.len > max_keys) return 0;
+            const kh = hash([]const K, 0x6b65797368617065, ks);
+            const hit = find(ks, kh).id;
+            if (hit != 0) return hit;
+            while (lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+            defer lock.store(false, .release);
+            const r = find(ks, kh);
+            if (r.id != 0) return r.id;
+            if (len == shape_cap) return 0;
+            const sa = arena.allocator();
+            const copy = copyVal([]const K, sa, ks) catch return 0;
+            const id = len;
+            entries[id] = .{ .keys = copy, .kh = kh };
+            len += 1;
+            @atomicStore(u32, &slots[r.slot], id, .release);
+            return id;
+        }
+
+        inline fn get(id: u32) []const K {
+            return entries[id].keys;
+        }
+    };
 }
 
 // ---------------------------------------------------------------- encoding
@@ -201,18 +278,43 @@ inline fn zig(x: i64) u64 {
 }
 
 pub fn encodedLen(comptime T: type, v: T) usize {
+    return encodedLenImpl(T, v, false);
+}
+
+pub fn stateLen(comptime T: type, v: T) usize {
+    return encodedLenImpl(T, v, true);
+}
+
+fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
     switch (@typeInfo(T)) {
         .bool => return 1,
         .int => return varLen(zig(v)),
         .@"enum" => return varLen(encodeAtom(@backingInt(v))),
         .pointer => |p| {
             var n = varLen(v.len);
-            for (v) |e| n += encodedLen(p.child, e);
+            for (v) |e| n += encodedLenImpl(p.child, e, compact);
             return n;
         },
         .@"struct" => |s| {
+            if (comptime compact and isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const sid = FnShapes(KT).intern(v.keys);
+                var n = varLen(sid);
+                if (sid == 0) n += encodedLenImpl([]const KT, v.keys, true);
+                for (v.vals) |e| n += encodedLenImpl(VT, e, true);
+                return n;
+            }
+            if (comptime compact and @hasField(T, "$has")) {
+                var n = encodedLenImpl(i64, v.@"$has", true);
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    if (comptime i == 0) continue;
+                    if (present(T, v, i)) n += encodedLenImpl(FT, @field(v, f), true);
+                }
+                return n;
+            }
             var n: usize = 0;
-            inline for (s.field_names, s.field_types) |f, FT| n += encodedLen(FT, @field(v, f));
+            inline for (s.field_names, s.field_types) |f, FT| n += encodedLenImpl(FT, @field(v, f), compact);
             return n;
         },
         else => @compileError("cannot encode " ++ @typeName(T)),
@@ -220,16 +322,41 @@ pub fn encodedLen(comptime T: type, v: T) usize {
 }
 
 pub fn write(comptime T: type, out: *std.ArrayList(u8), v: T) void {
+    writeImpl(T, out, v, false);
+}
+
+pub fn writeState(comptime T: type, out: *std.ArrayList(u8), v: T) void {
+    writeImpl(T, out, v, true);
+}
+
+fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: bool) void {
     switch (@typeInfo(T)) {
         .bool => out.appendAssumeCapacity(@intFromBool(v)),
         .int => putVar(out, zig(v)),
         .@"enum" => putVar(out, encodeAtom(@backingInt(v))),
         .pointer => |p| {
             putVar(out, v.len);
-            for (v) |e| write(p.child, out, e);
+            for (v) |e| writeImpl(p.child, out, e, compact);
         },
         .@"struct" => |s| {
-            inline for (s.field_names, s.field_types) |f, FT| write(FT, out, @field(v, f));
+            if (comptime compact and isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const sid = FnShapes(KT).intern(v.keys);
+                putVar(out, sid);
+                if (sid == 0) writeImpl([]const KT, out, v.keys, true);
+                for (v.vals) |e| writeImpl(VT, out, e, true);
+                return;
+            }
+            if (comptime compact and @hasField(T, "$has")) {
+                writeImpl(i64, out, v.@"$has", true);
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    if (comptime i == 0) continue;
+                    if (present(T, v, i)) writeImpl(FT, out, @field(v, f), true);
+                }
+                return;
+            }
+            inline for (s.field_names, s.field_types) |f, FT| writeImpl(FT, out, @field(v, f), compact);
         },
         else => @compileError("cannot encode " ++ @typeName(T)),
     }
@@ -252,6 +379,14 @@ pub const Reader = struct {
     }
 
     pub fn read(r: *Reader, comptime T: type, a: std.mem.Allocator) !T {
+        return r.readImpl(T, a, false);
+    }
+
+    pub fn readState(r: *Reader, comptime T: type, a: std.mem.Allocator) !T {
+        return r.readImpl(T, a, true);
+    }
+
+    fn readImpl(r: *Reader, comptime T: type, a: std.mem.Allocator, comptime compact: bool) !T {
         switch (@typeInfo(T)) {
             .bool => {
                 r.i += 1;
@@ -265,12 +400,30 @@ pub const Reader = struct {
             .pointer => |p| {
                 const n = r.getVar();
                 const xs = try a.alloc(p.child, n);
-                for (xs) |*x| x.* = try r.read(p.child, a);
+                for (xs) |*x| x.* = try r.readImpl(p.child, a, compact);
                 return xs;
             },
             .@"struct" => |s| {
+                if (comptime compact and isFn(T)) {
+                    const KT = @typeInfo(@FieldType(T, "keys")).pointer.child;
+                    const VT = @typeInfo(@FieldType(T, "vals")).pointer.child;
+                    const sid: u32 = @intCast(r.getVar());
+                    const ks = if (sid != 0) FnShapes(KT).get(sid) else try r.readImpl([]const KT, a, true);
+                    const vs = try a.alloc(VT, ks.len);
+                    for (vs) |*x| x.* = try r.readImpl(VT, a, true);
+                    return .{ .keys = ks, .vals = vs };
+                }
+                if (comptime compact and @hasField(T, "$has")) {
+                    var v: T = undefined;
+                    v.@"$has" = try r.readImpl(i64, a, true);
+                    inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                        if (comptime i == 0) continue;
+                        @field(v, f) = if (present(T, v, i)) try r.readImpl(FT, a, true) else zero(FT);
+                    }
+                    return v;
+                }
                 var v: T = undefined;
-                inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = try r.read(FT, a);
+                inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = try r.readImpl(FT, a, compact);
                 return v;
             },
             else => @compileError("cannot decode " ++ @typeName(T)),
@@ -361,20 +514,44 @@ pub fn cup(comptime T: type, a: std.mem.Allocator, x: []const T, y: []const T) !
 pub fn minus(comptime T: type, a: std.mem.Allocator, x: []const T, y: []const T) ![]const T {
     if (x.len == 0 or y.len == 0) return x;
     const out = try a.alloc(T, x.len);
+    var i: usize = 0;
+    var j: usize = 0;
     var k: usize = 0;
-    for (x) |v| if (!member(T, y, v)) {
-        out[k] = v;
-        k += 1;
+    while (i < x.len and j < y.len) switch (cmp(T, x[i], y[j])) {
+        .lt => {
+            out[k] = x[i];
+            k += 1;
+            i += 1;
+        },
+        .gt => j += 1,
+        .eq => {
+            i += 1;
+            j += 1;
+        },
     };
+    if (i < x.len) {
+        const rem = x.len - i;
+        @memcpy(out[k .. k + rem], x[i..]);
+        k += rem;
+    }
     return out[0..k];
 }
 
 pub fn cap(comptime T: type, a: std.mem.Allocator, x: []const T, y: []const T) ![]const T {
+    if (x.len == 0 or y.len == 0) return &.{};
     const out = try a.alloc(T, @min(x.len, y.len));
+    var i: usize = 0;
+    var j: usize = 0;
     var k: usize = 0;
-    for (x) |v| if (member(T, y, v)) {
-        out[k] = v;
-        k += 1;
+    while (i < x.len and j < y.len) switch (cmp(T, x[i], y[j])) {
+        .lt => i += 1,
+        .gt => j += 1,
+        .eq => {
+            out[k] = x[i];
+            k += 1;
+            i += 1;
+            j += 1;
+        },
     };
     return out[0..k];
 }
@@ -1456,10 +1633,10 @@ pub fn Search(comptime S: type) type {
             /// Appends a stored state to `out`.
             fn keep(w: *Worker, st: *const S.State, fp: u64) !void {
                 var n: usize = 0;
-                inline for (fields.field_names, fields.field_types) |f, FT| n += encodedLen(FT, @field(st.*, f));
+                inline for (fields.field_names, fields.field_types) |f, FT| n += stateLen(FT, @field(st.*, f));
                 try w.offsets.append(pa, w.out.items.len);
                 try w.out.ensureUnusedCapacity(pa, n);
-                inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &w.out, @field(st.*, f));
+                inline for (fields.field_names, fields.field_types) |f, FT| writeState(FT, &w.out, @field(st.*, f));
                 if (w.sh.keyed) {
                     try w.out_fps.append(pa, normFp(fp));
                     if (reduced()) try w.out_keys.append(pa, w.emitKey());
@@ -1660,7 +1837,7 @@ pub fn Search(comptime S: type) type {
                 _ = w.arena.reset(.retain_capacity);
                 const a = w.arena.allocator();
                 var rd = Reader{ .b = bytes };
-                const s = try rd.read(S.State, a);
+                const s = try rd.readState(S.State, a);
                 w.cur = &s;
                 var c = Ctx{ .a = a };
                 w.ctx = &c;
@@ -2139,6 +2316,35 @@ pub fn Search(comptime S: type) type {
                 } else |_| {}
             }
             if (comptime S.has_live) if (res.outcome == .ok) {
+                // Free peak BFS frontier & worker scratch buffers before building the liveness graph.
+                for (prev.items) |*b| b.deinit(pa);
+                prev.deinit(pa);
+                prev = .empty;
+                frontier.deinit(pa);
+                frontier = .empty;
+                sh.next.deinit(pa);
+                sh.next = .empty;
+                pa.free(sh.level_fps);
+                sh.level_fps = &.{};
+                pa.free(sh.gen_at);
+                sh.gen_at = &.{};
+                for (workers) |*w| {
+                    _ = w.arena.reset(.free_all);
+                    w.out.deinit(pa);
+                    w.out = .empty;
+                    w.offsets.deinit(pa);
+                    w.offsets = .empty;
+                    w.out_fps.deinit(pa);
+                    w.out_fps = .empty;
+                    w.out_keys.deinit(pa);
+                    w.out_keys = .empty;
+                    w.sorted.deinit(pa);
+                    w.sorted = .empty;
+                    w.succ.deinit(pa);
+                    w.succ = .empty;
+                    w.masks.deinit(pa);
+                    w.masks = .empty;
+                }
                 _ = liveCheck(&visited, &sh, workers, npw, &res, false) catch |e| switch (e) {
                     error.OutOfMemory => return e,
                     else => {

@@ -1450,6 +1450,34 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         } else |_| {}
     }
     if (opts.live) |lv| if (res.outcome == .ok) {
+        for (prev_bufs.items) |*b| b.deinit(pa);
+        prev_bufs.deinit(pa);
+        prev_bufs = .empty;
+        frontier.deinit(pa);
+        frontier = .empty;
+        sh.next.deinit(pa);
+        sh.next = .empty;
+        pa.free(sh.level_fps);
+        sh.level_fps = &.{};
+        pa.free(sh.gen_at);
+        sh.gen_at = &.{};
+        for (workers) |*w| {
+            _ = w.arena.reset(.free_all);
+            w.out.deinit(pa);
+            w.out = .empty;
+            w.offsets.deinit(pa);
+            w.offsets = .empty;
+            w.out_fps.deinit(pa);
+            w.out_fps = .empty;
+            w.out_keys.deinit(pa);
+            w.out_keys = .empty;
+            w.sorted.deinit(pa);
+            w.sorted = .empty;
+            w.succ.deinit(pa);
+            w.succ = .empty;
+            w.masks.deinit(pa);
+            w.masks = .empty;
+        }
         _ = liveCheck(p, lv, &visited, &sh, workers, npw, &res, false) catch |e| switch (e) {
             error.OutOfMemory => return e,
             else => {

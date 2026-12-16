@@ -264,7 +264,9 @@ pub const Searcher = struct {
     found: ?Lasso = null,
 
     pub fn deinit(s: *Searcher) void {
-        inline for (.{ "idx", "low", "mark", "cmark", "bmark", "bpar", "dist", "par", "onstk" }) |f| pa.free(@field(s, f));
+        inline for (.{ "idx", "low", "mark", "cmark", "dist", "par", "onstk" }) |f| pa.free(@field(s, f));
+        if (s.bmark.len > 0) pa.free(s.bmark);
+        if (s.bpar.len > 0) pa.free(s.bpar);
         s.queue.deinit(pa);
         s.cs_node.deinit(pa);
         s.cs_pos.deinit(pa);
@@ -282,8 +284,8 @@ pub const Searcher = struct {
             .low = try zeros(u32, n),
             .mark = try zeros(u32, n),
             .cmark = try zeros(u32, n),
-            .bmark = try zeros(u32, n),
-            .bpar = try zeros(u32, n),
+            .bmark = &.{},
+            .bpar = &.{},
             .dist = try zeros(u32, n),
             .par = try zeros(u32, n),
             .onstk = try zeros(bool, n),
@@ -557,6 +559,10 @@ pub const Searcher = struct {
         s.bstamp += 1;
         const bs = s.bstamp;
         s.bq.clearRetainingCapacity();
+        if (s.bmark.len == 0) {
+            s.bmark = try zeros(u32, s.g.n);
+            s.bpar = try zeros(u32, s.g.n);
+        }
         s.bmark[cur.*] = bs;
         s.bpar[cur.*] = cur.*;
         try s.bq.append(pa, cur.*);
