@@ -945,6 +945,16 @@ const Scratch = struct {
     }
 };
 
+/// Releases thread-local quantifier scratch arenas before a worker thread exits.
+pub fn deinitThreadScratch() void {
+    for (&Scratch.pool) |*slot| {
+        if (slot.*) |*ar| {
+            ar.deinit();
+            slot.* = null;
+        }
+    }
+}
+
 var lazy_lock: SpinLock = .{};
 var lazy_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
 

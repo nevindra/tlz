@@ -1309,6 +1309,9 @@ pub fn Search(comptime S: type) type {
             /// set while one worker grows `visited` mid-level
             growing: std.atomic.Value(bool) = .init(false),
             workers: []Worker = &.{},
+            /// persistent worker pool synchronization across BFS levels
+            level_barrier: Barrier = .{},
+            pool_stop: std.atomic.Value(bool) = .init(false),
 
             /// An error with key `key` was found in the level.
             fn lowerFail(sh: *Shared, key: u64) void {
@@ -1689,6 +1692,16 @@ pub fn Search(comptime S: type) type {
                 if (w.sh.keyed) w.finishLevel();
             }
 
+            fn poolLoop(w: *Worker) void {
+                const sh = w.sh;
+                while (true) {
+                    sh.level_barrier.wait(sh.opts.io, sh.threads);
+                    if (sh.pool_stop.load(.acquire)) return;
+                    w.run();
+                    sh.level_barrier.wait(sh.opts.io, sh.threads);
+                }
+            }
+
             /// Keyed: once every worker has expanded its states, the keys of the
             /// states this worker stored (and of its errors about them), sorted,
             /// then, once every key is read, the parents of its share of the
@@ -1959,6 +1972,14 @@ pub fn Search(comptime S: type) type {
             defer sh.next.deinit(pa);
             for (workers, 0..) |*w, i| w.part = i;
             sh.threads = threads;
+            const pool: []std.Thread = if (threads > 1) try pa.alloc(std.Thread, threads - 1) else &.{};
+            defer if (threads > 1) pa.free(pool);
+            for (pool, workers[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.poolLoop, .{w});
+            defer if (pool.len > 0) {
+                sh.pool_stop.store(true, .release);
+                sh.level_barrier.wait(opts.io, threads);
+                for (pool) |t| t.join();
+            };
             // Early liveness: when the stored states have doubled since the last
             // time, look for a violation among the states expanded so far.
             var next_live_check: usize = 20000;
@@ -2032,10 +2053,9 @@ pub fn Search(comptime S: type) type {
                 if (threads == 1) {
                     workers[0].run();
                 } else {
-                    const ts = try pa.alloc(std.Thread, threads);
-                    defer pa.free(ts);
-                    for (ts, workers) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
-                    for (ts) |t| t.join();
+                    sh.level_barrier.wait(opts.io, threads);
+                    workers[0].run();
+                    sh.level_barrier.wait(opts.io, threads);
                 }
                 const won = settle(workers, &res);
                 for (workers) |*w| if (w.err) |e| if (res.outcome == .ok) return e;

@@ -58,12 +58,8 @@ const Collect = struct {
 
 /// A copy of `st` in `a` (states made in a step's arena outlive it in the trace).
 fn copyState(a: std.mem.Allocator, st: []const Value) ![]const Value {
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(std.heap.page_allocator);
-    for (st) |v| try V.serialize(&buf, std.heap.page_allocator, v);
-    var rd = V.Reader{ .b = buf.items };
     const out = try a.alloc(Value, st.len);
-    for (out) |*v| v.* = try rd.read(a);
+    for (st, out) |v, *o| o.* = try V.copyTo(a, v);
     return out;
 }
 

@@ -139,12 +139,8 @@ const Replay = struct {
             fp = try reducedFp(c.p, c.a, vals, c.level, &ec);
         }
         if (normFp(fp) != r.target) return;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(std.heap.page_allocator);
-        for (c.next) |nv| try V.serialize(&buf, std.heap.page_allocator, nv.?);
-        var rd = V.Reader{ .b = buf.items };
         const out = try r.keep.alloc(Value, c.next.len);
-        for (out) |*v| v.* = try rd.read(r.keep);
+        for (c.next, out) |nv, *v| v.* = try V.copyTo(r.keep, nv.?);
         r.found = out;
         r.label = c.cov_label;
     }
@@ -289,6 +285,9 @@ const Shared = struct {
     /// through a gate (each worker's in_insert) that a grower closes
     growing: std.atomic.Value(bool) = .init(false),
     workers: []Worker = &.{},
+    /// persistent worker pool synchronization across BFS levels
+    level_barrier: rt.Barrier = .{},
+    pool_stop: std.atomic.Value(bool) = .init(false),
 
     /// An error with key `key` was found in the level.
     fn lowerFail(sh: *Shared, key: u64) void {
@@ -554,7 +553,9 @@ const Worker = struct {
     }
 
     fn reduce(w: *Worker, raw: u64, vals: []const Value, a: std.mem.Allocator, level: u32, ec: *E.Ctx) !u64 {
-        const g = try w.rcache.getOrPut(std.heap.page_allocator, raw);
+        const alloc = std.heap.smp_allocator;
+        if (w.rcache.count() >= 65536) w.rcache.clearRetainingCapacity();
+        const g = try w.rcache.getOrPut(alloc, raw);
         if (g.found_existing) return g.value_ptr.*;
         const fp = reducedFp(w.sh.p, a, vals, level, ec) catch |e| {
             _ = w.rcache.remove(raw);
@@ -752,15 +753,10 @@ const Worker = struct {
     /// An error with key `key`; `stored`: the fingerprint of the stored state
     /// it is about (its key may still go down), or 0.
     fn fail(w: *Worker, what: Outcome, vals: []const Value, name: []const u8, fp: u64, outside: bool, key: u64, stored: u64) void {
-        const pa = std.heap.page_allocator;
-        // copy the state out of the scratch arena
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(pa);
-        for (vals) |v| V.serialize(&buf, pa, v) catch {};
-        var rd = V.Reader{ .b = buf.items };
+        const alloc = std.heap.smp_allocator;
         const copy: ?[]Value = blk: {
-            const out = pa.alloc(Value, vals.len) catch break :blk null;
-            for (out) |*v| v.* = rd.read(pa) catch break :blk null;
+            const out = alloc.alloc(Value, vals.len) catch break :blk null;
+            for (vals, out) |v, *o| o.* = V.copyTo(alloc, v) catch break :blk null;
             break :blk out;
         };
         w.addFail(.{ .key = key, .stored = stored, .outcome = what, .name = name, .bad_fp = normFp(fp), .bad_parent = w.cur_fp, .outside = outside, .state = copy });
@@ -956,6 +952,43 @@ const Worker = struct {
     fn run(w: *Worker) void {
         w.expandAll();
         if (w.sh.keyed) w.finishLevel();
+    }
+
+    fn poolLoop(w: *Worker) void {
+        defer E.deinitThreadScratch();
+        const sh = w.sh;
+        const n = sh.workers.len;
+        while (true) {
+            sh.level_barrier.wait(sh.opts.io, n);
+            if (sh.pool_stop.load(.acquire)) return;
+            w.run();
+            sh.level_barrier.wait(sh.opts.io, n);
+        }
+    }
+
+    fn deinit(w: *Worker) void {
+        const pa = std.heap.page_allocator;
+        w.arena.deinit();
+        w.out.deinit(pa);
+        w.offsets.deinit(pa);
+        w.tmp.deinit(pa);
+        w.succ.deinit(pa);
+        w.succ_h.deinit(pa);
+        w.succ_hidx.deinit(pa);
+        w.masks.deinit(pa);
+        w.rcache.deinit(std.heap.smp_allocator);
+        w.cov.deinit(pa);
+        w.fails.deinit(pa);
+        w.out_fps.deinit(pa);
+        w.out_keys.deinit(pa);
+        w.cov_gen.deinit(pa);
+        w.cov_new.deinit(pa);
+        w.sorted.deinit(pa);
+        w.rec.deinit();
+        pa.free(w.cur_h);
+        pa.free(w.trail);
+        pa.free(w.same);
+        pa.free(w.pbits);
     }
 
     /// Keyed: once every worker has expanded its states, the keys of the states
@@ -1161,8 +1194,32 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     var frontier: std.ArrayList([]const u8) = .empty;
     var prev_bufs: std.ArrayList(std.ArrayList(u8)) = .empty;
     sh.lists = try pa.alloc([]const rt.KeyedState, opts.threads);
+    defer E.deinitThreadScratch();
     defer sh.next.deinit(pa);
     for (workers, 0..) |*w, i| w.part = i;
+    // Spawn persistent worker threads (1..threads-1); main thread is worker 0.
+    const pool: []std.Thread = if (opts.threads > 1) try pa.alloc(std.Thread, opts.threads - 1) else &.{};
+    defer if (opts.threads > 1) pa.free(pool);
+    errdefer {
+        pa.free(visited.slots);
+        pa.free(visited.parents);
+        if (visited.fresh.len > 0) pa.free(visited.fresh);
+        for (prev_bufs.items) |*b| b.deinit(pa);
+        prev_bufs.deinit(pa);
+        frontier.deinit(pa);
+        pa.free(sh.lists);
+        pa.free(sh.level_fps);
+        pa.free(sh.gen_at);
+        for (workers) |*w| w.deinit();
+    }
+    for (pool, workers[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.poolLoop, .{w});
+    var pool_live = pool.len > 0;
+    defer if (pool_live) {
+        pool_live = false;
+        sh.pool_stop.store(true, .release);
+        sh.level_barrier.wait(opts.io, opts.threads);
+        for (pool) |t| t.join();
+    };
     // Early liveness: when the stored states have doubled since the last time,
     // look for a violation among the states expanded so far (see liveCheck).
     var next_live_check: usize = 20000;
@@ -1250,10 +1307,9 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         if (opts.threads == 1) {
             workers[0].run();
         } else {
-            const ts = try pa.alloc(std.Thread, opts.threads);
-            defer pa.free(ts);
-            for (ts, workers) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
-            for (ts) |t| t.join();
+            sh.level_barrier.wait(opts.io, opts.threads);
+            workers[0].run();
+            sh.level_barrier.wait(opts.io, opts.threads);
         }
         last_frontier = frontier.items.len;
         const won = settle(workers, &res);
@@ -1325,10 +1381,23 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         }
     }
     if (res.outcome == .budget) {
-        // the caller may carry on (compile and run): give the memory back
+        // the caller may carry on (compile and run): join pool first, then free all search memory
+        if (pool_live) {
+            pool_live = false;
+            sh.pool_stop.store(true, .release);
+            sh.level_barrier.wait(opts.io, opts.threads);
+            for (pool) |t| t.join();
+        }
         pa.free(visited.slots);
         pa.free(visited.parents);
+        if (visited.fresh.len > 0) pa.free(visited.fresh);
         for (prev_bufs.items) |*b| b.deinit(pa);
+        prev_bufs.deinit(pa);
+        frontier.deinit(pa);
+        pa.free(sh.lists);
+        pa.free(sh.level_fps);
+        pa.free(sh.gen_at);
+        for (workers) |*w| w.deinit();
         return res;
     }
     if (opts.coverage) {
