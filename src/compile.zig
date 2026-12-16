@@ -2116,7 +2116,49 @@ pub const Compiler = struct {
                 }), .ty = st };
             },
             .func => |x| return c.buildFunc(n, x.binds, x.body, env, path, expect),
-            .func_set => return c.fail(n.line, "a function set used as a value is not supported when compiling", .{}),
+            .func_set => |fs| {
+                const want_dom_fn = if (expect) |e| (e.* == .unknown or (e.* == .set and (e.set.* == .unknown or e.set.* == .dom_fn))) else true;
+                const rexp: ?T = if (expect) |e| blk: {
+                    if (e.* == .set) switch (e.set.*) {
+                        .dom_fn => |df| break :blk try c.mk(.{ .set = df.v }),
+                        .func => |ft| break :blk try c.mk(.{ .set = ft.v }),
+                        else => {},
+                    };
+                    break :blk null;
+                } else null;
+                const rng0 = try c.expr(fs.rng, env, path, rexp);
+                const vt = c.elemOf(rng0.ty);
+                if (want_dom_fn) if (try c.domOfNode(fs.dom)) |dom_id| {
+                    const df = try c.mk(.{ .dom_fn = .{ .dom = dom_id, .v = vt } });
+                    const st = try c.mk(.{ .set = df });
+                    if (!c.final) return .{ .code = "", .ty = st };
+                    const rng_sl = if (rng0.ty.* == .bitset)
+                        try c.pr("(try ({s}).toSlice(c.a))", .{rng0.code})
+                    else if (rng0.ty.* == .any)
+                        try c.pr("(try rt.asSet(c, {d}, {s}))", .{ fs.rng.line, rng0.code })
+                    else
+                        rng0.code;
+                    return .{ .code = try c.pr("(try rt.domFuncSet({s}, c.a, {s}))", .{ try c.zt(df), rng_sl }), .ty = st };
+                };
+                const dom0 = try c.expr(fs.dom, env, path, null);
+                const kt = c.elemOf(dom0.ty);
+                const ft = try c.mk(.{ .func = .{ .k = kt, .v = vt } });
+                const st = try c.mk(.{ .set = ft });
+                if (!c.final) return .{ .code = "", .ty = st };
+                const dom_sl = if (dom0.ty.* == .bitset)
+                    try c.pr("(try ({s}).toSlice(c.a))", .{dom0.code})
+                else if (dom0.ty.* == .any)
+                    try c.pr("(try rt.asSet(c, {d}, {s}))", .{ fs.dom.line, dom0.code })
+                else
+                    dom0.code;
+                const rng_sl = if (rng0.ty.* == .bitset)
+                    try c.pr("(try ({s}).toSlice(c.a))", .{rng0.code})
+                else if (rng0.ty.* == .any)
+                    try c.pr("(try rt.asSet(c, {d}, {s}))", .{ fs.rng.line, rng0.code })
+                else
+                    rng0.code;
+                return .{ .code = try c.pr("(try rt.funcSet({s}, {s}, c.a, {s}, {s}))", .{ try c.zt(kt), try c.zt(vt), dom_sl, rng_sl }), .ty = st };
+            },
             .apply => |x| {
                 if (x.args.len == 1) if (recTarget(x.f, env)) |rt_| return c.callRec(n, rt_.d, rt_.env, x.args[0], env, path);
                 const f = try c.expr(x.f, env, path, null);
@@ -2973,10 +3015,18 @@ pub const Compiler = struct {
 
     fn inCode(c: *Compiler, x: Ex, s: *Node, env: Env, path: ?*const Path) Err![]const u8 {
         switch (s.data) {
-            .ident => |id| if (id.ref == .builtin) switch (id.ref.builtin) {
-                .nat => return if (x.ty.* == .int) c.pr("({s} >= 0)", .{x.code}) else if (x.ty.* == .any) c.pr("({s} == .int and {s}.int >= 0)", .{ x.code, x.code }) else if (x.ty.* == .unknown) "true" else "false",
-                .int => return if (x.ty.* == .int or x.ty.* == .unknown) "true" else if (x.ty.* == .any) c.pr("({s} == .int)", .{x.code}) else "false",
-                .string_set => return if (x.ty.* == .str) c.pr("(!rt.isModel({s}))", .{x.code}) else if (x.ty.* == .any) c.pr("({s} == .str and !rt.isModel({s}.str))", .{ x.code, x.code }) else if (x.ty.* == .unknown) "true" else "false",
+            .ident => |id| switch (id.ref) {
+                .builtin => |b| switch (b) {
+                    .nat => return if (x.ty.* == .int) c.pr("({s} >= 0)", .{x.code}) else if (x.ty.* == .any) c.pr("({s} == .int and {s}.int >= 0)", .{ x.code, x.code }) else if (x.ty.* == .unknown) "true" else "false",
+                    .int => return if (x.ty.* == .int or x.ty.* == .unknown) "true" else if (x.ty.* == .any) c.pr("({s} == .int)", .{x.code}) else "false",
+                    .string_set => return if (x.ty.* == .str) c.pr("(!rt.isModel({s}))", .{x.code}) else if (x.ty.* == .any) c.pr("({s} == .str and !rt.isModel({s}.str))", .{ x.code, x.code }) else if (x.ty.* == .unknown) "true" else "false",
+                    else => {},
+                },
+                .op => |d| if (d.params.len == 0 and d.fn_binds == null) switch (d.body.data) {
+                    .func_set, .record_set, .product => return c.inCode(x, d.body, null, path),
+                    .unop => |u| if (u.op == .subset) return c.inCode(x, d.body, null, path),
+                    else => {},
+                },
                 else => {},
             },
             .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
@@ -3218,6 +3268,8 @@ pub const Compiler = struct {
         }
         if (clash(c.elemOf(st.ty), et)) return c.fail(s.line, "type clash: {s} vs {s}", .{ try c.describe(x.ty), try c.describe(c.elemOf(st.ty)) });
         if (clash(x.ty, et)) {
+            const x2 = try c.coerce(s.line, x, et);
+            if (!clash(x2.ty, et)) return c.pr("rt.member({s}, {s}, {s})", .{ try c.zt(et), st.code, x2.code });
             if (et.* == .seq) switch (x.ty.*) {
                 .tuple => |ts| {
                     const fits = for (ts) |e| {

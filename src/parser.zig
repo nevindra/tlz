@@ -580,6 +580,66 @@ pub const Parser = struct {
         return p.node(body.line, .{ .let = .{ .defs = defs, .body = body } });
     }
 
+    fn parseOpArg(p: *Parser) Error!?*Node {
+        const next = p.rawAt(1).tag;
+        if (next != .comma and next != .rparen) return null;
+        const t = p.peek();
+        const binop: ?ast.Binop = switch (t.tag) {
+            .plus => .plus,
+            .minus => .minus,
+            .star => .times,
+            .div => .div,
+            .percent => .mod,
+            .caret => .pow,
+            .eq => .eq,
+            .neq => .neq,
+            .lt => .lt,
+            .gt => .gt,
+            .le => .le,
+            .ge => .ge,
+            .cup => .cup,
+            .cap => .cap,
+            .setminus => .setminus,
+            .subseteq => .subseteq,
+            .implies => .implies,
+            .equiv => .equiv,
+            .at_at => .fn_merge,
+            .colon_gt => .fn_single,
+            else => null,
+        };
+        if (binop) |op| {
+            _ = p.advance();
+            const l = try p.node(t.line, .{ .ident = .{ .name = "_op_l" } });
+            const r = try p.node(t.line, .{ .ident = .{ .name = "_op_r" } });
+            const body = try p.node(t.line, .{ .binop = .{ .op = op, .l = l, .r = r } });
+            const ps = try p.a.dupe([]const u8, &.{ "_op_l", "_op_r" });
+            const d = try p.a.create(ast.Def);
+            d.* = .{ .name = "LAMBDA", .params = ps, .body = body, .line = t.line };
+            return try p.node(t.line, .{ .lambda = d });
+        }
+        if (t.tag == .land or t.tag == .lor) {
+            _ = p.advance();
+            const l = try p.node(t.line, .{ .ident = .{ .name = "_op_l" } });
+            const r = try p.node(t.line, .{ .ident = .{ .name = "_op_r" } });
+            const xs = try p.a.dupe(*Node, &.{ l, r });
+            const body = try p.node(t.line, if (t.tag == .land) .{ .conj = xs } else .{ .disj = xs });
+            const ps = try p.a.dupe([]const u8, &.{ "_op_l", "_op_r" });
+            const d = try p.a.create(ast.Def);
+            d.* = .{ .name = "LAMBDA", .params = ps, .body = body, .line = t.line };
+            return try p.node(t.line, .{ .lambda = d });
+        }
+        if (t.tag == .lnot) {
+            _ = p.advance();
+            const e = try p.node(t.line, .{ .ident = .{ .name = "_op_x" } });
+            const body = try p.node(t.line, .{ .unop = .{ .op = .lnot, .e = e } });
+            const ps = try p.a.dupe([]const u8, &.{"_op_x"});
+            const d = try p.a.create(ast.Def);
+            d.* = .{ .name = "LAMBDA", .params = ps, .body = body, .line = t.line };
+            return try p.node(t.line, .{ .lambda = d });
+        }
+        return null;
+    }
+
     fn parseArgs(p: *Parser) Error![]*Node {
         var args: std.ArrayList(*Node) = .empty;
         _ = try p.expect(.lparen, "expected (");
@@ -588,7 +648,8 @@ pub const Parser = struct {
         defer p.limit = saved;
         if (!p.accept(.rparen)) {
             while (true) {
-                try args.append(p.a, try p.parseExpr(0));
+                const arg = (try p.parseOpArg()) orelse try p.parseExpr(0);
+                try args.append(p.a, arg);
                 if (!p.accept(.comma)) break;
             }
             _ = try p.expect(.rparen, "expected )");
@@ -1027,6 +1088,17 @@ test "parser: precedence of SUBSET/UNION/DOMAIN with set difference and bag ops"
     try std.testing.expectEqual(ast.Binop.setminus, m.findDef("A").?.body.data.binop.op);
     try std.testing.expectEqual(ast.Binop.setminus, m.findDef("B").?.body.data.binop.op);
     try std.testing.expectEqual(ast.Binop.setminus, m.findDef("C").?.body.data.binop.op);
+}
+
+test "parser: infix operator passed as higher-order argument" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    const m = try parse(arena.allocator(), "---- MODULE OpArg ----\nSum(f, S) == FoldFunctionOnSet(+, 0, f, S)\n====\n", &diag);
+    const body = m.findDef("Sum").?.body;
+    try std.testing.expect(body.data == .app);
+    try std.testing.expect(body.data.app.args[0].data == .lambda);
+    try std.testing.expectEqual(@as(usize, 2), body.data.app.args[0].data.lambda.params.len);
 }
 
 test "parser: reports diagnostic on syntax error" {

@@ -17,7 +17,12 @@ const stdlib = @import("stdlib.zig");
 const Node = ast.Node;
 
 /// Standard modules, built into tlz: never read from a file.
-pub const builtin_modules = [_][]const u8{ "Naturals", "Integers", "Sequences", "FiniteSets", "TLC", "Reals", "Bags", "TLCExt", "Randomization" };
+pub const builtin_modules = [_][]const u8{
+    "Naturals",          "Integers",         "Sequences",            "FiniteSets",
+    "TLC",               "Reals",            "Bags",                 "TLCExt",
+    "Randomization",     "TLAPS",            "NaturalsInduction",    "WellFoundedInduction",
+    "FiniteSetTheorems", "SequenceTheorems", "SequencesExtTheorems", "FunctionTheorems",
+};
 
 pub const Error = error{ ParseFailed, Failed, OutOfMemory };
 

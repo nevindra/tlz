@@ -157,6 +157,61 @@ pub fn bitsetBigUnion(comptime BS: type, s: []const BS) BS {
     return .{ .bits = u };
 }
 
+pub fn domFuncSet(comptime DF: type, a: std.mem.Allocator, rng: []const DF.ValT) ![]const DF {
+    const N = DF.dom_len;
+    if (rng.len == 0) return &.{};
+    var total: usize = 1;
+    for (0..N) |_| {
+        const prod = @mulWithOverflow(total, rng.len);
+        if (prod[1] != 0 or prod[0] > 4_000_000) return error.OutOfMemory;
+        total = prod[0];
+    }
+    const out = try a.alloc(DF, total);
+    var idx: [N]usize = @splat(0);
+    for (out) |*dst| {
+        for (0..N) |j| dst.vals[j] = rng[idx[j]];
+        var k: usize = N;
+        while (k > 0) {
+            k -= 1;
+            idx[k] += 1;
+            if (idx[k] < rng.len) break;
+            idx[k] = 0;
+        }
+    }
+    return out;
+}
+
+pub fn funcSet(comptime K: type, comptime V: type, a: std.mem.Allocator, dom: []const K, rng: []const V) ![]const Fn(K, V) {
+    if (dom.len == 0) {
+        const out = try a.alloc(Fn(K, V), 1);
+        out[0] = .{ .keys = &.{}, .vals = &.{} };
+        return out;
+    }
+    if (rng.len == 0) return &.{};
+    var total: usize = 1;
+    for (0..dom.len) |_| {
+        const prod = @mulWithOverflow(total, rng.len);
+        if (prod[1] != 0 or prod[0] > 4_000_000) return error.OutOfMemory;
+        total = prod[0];
+    }
+    const out = try a.alloc(Fn(K, V), total);
+    const idx = try a.alloc(usize, dom.len);
+    @memset(idx, 0);
+    for (out) |*dst| {
+        const vs = try a.alloc(V, dom.len);
+        for (0..dom.len) |j| vs[j] = rng[idx[j]];
+        dst.* = .{ .keys = dom, .vals = vs };
+        var k: usize = dom.len;
+        while (k > 0) {
+            k -= 1;
+            idx[k] += 1;
+            if (idx[k] < rng.len) break;
+            idx[k] = 0;
+        }
+    }
+    return out;
+}
+
 /// Dynamic tagged-union fallback for heterogeneous slots (e.g. Int | STRING,
 /// "none" | Rec, mixed tuple elements, recursive variants) so specs with
 /// heterogeneous fields still compile to native Zig instead of falling back to
