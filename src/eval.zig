@@ -33,9 +33,40 @@ pub const Interner = struct {
 
 // ----------------------------------------------------------------- program
 
+pub const SpinLock = struct {
+    f: std.atomic.Value(bool) = .init(false),
+    pub fn lock(l: *SpinLock) void {
+        while (l.f.swap(true, .acquire)) std.atomic.spinLoopHint();
+    }
+    pub fn unlock(l: *SpinLock) void {
+        l.f.store(false, .release);
+    }
+};
+
+/// Per-Program mutable runtime state shared across worker threads of a single
+/// model-checking run (zero process-global state, safe for concurrent specs).
+pub const Runtime = struct {
+    lazy_lock: SpinLock = .{},
+    lazy_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
+    intern_lock: SpinLock = .{},
+    regs_lock: SpinLock = .{},
+    regs_arena: std.heap.ArenaAllocator = std.heap.ArenaAllocator.init(std.heap.smp_allocator),
+    regs: [256]?Value = @splat(null),
+    random_gen: std.Random.DefaultPrng = undefined,
+    random_set: bool = false,
+
+    pub fn deinit(r: *Runtime) void {
+        r.lazy_arena.deinit();
+        r.regs_arena.deinit();
+    }
+};
+
 pub const Program = struct {
     a: std.mem.Allocator, // lives as long as the program
     m: ast.Module,
+    /// Source files for this spec (files[0] is the root module, files[1..] are
+    /// EXTENDS/INSTANCE modules indexed by `line / ast.line_stride`).
+    src_files: []const ast.SrcFile = &.{},
     intern: Interner = .{},
     consts: []Value = &.{},
     init: *Node = undefined,
@@ -63,6 +94,12 @@ pub const Program = struct {
     /// TLCGet("config"): how the run searches
     workers: u32 = 1,
     simulate: bool = false,
+    /// Per-program mutable runtime state (lazy constants, string intern lock, TLC registers, PRNG).
+    rt: Runtime = .{},
+
+    pub fn deinit(p: *Program) void {
+        p.rt.deinit();
+    }
 
     pub fn failAt(p: *Program, line: u32, comptime fmt: []const u8, args: anytype) error{ResolveFailed} {
         p.err_msg = std.fmt.allocPrint(p.a, fmt, args) catch "out of memory";
@@ -967,9 +1004,6 @@ pub fn deinitThreadScratch() void {
     }
 }
 
-var lazy_lock: SpinLock = .{};
-var lazy_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-
 const CallMemo = struct { d: *ast.Def, env: Env = null, args: [max_memo_args]Value, v: Value };
 const max_memo_args = 4;
 /// calls kept per state: past this, a quantifier over a big set is calling
@@ -1126,10 +1160,11 @@ pub const Ctx = struct {
             }
             return e;
         };
-        lazy_lock.lock();
-        defer lazy_lock.unlock();
+        const rt = @constCast(&c.p.rt);
+        rt.lazy_lock.lock();
+        defer rt.lazy_lock.unlock();
         if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
-        const a = lazy_arena.allocator();
+        const a = rt.lazy_arena.allocator();
         const slot = a.create(Value) catch return error.OutOfMemory;
         slot.* = V.copyTo(a, v) catch return error.OutOfMemory;
         @atomicStore(?*anyopaque, &d.cached, @ptrCast(slot), .release);
@@ -2014,9 +2049,9 @@ pub const Ctx = struct {
                 const tv = try c.eval(args[1], env);
                 if (sv == .str and tv == .str) {
                     // "ab" \o "c": strings are sequences of characters
-                    intern_lock.lock();
-                    defer intern_lock.unlock();
                     const p: *Program = @constCast(c.p);
+                    p.rt.intern_lock.lock();
+                    defer p.rt.intern_lock.unlock();
                     const txt = try std.mem.concat(c.a, u8, &.{ p.intern.names.items[sv.str], p.intern.names.items[tv.str] });
                     if (p.intern.map.get(txt)) |id| return .{ .str = id };
                     return .{ .str = try p.intern.id(p.a, try p.a.dupe(u8, txt)) };
@@ -2069,9 +2104,9 @@ pub const Ctx = struct {
                 const v = try c.eval(args[0], env);
                 if (v == .str) return v;
                 const s = try c.render(v, null);
-                intern_lock.lock();
-                defer intern_lock.unlock();
                 const p: *Program = @constCast(c.p);
+                p.rt.intern_lock.lock();
+                defer p.rt.intern_lock.unlock();
                 if (p.intern.map.get(s)) |id| return .{ .str = id };
                 return .{ .str = try p.intern.id(p.a, try p.a.dupe(u8, s)) };
             },
@@ -2080,14 +2115,16 @@ pub const Ctx = struct {
                 if (v == .int) {
                     // a register TLCSet(i, v) wrote
                     c.next_reads +%= 1;
-                    regs_lock.lock();
-                    defer regs_lock.unlock();
-                    if (v.int >= 0 and v.int < regs.len) if (regs[@intCast(v.int)]) |r| return r;
+                    const rt = @constCast(&c.p.rt);
+                    rt.regs_lock.lock();
+                    defer rt.regs_lock.unlock();
+                    if (v.int >= 0 and v.int < rt.regs.len) if (rt.regs[@intCast(v.int)]) |r| return r;
                     return c.fail(n, "TLCGet({d}): no value was set with TLCSet({d}, ...)", .{ v.int, v.int });
                 }
                 if (v == .str) {
-                    intern_lock.lock();
-                    defer intern_lock.unlock();
+                    const rt = @constCast(&c.p.rt);
+                    rt.intern_lock.lock();
+                    defer rt.intern_lock.unlock();
                     const name = c.p.intern.names.items[v.str];
                     if (std.mem.eql(u8, name, "level")) return .{ .int = c.level };
                     if (std.mem.eql(u8, name, "config")) {
@@ -2110,22 +2147,24 @@ pub const Ctx = struct {
                 c.next_reads +%= 1; // side effect: never memoized per state
                 const s = try c.evalSet(args[0], env);
                 if (s.len == 0) return c.fail(n, "RandomElement of the empty set", .{});
-                regs_lock.lock();
-                defer regs_lock.unlock();
-                if (!random_set) {
-                    random_gen = std.Random.DefaultPrng.init(c.p.seed);
-                    random_set = true;
+                const rt = @constCast(&c.p.rt);
+                rt.regs_lock.lock();
+                defer rt.regs_lock.unlock();
+                if (!rt.random_set) {
+                    rt.random_gen = std.Random.DefaultPrng.init(c.p.seed);
+                    rt.random_set = true;
                 }
-                return s[random_gen.random().uintLessThan(usize, s.len)];
+                return s[rt.random_gen.random().uintLessThan(usize, s.len)];
             },
             .tlc_set => {
                 c.next_reads +%= 1;
                 const i = try c.evalInt(args[0], env);
                 const v = try c.eval(args[1], env);
-                if (i < 0 or i >= regs.len) return c.fail(n, "TLCSet({d}, ...): tlz has registers 0 to {d}", .{ i, regs.len - 1 });
-                regs_lock.lock();
-                defer regs_lock.unlock();
-                regs[@intCast(i)] = try V.deepCopy(v);
+                const rt = @constCast(&c.p.rt);
+                if (i < 0 or i >= rt.regs.len) return c.fail(n, "TLCSet({d}, ...): tlz has registers 0 to {d}", .{ i, rt.regs.len - 1 });
+                rt.regs_lock.lock();
+                defer rt.regs_lock.unlock();
+                rt.regs[@intCast(i)] = try V.copyTo(rt.regs_arena.allocator(), v);
                 return .{ .boolean = true };
             },
             .permutations => {
@@ -2189,8 +2228,9 @@ pub const Ctx = struct {
 
     /// v as text for Print/ToString/Assert (strings raw when `raw`).
     fn render(c: *Ctx, v: Value, raw: ?bool) Error![]const u8 {
-        intern_lock.lock();
-        defer intern_lock.unlock();
+        const rt = @constCast(&c.p.rt);
+        rt.intern_lock.lock();
+        defer rt.intern_lock.unlock();
         if (raw == true and v == .str) return c.p.intern.names.items[v.str];
         var w: std.Io.Writer.Allocating = .init(c.a);
         V.format(v, c.p.intern.names.items, &w.writer) catch return error.OutOfMemory;
@@ -2619,25 +2659,8 @@ fn plainGuard(n: *const Node, env: Env) bool {
 }
 
 /// Guards the interner while Print/ToString/TLCGet read or extend it at run time.
-const SpinLock = struct {
-    f: std.atomic.Value(bool) = .init(false),
-    fn lock(l: *SpinLock) void {
-        while (l.f.swap(true, .acquire)) std.atomic.spinLoopHint();
-    }
-    fn unlock(l: *SpinLock) void {
-        l.f.store(false, .release);
-    }
-};
-var intern_lock: SpinLock = .{};
-
 /// The largest SUBSET or [S -> T] built ahead of the search (Ctx.precompute).
 const precompute_max = 1 << 16;
-
-/// TLC's registers (TLCSet/TLCGet(i)): shared by the workers, as in TLC.
-var regs: [256]?Value = @splat(null);
-var regs_lock: SpinLock = .{};
-var random_gen: std.Random.DefaultPrng = undefined;
-var random_set = false;
 
 const bool_set = [_]Value{ .{ .boolean = false }, .{ .boolean = true } };
 

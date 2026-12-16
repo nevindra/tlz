@@ -219,14 +219,17 @@ pub const line_stride: u32 = 1_000_000;
 
 pub const SrcFile = struct { path: []const u8, module: []const u8, src: []const u8 };
 
-/// files[0] is the spec itself; set once by main before the spec is resolved.
-pub var files: []const SrcFile = &.{};
-
 /// The file a line is in, when it is not the spec's own.
-pub fn fileOf(line: u32) ?SrcFile {
+pub fn fileOf(files: []const SrcFile, line: u32) ?SrcFile {
     const k = line / line_stride;
     if (k == 0 or k >= files.len) return null;
     return files[k];
+}
+
+/// File path and local 1-based line number for a tagged AST line.
+pub fn fileLine(files: []const SrcFile, default_path: []const u8, line: u32) struct { file: []const u8, line: u32 } {
+    if (fileOf(files, line)) |f| return .{ .file = f.path, .line = localLine(line) };
+    return .{ .file = default_path, .line = line };
 }
 
 /// The line within its own file.

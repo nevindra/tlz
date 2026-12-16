@@ -130,7 +130,7 @@ pub const Compiler = struct {
     }
 
     fn statePred(c: *Compiler, n: *Node, env: E.Env) CompileError!u32 {
-        if (!try isStatePred(c.p.a, n)) return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) });
+        if (!try isStatePred(c.p.a, n)) return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(c.p.a, c.p.src_files, n.line), ast.localLine(n.line) });
         return c.predIndex(n, env);
     }
 
@@ -149,7 +149,7 @@ pub const Compiler = struct {
         switch (n.data) {
             .conj => |xs| for (xs) |x| try c.prop(x, env),
             .ident, .app => {
-                const r = opRef(n) orelse return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) });
+                const r = opRef(n) orelse return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(c.p.a, c.p.src_files, n.line), ast.localLine(n.line) });
                 const e2 = try c.callEnv(r.d, r.args, env, n.line);
                 try c.prop(r.d.body, e2);
             },
@@ -338,7 +338,7 @@ pub const Compiler = struct {
     }
 
     fn unsupported(c: *Compiler, n: *Node) CompileError {
-        return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(n.line), ast.localLine(n.line) });
+        return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(c.p.a, c.p.src_files, n.line), ast.localLine(n.line) });
     }
 
     /// n (negated when `neg`) in negation normal form.
@@ -710,7 +710,7 @@ fn hasFairness(a: std.mem.Allocator, n: *Node) !bool {
 }
 
 /// "File.tla " for a line in a module the spec extends or instantiates.
-fn fileNote(line: u32) []const u8 {
-    const f = ast.fileOf(line) orelse return "";
-    return std.fmt.allocPrint(std.heap.page_allocator, "{s} ", .{f.path}) catch "";
+fn fileNote(a: std.mem.Allocator, files: []const ast.SrcFile, line: u32) []const u8 {
+    const f = ast.fileOf(files, line) orelse return "";
+    return std.fmt.allocPrint(a, "{s} ", .{f.path}) catch "";
 }

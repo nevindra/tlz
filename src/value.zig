@@ -40,6 +40,7 @@ pub const shapes = struct {
     var slots: [2 * shape_cap]u32 = @splat(0);
     var len: u32 = 1; // id 0 = none
     var lock: std.atomic.Value(bool) = .init(false);
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
 
     pub inline fn get(id: u32) Shape {
         return list[id];
@@ -67,9 +68,10 @@ pub const shapes = struct {
         const r = find(ks, kh);
         if (r.id != 0) return r.id;
         if (len == shape_cap) return 0;
-        // keys may live in a per-state arena: copy them (and anything they hold)
-        const copy = std.heap.page_allocator.alloc(Value, ks.len) catch return 0;
-        for (copy, ks) |*d, k| d.* = deepCopy(k) catch return 0;
+        // keys may live in a per-state arena: copy them into the shared shape arena
+        const sa = arena.allocator();
+        const copy = sa.alloc(Value, ks.len) catch return 0;
+        for (copy, ks) |*d, k| d.* = copyTo(sa, k) catch return 0;
         const id = len;
         list[id] = .{ .keys = copy, .khash = kh };
         len += 1;
