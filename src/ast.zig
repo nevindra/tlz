@@ -238,3 +238,273 @@ pub fn fileLine(files: []const SrcFile, default_path: []const u8, line: u32) str
 pub fn localLine(line: u32) u32 {
     return line % line_stride;
 }
+
+/// Renders an AST expression back to compact TLA+ source text for diagnostics.
+pub fn formatExpr(w: *std.Io.Writer, n: *const Node) std.Io.Writer.Error!void {
+    if (n.paren) try w.writeByte('(');
+    switch (n.data) {
+        .num => |x| try w.print("{d}", .{x}),
+        .str => |s| {
+            try w.writeByte('"');
+            for (s.text) |ch| switch (ch) {
+                '"' => try w.writeAll("\\\""),
+                '\\' => try w.writeAll("\\\\"),
+                '\n' => try w.writeAll("\\n"),
+                '\t' => try w.writeAll("\\t"),
+                else => try w.writeByte(ch),
+            };
+            try w.writeByte('"');
+        },
+        .boolean => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
+        .boolean_set => try w.writeAll("BOOLEAN"),
+        .at => try w.writeByte('@'),
+        .ident => |id| try w.writeAll(id.name),
+        .app => |ap| {
+            try w.writeAll(ap.name);
+            try w.writeByte('(');
+            for (ap.args, 0..) |arg, i| {
+                if (i > 0) try w.writeAll(", ");
+                try formatExpr(w, arg);
+            }
+            try w.writeByte(')');
+        },
+        .prime => |e| {
+            try formatExpr(w, e);
+            try w.writeByte('\'');
+        },
+        .unop => |u| {
+            const sym = switch (u.op) {
+                .lnot => "~",
+                .neg => "-",
+                .unchanged => "UNCHANGED ",
+                .box => "[]",
+                .diamond => "<>",
+                .enabled => "ENABLED ",
+                .subset => "SUBSET ",
+                .union_ => "UNION ",
+                .domain => "DOMAIN ",
+            };
+            try w.writeAll(sym);
+            try formatExpr(w, u.e);
+        },
+        .binop => |b| {
+            const sym = switch (b.op) {
+                .implies => " => ",
+                .equiv => " <=> ",
+                .eq => " = ",
+                .neq => " # ",
+                .lt => " < ",
+                .gt => " > ",
+                .le => " <= ",
+                .ge => " >= ",
+                .in => " \\in ",
+                .notin => " \\notin ",
+                .cup => " \\cup ",
+                .cap => " \\cap ",
+                .setminus => " \\ ",
+                .subseteq => " \\subseteq ",
+                .dotdot => "..",
+                .plus => " + ",
+                .minus => " - ",
+                .times => " * ",
+                .div => " \\div ",
+                .mod => " % ",
+                .leadsto => " ~> ",
+                .fn_single => " :> ",
+                .fn_merge => " @@ ",
+                .pow => "^",
+            };
+            try formatExpr(w, b.l);
+            try w.writeAll(sym);
+            try formatExpr(w, b.r);
+        },
+        .conj => |xs| {
+            for (xs, 0..) |x, i| {
+                if (i > 0) try w.writeAll(" /\\ ");
+                try formatExpr(w, x);
+            }
+        },
+        .disj => |xs| {
+            for (xs, 0..) |x, i| {
+                if (i > 0) try w.writeAll(" \\/ ");
+                try formatExpr(w, x);
+            }
+        },
+        .if_ => |x| {
+            try w.writeAll("IF ");
+            try formatExpr(w, x.c);
+            try w.writeAll(" THEN ");
+            try formatExpr(w, x.t);
+            try w.writeAll(" ELSE ");
+            try formatExpr(w, x.e);
+        },
+        .case_ => |x| {
+            try w.writeAll("CASE ");
+            for (x.arms, 0..) |arm, i| {
+                if (i > 0) try w.writeAll(" [] ");
+                try formatExpr(w, arm.cond);
+                try w.writeAll(" -> ");
+                try formatExpr(w, arm.val);
+            }
+            if (x.other) |o| {
+                try w.writeAll(" [] OTHER -> ");
+                try formatExpr(w, o);
+            }
+        },
+        .let => |l| {
+            try w.writeAll("LET ... IN ");
+            try formatExpr(w, l.body);
+        },
+        .exists => |q| try formatQuant(w, "\\E ", q),
+        .forall => |q| try formatQuant(w, "\\A ", q),
+        .choose => |ch| {
+            try w.print("CHOOSE {s} \\in ", .{ch.name});
+            try formatExpr(w, ch.set);
+            try w.writeAll(" : ");
+            try formatExpr(w, ch.body);
+        },
+        .set_enum => |xs| {
+            try w.writeByte('{');
+            for (xs, 0..) |x, i| {
+                if (i > 0) try w.writeAll(", ");
+                try formatExpr(w, x);
+            }
+            try w.writeByte('}');
+        },
+        .product => |xs| {
+            for (xs, 0..) |x, i| {
+                if (i > 0) try w.writeAll(" \\X ");
+                try formatExpr(w, x);
+            }
+        },
+        .set_filter => |x| {
+            try w.print("{{{s} \\in ", .{x.name});
+            try formatExpr(w, x.set);
+            try w.writeAll(" : ");
+            try formatExpr(w, x.pred);
+            try w.writeByte('}');
+        },
+        .set_map => |x| {
+            try w.writeByte('{');
+            try formatExpr(w, x.e);
+            try w.writeAll(" : ");
+            try formatBinds(w, x.binds);
+            try w.writeByte('}');
+        },
+        .tuple => |xs| {
+            try w.writeAll("<<");
+            for (xs, 0..) |x, i| {
+                if (i > 0) try w.writeAll(", ");
+                try formatExpr(w, x);
+            }
+            try w.writeAll(">>");
+        },
+        .record => |fs| {
+            try w.writeByte('[');
+            for (fs, 0..) |f, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.print("{s} |-> ", .{f.name});
+                try formatExpr(w, f.e);
+            }
+            try w.writeByte(']');
+        },
+        .record_set => |fs| {
+            try w.writeByte('[');
+            for (fs, 0..) |f, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.print("{s}: ", .{f.name});
+                try formatExpr(w, f.e);
+            }
+            try w.writeByte(']');
+        },
+        .func => |f| {
+            try w.writeByte('[');
+            try formatBinds(w, f.binds);
+            try w.writeAll(" |-> ");
+            try formatExpr(w, f.body);
+            try w.writeByte(']');
+        },
+        .func_set => |fs| {
+            try w.writeByte('[');
+            try formatExpr(w, fs.dom);
+            try w.writeAll(" -> ");
+            try formatExpr(w, fs.rng);
+            try w.writeByte(']');
+        },
+        .apply => |ap| {
+            try formatExpr(w, ap.f);
+            try w.writeByte('[');
+            for (ap.args, 0..) |arg, i| {
+                if (i > 0) try w.writeAll(", ");
+                try formatExpr(w, arg);
+            }
+            try w.writeByte(']');
+        },
+        .dot => |d| {
+            try formatExpr(w, d.e);
+            try w.print(".{s}", .{d.field});
+        },
+        .except => |ex| {
+            try w.writeByte('[');
+            try formatExpr(w, ex.f);
+            try w.writeAll(" EXCEPT ...]");
+        },
+        .action_sq => |as| {
+            try w.writeByte('[');
+            try formatExpr(w, as.a);
+            try w.writeAll("]_");
+            try formatExpr(w, as.sub);
+        },
+        .action_angle => |as| {
+            try w.writeAll("<<");
+            try formatExpr(w, as.a);
+            try w.writeAll(">>_");
+            try formatExpr(w, as.sub);
+        },
+        .fairness => |f| {
+            try w.writeAll(if (f.strong) "SF_" else "WF_");
+            try formatExpr(w, f.sub);
+            try w.writeByte('(');
+            try formatExpr(w, f.a);
+            try w.writeByte(')');
+        },
+        .lambda => |d| {
+            try w.writeAll("LAMBDA ");
+            for (d.params, 0..) |pm, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.writeAll(pm);
+            }
+            try w.writeAll(" : ");
+            try formatExpr(w, d.body);
+        },
+    }
+    if (n.paren) try w.writeByte(')');
+}
+
+fn formatQuant(w: *std.Io.Writer, kw: []const u8, q: Quant) std.Io.Writer.Error!void {
+    try w.writeAll(kw);
+    try formatBinds(w, q.binds);
+    try w.writeAll(" : ");
+    try formatExpr(w, q.body);
+}
+
+fn formatBinds(w: *std.Io.Writer, bs: []const Bind) std.Io.Writer.Error!void {
+    for (bs, 0..) |b, i| {
+        if (i > 0) try w.writeAll(", ");
+        if (b.pattern) |pat| {
+            try w.writeAll("<<");
+            for (pat, 0..) |nm, j| {
+                if (j > 0) try w.writeAll(", ");
+                try w.writeAll(nm);
+            }
+            try w.writeAll(">>");
+        } else {
+            for (b.names, 0..) |nm, j| {
+                if (j > 0) try w.writeAll(", ");
+                try w.writeAll(nm);
+            }
+        }
+        try w.writeAll(" \\in ");
+        try formatExpr(w, b.set);
+    }
+}

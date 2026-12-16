@@ -1943,6 +1943,167 @@ pub const Compiler = struct {
         return .{ .open = open.items, .close = close.items, .env = env };
     }
 
+    fn isLocalZero(n: *const Node) bool {
+        return n.data == .ident and n.data.ident.ref == .local and n.data.ident.ref.local == 0;
+    }
+
+    fn matchApplyLocalZero(n: *const Node) ?*Node {
+        if (n.data != .apply) return null;
+        const ap = n.data.apply;
+        if (ap.args.len != 1 or !isLocalZero(ap.args[0])) return null;
+        if (!E.closedIn(ap.f, 0, 1)) return null;
+        return ap.f;
+    }
+
+    fn isPureSimpleExpr(n: *const Node) bool {
+        return switch (n.data) {
+            .ident => true,
+            .dot => |d| isPureSimpleExpr(d.e),
+            else => false,
+        };
+    }
+
+    /// Lowers single-variable BitSet membership quantifiers (`\E x \in A : x \in B`,
+    /// `\A x \in A : x \notin B`, etc.) to branchless bitwise ops, and uniform full-domain
+    /// `DomFn` comparisons (`\A x \in D : f[x] = c`, `\E x \in D : f[x] >= k`) to SIMD `@Vector`.
+    fn tryBranchlessQuant(c: *Compiler, is_e: bool, set_node: *Node, body0: *Node, env: Env, path: ?*const Path) Err!?Ex {
+        var body = body0;
+        var neg = false;
+        while (body.data == .unop and body.data.unop.op == .lnot) {
+            neg = !neg;
+            body = body.data.unop.e;
+        }
+        if (body.data != .binop) return null;
+        const b = body.data.binop;
+        var dummy = Frame{ .b = .{ .val = .{ .code = "undefined", .ty = t_unknown } }, .next = env };
+
+        // 1. Same-domain BitSet / WideBitSet membership quantifier
+        if ((b.op == .in or b.op == .notin) and isLocalZero(b.l) and E.closedIn(b.r, 0, 1)) {
+            const a_ex = try c.expr(set_node, env, path, null);
+            if (a_ex.ty.* == .bitset) {
+                const b_ex = try c.expr(b.r, &dummy, path, a_ex.ty);
+                if (b_ex.ty.* == .bitset and b_ex.ty.bitset == a_ex.ty.bitset) {
+                    const want_in = (b.op == .in) != neg;
+                    const code = if (is_e and want_in)
+                        try c.pr("(({s}).intersects({s}))", .{ a_ex.code, b_ex.code })
+                    else if (is_e and !want_in)
+                        try c.pr("(!({s}).subseteq({s}))", .{ a_ex.code, b_ex.code })
+                    else if (!is_e and want_in)
+                        try c.pr("(({s}).subseteq({s}))", .{ a_ex.code, b_ex.code })
+                    else
+                        try c.pr("(!({s}).intersects({s}))", .{ a_ex.code, b_ex.code });
+                    return .{ .code = code, .ty = t_bool };
+                }
+            }
+            return null;
+        }
+
+        // 2. Full-domain SIMD DomFn reduction: \A x \in D : f[x] op c  /  \E x \in D : f[x] op c
+        const is_cmp = switch (b.op) {
+            .eq, .neq, .lt, .le, .gt, .ge => true,
+            else => false,
+        };
+        if (!is_cmp) return null;
+        var f_node: ?*Node = null;
+        var val_node: ?*Node = null;
+        var flipped = false;
+        if (matchApplyLocalZero(b.l)) |fn0| {
+            if (E.closedIn(b.r, 0, 1)) {
+                f_node = fn0;
+                val_node = b.r;
+            }
+        } else if (matchApplyLocalZero(b.r)) |fn0| {
+            if (E.closedIn(b.l, 0, 1)) {
+                f_node = fn0;
+                val_node = b.l;
+                flipped = true;
+            }
+        }
+        if (f_node == null or val_node == null) return null;
+
+        const f_ex = try c.expr(f_node.?, &dummy, path, null);
+        if (f_ex.ty.* != .dom_fn) return null;
+        const ft = f_ex.ty.dom_fn;
+        const vty = ft.v;
+        const ordered_op = b.op != .eq and b.op != .neq;
+        const simd_ok = switch (vty.*) {
+            .int => true,
+            .str, .boolean => !ordered_op,
+            else => false,
+        };
+        if (!simd_ok) return null;
+
+        // Verify set_node covers the exact full domain `ft.dom`
+        var full_dom = false;
+        if (try c.domOfNode(set_node)) |did| {
+            if (did == ft.dom) full_dom = true;
+        } else if (set_node.data == .unop and set_node.data.unop.op == .domain and isPureSimpleExpr(set_node.data.unop.e)) {
+            const ds = try c.expr(set_node.data.unop.e, env, path, null);
+            if (ds.ty.* == .dom_fn and ds.ty.dom_fn.dom == ft.dom) full_dom = true;
+        }
+        if (!full_dom) return null;
+
+        const val_ex = try c.expr(val_node.?, &dummy, path, vty);
+        if (std.meta.activeTag(val_ex.ty.*) != std.meta.activeTag(vty.*)) return null;
+
+        var eff_op = b.op;
+        if (flipped) eff_op = switch (eff_op) {
+            .lt => .gt,
+            .le => .ge,
+            .gt => .lt,
+            .ge => .le,
+            else => eff_op,
+        };
+        if (neg) eff_op = switch (eff_op) {
+            .eq => .neq,
+            .neq => .eq,
+            .lt => .ge,
+            .le => .gt,
+            .gt => .le,
+            .ge => .lt,
+            else => eff_op,
+        };
+        const op_tag = switch (eff_op) {
+            .eq => ".eq",
+            .neq => ".neq",
+            .lt => ".lt",
+            .le => ".le",
+            .gt => ".gt",
+            .ge => ".ge",
+            else => return null,
+        };
+        const method = if (is_e) "anyCmp" else "allCmp";
+        return .{
+            .code = try c.pr("(({s}).{s}({s}, {s}))", .{ f_ex.code, method, op_tag, val_ex.code }),
+            .ty = t_bool,
+        };
+    }
+
+    /// Lowers `{x \in A : x \in B}` and `{x \in A : x \notin B}` on same-domain
+    /// `BitSet` / `WideBitSet` directly to `A.cap(B)` / `A.minus(B)`.
+    fn tryBranchlessFilter(c: *Compiler, set_node: *Node, pred0: *Node, env: Env, path: ?*const Path, expect: ?T) Err!?Ex {
+        var pred = pred0;
+        var neg = false;
+        while (pred.data == .unop and pred.data.unop.op == .lnot) {
+            neg = !neg;
+            pred = pred.data.unop.e;
+        }
+        if (pred.data != .binop) return null;
+        const b = pred.data.binop;
+        if ((b.op != .in and b.op != .notin) or !isLocalZero(b.l) or !E.closedIn(b.r, 0, 1)) return null;
+        const a_ex = try c.expr(set_node, env, path, expect);
+        if (a_ex.ty.* != .bitset) return null;
+        var dummy = Frame{ .b = .{ .val = .{ .code = "undefined", .ty = t_unknown } }, .next = env };
+        const b_ex = try c.expr(b.r, &dummy, path, a_ex.ty);
+        if (b_ex.ty.* != .bitset or b_ex.ty.bitset != a_ex.ty.bitset) return null;
+        const want_in = (b.op == .in) != neg;
+        const method = if (want_in) "cap" else "minus";
+        return .{
+            .code = try c.pr("(({s}).{s}({s}))", .{ a_ex.code, method, b_ex.code }),
+            .ty = a_ex.ty,
+        };
+    }
+
     fn buildFunc(c: *Compiler, n: *Node, bs: []ast.Bind, body: *Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
         if (bs.len != 1 or bs[0].names.len != 1) return c.fail(n.line, "functions of several arguments are not supported when compiling", .{});
         const as_seq: ?T = if (expect) |e| switch (e.*) {
@@ -2140,6 +2301,9 @@ pub const Compiler = struct {
             .exists, .forall => {
                 const is_e = n.data == .exists;
                 const q = if (is_e) n.data.exists else n.data.forall;
+                if (c.final and q.binds.len == 1 and q.binds[0].names.len == 1 and q.binds[0].pattern == null) {
+                    if (try c.tryBranchlessQuant(is_e, q.binds[0].set, q.body, env, path)) |fast| return fast;
+                }
                 const o = try c.openBinds(q.binds, env, path);
                 const body = try c.boolEx(q.body, o.env, path);
                 const lbl = try c.fresh("b");
@@ -2245,6 +2409,9 @@ pub const Compiler = struct {
                 return .{ .code = s.items, .ty = st };
             },
             .set_filter => |x| {
+                if (c.final and allowsBitSet(expect)) {
+                    if (try c.tryBranchlessFilter(x.set, x.pred, env, path, expect)) |fast| return fast;
+                }
                 var b = [_]ast.Bind{.{ .names = &.{x.name}, .set = x.set }};
                 const o = try c.openBinds(&b, env, path);
                 const pred = try c.boolEx(x.pred, o.env, path);
@@ -5125,6 +5292,11 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     // every candidate invariant; the cfg's, in its order, are active
     try out.appendSlice(a, "pub const inv_names = [_][]const u8{ ");
     for (c.cands.items) |cd| try out.print(a, "{s}, ", .{try quoted(a, cd.name)});
+    try out.appendSlice(a, "};\npub const inv_reads = [_]u64{ ");
+    for (c.cands.items) |cd| {
+        const mask: u64 = if (cd.excluded) ~@as(u64, 0) else try varReadMask(a, cd.node);
+        try out.print(a, "0x{x}, ", .{mask});
+    }
     try out.appendSlice(a, "};\npub var active: []const u32 = &.{};\n\n");
     for (c.cands.items, parts.invs, 0..) |cd, code, i| {
         if (cd.excluded) continue;
@@ -5142,6 +5314,14 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     if (c.live) |lv| for (lv.invs) |pi| {
         const pr = lv.props[pi];
         try out.print(a, "    if (!try pred{d}(c, s)) return {s};\n", .{ pr.p, try quoted(a, pr.name) });
+    };
+    try out.appendSlice(a, "    return null;\n}\n\n");
+    try out.appendSlice(a, "pub fn invariantChanged(c: *rt.Ctx, s: *const State, changed: u64) anyerror!?[]const u8 {\n    rt.touch(c);\n    rt.touch(s);\n    _ = &changed;\n    for (active) |i| {\n        if ((inv_reads[i] & changed) == 0) continue;\n        if (!try holds(c, s, i)) return inv_names[i];\n    }\n");
+    if (c.live) |lv| for (lv.invs) |pi| {
+        const pr = lv.props[pi];
+        const pred = lv.preds[pr.p];
+        const pmask: u64 = if (pred.env != null) ~@as(u64, 0) else try varReadMask(a, pred.node);
+        try out.print(a, "    if ((0x{x} & changed) != 0 and !try pred{d}(c, s)) return {s};\n", .{ pmask, pr.p, try quoted(a, pr.name) });
     };
     try out.appendSlice(a, "    return null;\n}\n\n");
     try emitLive(c, &out, parts);
@@ -5182,4 +5362,125 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
         try out.appendSlice(a, "};\n");
     }
     return out.items;
+}
+
+/// Conservative transitive bitmask of state variables read by `n`.
+/// Variable `i` maps to bit `@min(i, 63)`. Opaque constructs (e.g. `ENABLED`)
+/// set all bits so delta invariant checking never skips an affected invariant.
+fn varReadMask(a: std.mem.Allocator, n: *const Node) error{OutOfMemory}!u64 {
+    var visited: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+    defer visited.deinit(a);
+    return varReadMaskRec(a, n, &visited);
+}
+
+fn varReadMaskRec(a: std.mem.Allocator, n: *const Node, visited: *std.AutoHashMapUnmanaged(*const ast.Def, void)) error{OutOfMemory}!u64 {
+    switch (n.data) {
+        .num, .str, .boolean, .boolean_set, .at => return 0,
+        .ident => |id| switch (id.ref) {
+            .variable => |vi| return @as(u64, 1) << @intCast(@min(vi, 63)),
+            .op => |d| {
+                if (visited.contains(d)) return 0;
+                try visited.put(a, d, {});
+                var m: u64 = 0;
+                if (d.fn_binds) |bs| for (bs) |b| {
+                    m |= try varReadMaskRec(a, b.set, visited);
+                };
+                m |= try varReadMaskRec(a, d.body, visited);
+                return m;
+            },
+            else => return 0,
+        },
+        .app => |ap| {
+            var m: u64 = 0;
+            for (ap.args) |arg| m |= try varReadMaskRec(a, arg, visited);
+            if (ap.ref == .op) {
+                const d = ap.ref.op;
+                if (!visited.contains(d)) {
+                    try visited.put(a, d, {});
+                    if (d.fn_binds) |bs| for (bs) |b| {
+                        m |= try varReadMaskRec(a, b.set, visited);
+                    };
+                    m |= try varReadMaskRec(a, d.body, visited);
+                }
+            }
+            return m;
+        },
+        .prime => |e| return varReadMaskRec(a, e, visited),
+        .unop => |u| {
+            if (u.op == .enabled) return ~@as(u64, 0);
+            return varReadMaskRec(a, u.e, visited);
+        },
+        .binop => |b| return (try varReadMaskRec(a, b.l, visited)) | try varReadMaskRec(a, b.r, visited),
+        .conj, .disj, .set_enum, .product, .tuple => |xs| {
+            var m: u64 = 0;
+            for (xs) |x| m |= try varReadMaskRec(a, x, visited);
+            return m;
+        },
+        .if_ => |x| return (try varReadMaskRec(a, x.c, visited)) | (try varReadMaskRec(a, x.t, visited)) | try varReadMaskRec(a, x.e, visited),
+        .case_ => |x| {
+            var m: u64 = 0;
+            for (x.arms) |arm| {
+                m |= try varReadMaskRec(a, arm.cond, visited);
+                m |= try varReadMaskRec(a, arm.val, visited);
+            }
+            if (x.other) |o| m |= try varReadMaskRec(a, o, visited);
+            return m;
+        },
+        .let => |l| {
+            var m: u64 = 0;
+            for (l.defs) |d| {
+                if (d.fn_binds) |bs| for (bs) |b| {
+                    m |= try varReadMaskRec(a, b.set, visited);
+                };
+                m |= try varReadMaskRec(a, d.body, visited);
+            }
+            m |= try varReadMaskRec(a, l.body, visited);
+            return m;
+        },
+        .exists, .forall => |q| {
+            var m: u64 = 0;
+            for (q.binds) |b| m |= try varReadMaskRec(a, b.set, visited);
+            m |= try varReadMaskRec(a, q.body, visited);
+            return m;
+        },
+        .choose => |ch| return (try varReadMaskRec(a, ch.set, visited)) | try varReadMaskRec(a, ch.body, visited),
+        .set_filter => |x| return (try varReadMaskRec(a, x.set, visited)) | try varReadMaskRec(a, x.pred, visited),
+        .set_map => |x| {
+            var m: u64 = 0;
+            for (x.binds) |b| m |= try varReadMaskRec(a, b.set, visited);
+            m |= try varReadMaskRec(a, x.e, visited);
+            return m;
+        },
+        .record, .record_set => |fs| {
+            var m: u64 = 0;
+            for (fs) |f| m |= try varReadMaskRec(a, f.e, visited);
+            return m;
+        },
+        .func => |f| {
+            var m: u64 = 0;
+            for (f.binds) |b| m |= try varReadMaskRec(a, b.set, visited);
+            m |= try varReadMaskRec(a, f.body, visited);
+            return m;
+        },
+        .func_set => |fs| return (try varReadMaskRec(a, fs.dom, visited)) | try varReadMaskRec(a, fs.rng, visited),
+        .apply => |ap| {
+            var m = try varReadMaskRec(a, ap.f, visited);
+            for (ap.args) |arg| m |= try varReadMaskRec(a, arg, visited);
+            return m;
+        },
+        .dot => |d| return varReadMaskRec(a, d.e, visited),
+        .except => |ex| {
+            var m = try varReadMaskRec(a, ex.f, visited);
+            for (ex.updates) |u| {
+                for (u.path) |pe| if (pe == .index) for (pe.index) |ix| {
+                    m |= try varReadMaskRec(a, ix, visited);
+                };
+                m |= try varReadMaskRec(a, u.val, visited);
+            }
+            return m;
+        },
+        .action_sq, .action_angle => |as| return (try varReadMaskRec(a, as.a, visited)) | try varReadMaskRec(a, as.sub, visited),
+        .fairness => |f| return (try varReadMaskRec(a, f.sub, visited)) | try varReadMaskRec(a, f.a, visited),
+        .lambda => |d| return varReadMaskRec(a, d.body, visited),
+    }
 }

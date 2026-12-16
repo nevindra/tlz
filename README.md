@@ -135,7 +135,8 @@ tlz [check] [options] SPEC[.tla]
   -maxstates N        stop after about N distinct states
   -maxdepth N         do not expand states deeper than N
   -timeout SECS       stop after SECS seconds, compiling included
-  -dumpTrace FMT FILE export counterexample trace as Apalache ITF (`itf`) or Graphviz (`dot`)
+  -dumpTrace FMT FILE export counterexample trace as Apalache ITF (`itf`), Graphviz (`dot`), or Mermaid (`mermaid`)
+  -trace-diff         print only changed variables and structural diffs in counterexample traces
   -simulate [num=N]   random simulation: N behaviours (default 1000), parallel across -workers
   -depth N            simulation: steps per behaviour (default 100)
   -seed N             simulation and RandomElement: the seed (the same seed repeats the run)
@@ -150,10 +151,11 @@ tlz [check] [options] SPEC[.tla]
   -version            print the version
 
   tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
-  tlz eval [options] SPEC 'EXPR'           evaluate an expression, in a state with -state
-  tlz inspect [-config FILE] [-json] SPEC  inspect spec structure (constants, vars, defs, cfg)
-  tlz cache [path | size | list | clean]   inspect or clean compiled-checker cache
-  tlz mcp                                  MCP server (stdio): tlz_check, tlz_eval, tlz_simulate, tlz_conform, tlz_inspect
+  tlz eval [options] [--why-not] SPEC 'EXPR'  evaluate an expression, in a state with -state
+  tlz inspect [-config FILE] [-json] SPEC     inspect spec structure (constants, vars, defs, cfg)
+  tlz lint [-config FILE] [-json] SPEC        static analysis for common TLA+ spec mistakes
+  tlz cache [path | size | list | clean]      inspect or clean compiled-checker cache
+  tlz mcp                                     MCP server (stdio): tlz_check, tlz_eval, tlz_simulate, tlz_conform, tlz_inspect, tlz_lint
   tlz --parse Spec.tla...                  parse only
   tlz --emit-zig DIR Spec.tla              write the generated checker to DIR
 ```

@@ -17,19 +17,21 @@ tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
 | task | recommended CLI | notes |
 |---|---|---|
 | Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; instant feedback |
-| Default safety check (unknown size) | `tlz -json -timeout 120 Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with batched `@prefetch`, sharded visited table, and dense bitmap |
+| Default safety check (unknown size) | `tlz -json -timeout 120 Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with batched `@prefetch`, 256-shard compact quotiented visited table, delta invariants, and branchless BitSet/SIMD lowering |
 | Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips the 2 s interpreter warm-up and runs the cached native binary immediately |
 | Safety check with symmetric model-value `CONSTANTS` | `tlz -json -auto-symmetry -timeout 120 Spec.tla` | Soundly reduces state space & RAM by 10×–40,000× (automatically skipped if `PROPERTIES` or non-scalar `CHOOSE` is present) |
 | Need exact 1-worker counterexample tie-breaking | `tlz -json -deterministic -timeout 120 Spec.tla` | Keyed multi-worker BFS matches 1-worker violation order identically |
 | Huge / unbounded spec (bug hunting) | `tlz -json -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets; check `mode` and `propertiesNotChecked` |
 | Inspect structure before editing | `tlz inspect -json Spec.tla` | Lists constants, variables, definitions, and cfg directives without searching |
+| Catch common spec bugs before checking | `tlz lint -json Spec.tla` | Static check for unprimed updates (`x = x + 1`), missing assignments, unused declarations, and shadowed names |
+| Debug why an action is disabled | `tlz eval -json --why-not Spec.tla 'Act' -state '…'` | Lists exact failing guard conjuncts with file, line, expression, and value |
 
 1. **Always bound the run.** A spec with an unbounded variable (a counter, a growing queue) never
    finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
    hits a bound reports `"status":"incomplete"` and exits 98. That means no error was found in the
    states explored so far. It is not a proof.
 2. **Read the last line of stdout.** With `-json`, every check, simulation, `tlz eval`,
-   `tlz conform`, `tlz inspect`, and `tlz cache`, errors included, ends with exactly one schema-2
+   `tlz conform`, `tlz inspect`, `tlz lint`, and `tlz cache`, errors included, ends with exactly one schema-2
    JSON object on the last line. `--parse`, `--emit-zig` and `-help` print text only. With
    `-json=stream`, progress events come before it, one per line (`{"event":"progress",…}`).
 3. **Branch on the exit code or `status`.** See the table below.
@@ -102,6 +104,7 @@ same form, and use `tlz conform` to check that the code does what the spec says.
 tlz eval Spec.tla 'Cardinality(Nodes) * 2'                                   # a constant expression
 tlz eval -json Spec.tla 'TypeOK' -state 'x = 3 /\ q = <<>>'                  # a predicate in a state
 tlz eval -json Spec.tla 'Next' -state '{"stateText": {"x": "3", "q": "<<>>"}}' # an action's successors
+tlz eval -json --why-not Spec.tla 'Send("a")' -state 'x = 3 /\ q = <<>>'       # failing guards when disabled
 ```
 
 `-state` takes either a TLA+ predicate that fixes every variable, or a JSON object. The object
@@ -111,7 +114,8 @@ or an object as a record).
 
 For an action, the result lists each successor with its `action`, its `params` (the arguments of
 the action operator), the variables it `changed`, and its `state`. `"enabled": false` means the
-action cannot happen in that state.
+action cannot happen in that state. Pass `--why-not` to include `failedGuards` (each with `file`,
+`line`, `expr`, and `value`) showing which guard conjuncts evaluated to `FALSE`.
 
 ## Simulation
 
@@ -127,14 +131,15 @@ States outside the model are still checked against the invariants.
 
 ## MCP
 
-`tlz mcp` is a Model Context Protocol server over stdio. It offers five tools, each of which runs
+`tlz mcp` is a Model Context Protocol server over stdio. It offers six tools, each of which runs
 tlz with `-json` and returns its result object, both as text and as `structuredContent`:
 
 - `tlz_check`: bounded by `timeout`, 120 s by default;
-- `tlz_eval`;
+- `tlz_eval`: supports `whyNot: true` for guard failure breakdown;
 - `tlz_simulate`;
 - `tlz_conform`;
-- `tlz_inspect`: inspect spec constants, variables, definitions, and cfg directives.
+- `tlz_inspect`: inspect spec constants, variables, definitions, and cfg directives;
+- `tlz_lint`: static analysis for unprimed updates, missing assignments, unused declarations, and shadowed names.
 
 `isError` is set only for setup errors, because a violation is a successful check. To register
 it in Claude Code:

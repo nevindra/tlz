@@ -23,7 +23,233 @@ pub const Opts = struct {
     /// the expression as the user wrote it (for messages)
     expr_text: []const u8,
     has_state: bool,
+    why_not: bool = false,
+    spath: []const u8 = "",
 };
+
+const FailedGuard = struct {
+    action: ?[]const u8 = null,
+    file: []const u8,
+    line: u32,
+    expr: []const u8,
+    value: V.Value = .{ .boolean = false },
+    detail: ?[]const u8 = null,
+};
+
+fn renderNodeExpr(a: std.mem.Allocator, n: *const ast.Node) ![]const u8 {
+    var buf: std.Io.Writer.Allocating = .init(a);
+    try ast.formatExpr(&buf.writer, n);
+    return buf.written();
+}
+
+fn pushFailedGuard(
+    a: std.mem.Allocator,
+    p: *const E.Program,
+    spath: []const u8,
+    line_base: u32,
+    node: *const ast.Node,
+    action: ?[]const u8,
+    val: V.Value,
+    detail: ?[]const u8,
+    out: *std.ArrayList(FailedGuard),
+) !void {
+    if (out.items.len >= 64) return;
+    const raw_line = node.line;
+    const in_expr = line_base > 0 and raw_line >= line_base and raw_line < ast.line_stride;
+    const fl = ast.fileLine(p.src_files, spath, if (in_expr) 0 else raw_line);
+    const expr_s = try renderNodeExpr(a, node);
+    // Avoid duplicate entries for the exact same (action, line, expr)
+    for (out.items) |g| {
+        const same_act = if (g.action == null and action == null) true else if (g.action != null and action != null) std.mem.eql(u8, g.action.?, action.?) else false;
+        if (same_act and g.line == fl.line and std.mem.eql(u8, g.expr, expr_s)) return;
+    }
+    try out.append(a, .{
+        .action = action,
+        .file = fl.file,
+        .line = fl.line,
+        .expr = expr_s,
+        .value = val,
+        .detail = detail,
+    });
+}
+
+fn evalGuardPred(a: std.mem.Allocator, p: *const E.Program, st: []const V.Value, n: *ast.Node, env: E.Env) ?V.Value {
+    var c = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{} };
+    return c.eval(n, env) catch null;
+}
+
+fn collectFailedGuards(
+    a: std.mem.Allocator,
+    p: *const E.Program,
+    spath: []const u8,
+    line_base: u32,
+    st: []const V.Value,
+    node: *ast.Node,
+    env: E.Env,
+    action: ?[]const u8,
+    depth: u32,
+    out: *std.ArrayList(FailedGuard),
+) anyerror!void {
+    if (depth > 12 or out.items.len >= 64) return;
+    switch (node.data) {
+        .disj => |xs| {
+            for (xs) |x| try collectFailedGuards(a, p, spath, line_base, st, x, env, action, depth + 1, out);
+        },
+        .conj => |xs| {
+            for (xs) |x| {
+                var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+                if (compile.statePred(x, &seen, a)) {
+                    const v = evalGuardPred(a, p, st, x, env) orelse break;
+                    if (v == .boolean and !v.boolean) {
+                        const before = out.items.len;
+                        // Drill into compound guards (nested /\, helper ops) to report leaf guards
+                        if (x.data == .conj or x.data == .ident or x.data == .app) {
+                            try collectFailedGuards(a, p, spath, line_base, st, x, env, action, depth + 1, out);
+                        }
+                        if (out.items.len == before) {
+                            try pushFailedGuard(a, p, spath, line_base, x, action, v, null, out);
+                        }
+                    }
+                } else {
+                    try collectFailedGuards(a, p, spath, line_base, st, x, env, action, depth + 1, out);
+                }
+            }
+        },
+        .ident => |id| {
+            if (id.ref == .op) {
+                const d = id.ref.op;
+                if (d.params.len == 0 and d.fn_binds == null) {
+                    const next_act = if (std.mem.eql(u8, d.name, expr_def)) action else d.name;
+                    const before = out.items.len;
+                    try collectFailedGuards(a, p, spath, line_base, st, d.body, null, next_act, depth + 1, out);
+                    if (out.items.len == before) {
+                        var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+                        if (compile.statePred(node, &seen, a)) {
+                            if (evalGuardPred(a, p, st, node, env)) |v| if (v == .boolean and !v.boolean) {
+                                try pushFailedGuard(a, p, spath, line_base, node, action, v, null, out);
+                            };
+                        }
+                    }
+                }
+            }
+        },
+        .app => |ap| {
+            if (ap.ref == .op) {
+                const d = ap.ref.op;
+                if (d.fn_binds == null and ap.args.len == d.params.len) {
+                    var c = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{} };
+                    var call_env: E.Env = null;
+                    var act_buf: std.Io.Writer.Allocating = .init(a);
+                    try act_buf.writer.print("{s}(", .{d.name});
+                    var ok = true;
+                    for (ap.args, 0..) |arg, idx| {
+                        if (d.opParam(idx)) {
+                            ok = false;
+                            break;
+                        }
+                        const av = c.eval(arg, env) catch {
+                            ok = false;
+                            break;
+                        };
+                        if (idx > 0) try act_buf.writer.writeAll(", ");
+                        try V.format(av, p.intern.names.items, &act_buf.writer);
+                        const fr = try a.create(E.Frame);
+                        fr.* = .{ .b = .{ .val = av }, .next = call_env };
+                        call_env = fr;
+                    }
+                    try act_buf.writer.writeByte(')');
+                    if (ok) {
+                        const before = out.items.len;
+                        try collectFailedGuards(a, p, spath, line_base, st, d.body, call_env, act_buf.written(), depth + 1, out);
+                        if (out.items.len == before) {
+                            var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+                            if (compile.statePred(node, &seen, a)) {
+                                if (evalGuardPred(a, p, st, node, env)) |v| if (v == .boolean and !v.boolean) {
+                                    try pushFailedGuard(a, p, spath, line_base, node, action, v, null, out);
+                                };
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+            var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+            if (compile.statePred(node, &seen, a)) {
+                if (evalGuardPred(a, p, st, node, env)) |v| if (v == .boolean and !v.boolean) {
+                    try pushFailedGuard(a, p, spath, line_base, node, action, v, null, out);
+                };
+            }
+        },
+        .exists => |q| {
+            if (q.binds.len == 1 and q.binds[0].names.len == 1 and q.binds[0].pattern == null) {
+                var c = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{} };
+                const sv = c.eval(q.binds[0].set, env) catch return;
+                if (sv != .set) return;
+                if (sv.set.len == 0) {
+                    try pushFailedGuard(a, p, spath, line_base, node, action, .{ .boolean = false }, "existential quantifier domain is empty", out);
+                    return;
+                }
+                const lim = @min(sv.set.len, 8);
+                for (sv.set[0..lim]) |elem| {
+                    const fr = try a.create(E.Frame);
+                    fr.* = .{ .b = .{ .val = elem }, .next = env };
+                    try collectFailedGuards(a, p, spath, line_base, st, q.body, fr, action, depth + 1, out);
+                    if (out.items.len >= 64) break;
+                }
+            }
+        },
+        .if_ => |x| {
+            const cv = evalGuardPred(a, p, st, x.c, env) orelse return;
+            if (cv == .boolean) {
+                try collectFailedGuards(a, p, spath, line_base, st, if (cv.boolean) x.t else x.e, env, action, depth + 1, out);
+            }
+        },
+        .let => |l| {
+            var e = env;
+            for (l.defs) |d| {
+                if (d.params.len > 0 or d.fn_binds != null) return;
+                const dv = evalGuardPred(a, p, st, d.body, e) orelse return;
+                const fr = try a.create(E.Frame);
+                fr.* = .{ .b = .{ .val = dv }, .next = e };
+                e = fr;
+            }
+            try collectFailedGuards(a, p, spath, line_base, st, l.body, e, action, depth + 1, out);
+        },
+        else => {
+            var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+            if (compile.statePred(node, &seen, a)) {
+                if (evalGuardPred(a, p, st, node, env)) |v| if (v == .boolean and !v.boolean) {
+                    try pushFailedGuard(a, p, spath, line_base, node, action, v, null, out);
+                };
+            }
+        },
+    }
+}
+
+fn writeFailedGuardsJson(w: *std.Io.Writer, p: *const E.Program, guards: []const FailedGuard) !void {
+    try w.writeAll(",\"failedGuards\":[");
+    for (guards, 0..) |g, gi| {
+        if (gi > 0) try w.writeByte(',');
+        try w.writeByte('{');
+        if (g.action) |act| {
+            try w.writeAll("\"action\":");
+            try rt.jsonStr(w, act);
+            try w.writeByte(',');
+        }
+        try w.writeAll("\"file\":");
+        try rt.jsonStr(w, g.file);
+        try w.print(",\"line\":{d},\"expr\":", .{g.line});
+        try rt.jsonStr(w, g.expr);
+        try w.writeAll(",\"value\":");
+        try conform.writeValueJson(p.intern.names.items, w, g.value);
+        if (g.detail) |det| {
+            try w.writeAll(",\"detail\":");
+            try rt.jsonStr(w, det);
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte(']');
+}
 
 /// Turns a -state argument into a TLA+ predicate. The argument is either a
 /// predicate already (`x = 1 /\ y = <<>>`) or a JSON object: a trace step
@@ -284,6 +510,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
         return 0;
     }
 
+    var single_failed_guards: ?[]const FailedGuard = null;
+    var single_enabled: ?bool = null;
     if (o.json) try w.writeAll("{\"status\":\"ok\",\"kind\":");
     if (o.json) try w.writeAll(if (is_action) "\"action\",\"states\":[" else "\"value\",\"states\":[");
     for (states.items, 0..) |st, k| {
@@ -365,9 +593,42 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
                 try w.writeByte('\n');
             }
         }
-        if (o.json) try w.print("],\"enabled\":{s}}}", .{if (col.states.items.len > 0) "true" else "false"});
+        const enabled = col.states.items.len > 0;
+        var failed_guards: std.ArrayList(FailedGuard) = .empty;
+        if (o.why_not and !enabled) {
+            try collectFailedGuards(a, p, o.spath, line_base, st, ed.body, null, null, 0, &failed_guards);
+        }
+        if (states.items.len == 1) {
+            single_enabled = enabled;
+            if (o.why_not and !enabled) single_failed_guards = failed_guards.items;
+        }
+        if (o.json) {
+            try w.print("],\"enabled\":{s}", .{if (enabled) "true" else "false"});
+            if (o.why_not and !enabled) try writeFailedGuardsJson(w, p, failed_guards.items);
+            try w.writeByte('}');
+        } else if (o.why_not and !enabled) {
+            if (failed_guards.items.len > 0) {
+                try w.writeAll("Failed guards:\n");
+                for (failed_guards.items) |g| {
+                    try w.writeAll("  - ");
+                    if (g.line > 0) try w.print("{s}:{d}: ", .{ g.file, g.line });
+                    if (g.action) |act| try w.print("({s}) ", .{act});
+                    try w.print("{s} => ", .{g.expr});
+                    try V.format(g.value, p.intern.names.items, w);
+                    if (g.detail) |det| try w.print(" ({s})", .{det});
+                    try w.writeByte('\n');
+                }
+            }
+        }
     }
-    if (o.json) try w.print("],\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+    if (o.json) {
+        try w.writeByte(']');
+        if (o.why_not and is_action and single_enabled != null) {
+            try w.print(",\"enabled\":{s}", .{if (single_enabled.?) "true" else "false"});
+            if (single_failed_guards) |fgs| try writeFailedGuardsJson(w, p, fgs);
+        }
+        try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+    }
     var buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(io, &buf);
     try fw.interface.writeAll(out_buf.written());

@@ -147,7 +147,7 @@ if printf '%s' "$out" | python3 -c '
 import json, sys
 ms = {m["id"]: m for m in map(json.loads, sys.stdin.read().splitlines())}
 assert ms[1]["result"]["serverInfo"]["name"] == "tlz"
-assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_eval", "tlz_simulate", "tlz_conform", "tlz_inspect"]
+assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_eval", "tlz_simulate", "tlz_conform", "tlz_inspect", "tlz_lint"]
 assert ms[3]["result"]["structuredContent"]["status"] == "invariant" and not ms[3]["result"]["isError"]
 assert ms[4]["result"]["isError"]'; then ok "mcp"; else bad "mcp: $(printf '%s' "$out" | head -c 300)"; fi
 
@@ -252,6 +252,164 @@ printf 'INIT Init\nNEXT Next\nINVARIANT Inv1\nINVARIANT Inv2\n' > "$ASDIR/Outlin
 jcheck "issue #67: outlined pure op matches interp (compiled)" 'r["status"] == "ok" and r["distinct"] == 16 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -timeout 30 "$ASDIR/Outline.tla"
 "$T" --emit-zig "$ASDIR/outzig" "$ASDIR/Outline.tla" >/dev/null 2>&1
 if grep -q "fn out_" "$ASDIR/outzig/spec.zig" && grep -q "fn inv0(" "$ASDIR/outzig/spec.zig"; then ok "issue #67: emits outlined out_ and per-invariant invN functions"; else bad "issue #67: missing outlined functions in spec.zig"; fi
+
+# --- #5: Order-dependent builtins (RandomElement, TLCSet, Print) force 1 worker deterministically
+cat > "$ASDIR/RandDet.tla" <<'EOF'
+---- MODULE RandDet ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 10 /\ x' = x + RandomElement({1, 2, 3})
+Inv == x <= 12
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/RandDet.cfg"
+jcheck "issue #5: RandomElement forces 1 worker with singleWorkerReason" 'r["status"] == "ok" and r["workers"] == 1 and r["singleWorkerReason"] == "RandomElement" and code == 0' "$T" -json -interp -workers 4 -seed 7 "$ASDIR/RandDet.tla"
+r1=$("$T" -json -interp -workers 4 -seed 7 "$ASDIR/RandDet.tla" | tail -1 | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["generated"], d["distinct"], d["depth"])')
+r2=$("$T" -json -interp -workers 4 -seed 7 "$ASDIR/RandDet.tla" | tail -1 | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["generated"], d["distinct"], d["depth"])')
+if [ "$r1" = "$r2" ]; then ok "issue #5: RandomElement -workers 4 -seed 7 deterministic across runs"; else bad "issue #5: non-deterministic runs: $r1 vs $r2"; fi
+
+# --- #69: Delta invariant checking via static inv_reads & UNCHANGED masks
+cat > "$ASDIR/DeltaInv.tla" <<'EOF'
+---- MODULE DeltaInv ----
+EXTENDS Naturals
+VARIABLES a, b
+HelperB == b < 3
+Init == a = 0 /\ b = 0
+StepA == a < 4 /\ a' = a + 1 /\ UNCHANGED b
+StepB == b < 4 /\ b' = b + 1 /\ UNCHANGED a
+Next == StepA \/ StepB
+InvA == a <= 4
+InvB == HelperB
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT InvA\nINVARIANT InvB\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/DeltaInv.cfg"
+jcheck "issue #69: delta invariant catches violation through helper op" 'r["status"] == "invariant" and r["name"] == "InvB" and len(r["trace"]) == 4 and r["path"] == "compiled" and code == 12' "$T" -json -compiled -timeout 30 "$ASDIR/DeltaInv.tla"
+"$T" --emit-zig "$ASDIR/deltazig" "$ASDIR/DeltaInv.tla" >/dev/null 2>&1
+if grep -q "pub const inv_reads" "$ASDIR/deltazig/spec.zig" && grep -q "pub fn invariantChanged" "$ASDIR/deltazig/spec.zig"; then ok "issue #69: emits inv_reads and invariantChanged"; else bad "issue #69: missing inv_reads/invariantChanged in spec.zig"; fi
+
+# --- #74: Branchless BitSet quantifiers & SIMD DomFn reductions
+cat > "$ASDIR/BitSimd.tla" <<'EOF'
+---- MODULE BitSimd ----
+EXTENDS Naturals
+CONSTANT Nodes
+VARIABLES a, b, f
+Init == a = {} /\ b = {} /\ f = [n \in Nodes |-> 0]
+AddA == \E n \in Nodes : n \notin a /\ a' = a \cup {n} /\ UNCHANGED <<b, f>>
+AddB == \E n \in Nodes : n \notin b /\ b' = b \cup {n} /\ UNCHANGED <<a, f>>
+Bump == \E n \in Nodes : f[n] < 2 /\ f' = [f EXCEPT ![n] = @ + 1] /\ UNCHANGED <<a, b>>
+Next == AddA \/ AddB \/ Bump
+Overlap == \E x \in a : x \in b
+Disjoint == \A x \in a : x \notin b
+Sub == \A x \in a : x \in b
+Both == {x \in a : x \in b}
+Inv == /\ (Overlap <=> ~Disjoint)
+       /\ (Sub <=> ({x \in a : x \notin b} = {}))
+       /\ ((Both # {}) <=> Overlap)
+       /\ (\A n \in Nodes : f[n] >= 0)
+       /\ (\A n \in Nodes : f[n] <= 2)
+       /\ ((\E n \in Nodes : f[n] = 2) => (\E n \in Nodes : f[n] > 1))
+====
+EOF
+printf 'CONSTANT Nodes = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/BitSimd.cfg"
+jcheck "issue #74: BitSet/DomFn compiled matches interp" 'r["status"] == "ok" and r["distinct"] == 1728 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -timeout 30 "$ASDIR/BitSimd.tla"
+jcheck "issue #74: BitSet/DomFn interp reference" 'r["status"] == "ok" and r["distinct"] == 1728 and r["path"] == "interp" and code == 0' "$T" -json -interp "$ASDIR/BitSimd.tla"
+"$T" --emit-zig "$ASDIR/bitsimdzig" "$ASDIR/BitSimd.tla" >/dev/null 2>&1
+if grep -q "\.intersects(" "$ASDIR/bitsimdzig/spec.zig" && grep -q "\.allCmp(" "$ASDIR/bitsimdzig/spec.zig" && grep -q "\.anyCmp(" "$ASDIR/bitsimdzig/spec.zig"; then ok "issue #74: emits branchless BitSet & SIMD DomFn ops"; else bad "issue #74: missing branchless/SIMD ops in spec.zig"; fi
+
+# --- #51: tlz eval --why-not guard failure breakdown
+cat > "$ASDIR/WhyNot.tla" <<'EOF'
+---- MODULE WhyNot ----
+EXTENDS Naturals
+VARIABLES x, ready
+Init == x = 0 /\ ready = FALSE
+Send(k) == /\ ready = TRUE
+           /\ x + k <= 5
+           /\ x' = x + k
+           /\ UNCHANGED ready
+Next == Send(3)
+====
+EOF
+printf 'INIT Init\nNEXT Next\n' > "$ASDIR/WhyNot.cfg"
+jcheck "issue #51: eval --why-not reports failing guard in JSON" 'r["status"] == "ok" and r["enabled"] == False and len(r["failedGuards"]) >= 1 and r["failedGuards"][0]["line"] == 5 and r["failedGuards"][0]["value"] == False and code == 0' "$T" eval -json --why-not -state 'x = 4 /\ ready = FALSE' "$ASDIR/WhyNot.tla" 'Send(3)'
+wtxt=$("$T" eval --why-not -state 'x = 4 /\ ready = FALSE' "$ASDIR/WhyNot.tla" 'Send(3)')
+if echo "$wtxt" | grep -q "Failed guards:" && echo "$wtxt" | grep -q "ready = TRUE"; then ok "issue #51: eval --why-not text output"; else bad "issue #51: eval --why-not text output: $wtxt"; fi
+
+# --- #57: -trace-diff and -dumpTrace mermaid (safety + liveness lasso)
+cat > "$ASDIR/DiffTrace.tla" <<'EOF'
+---- MODULE DiffTrace ----
+EXTENDS Naturals
+VARIABLES x, msgs, rec
+Init == x = 0 /\ msgs = {} /\ rec = [a |-> 0, b |-> 0]
+Step1 == x = 0 /\ x' = 1 /\ msgs' = msgs \cup {"m1"} /\ rec' = [rec EXCEPT !.a = 1]
+Step2 == x = 1 /\ x' = 2 /\ msgs' = msgs \cup {"m2"} /\ UNCHANGED rec
+Next == Step1 \/ Step2
+Inv == x < 2
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/DiffTrace.cfg"
+dtxt=$("$T" -interp -trace-diff -dumpTrace mermaid "$ASDIR/trace.mmd" "$ASDIR/DiffTrace.tla" 2>&1 || true)
+if echo "$dtxt" | grep -q 'msgs = + {"m1"}' && echo "$dtxt" | grep -q '\.a: 0 -> 1'; then ok "issue #57: -trace-diff structural set & record diff (interp)"; else bad "issue #57: -trace-diff interp output: $dtxt"; fi
+if grep -q "flowchart TD" "$ASDIR/trace.mmd" && grep -q 'msgs + ' "$ASDIR/trace.mmd" && grep -q -- '-->|' "$ASDIR/trace.mmd"; then ok "issue #57: -dumpTrace mermaid safety diagram"; else bad "issue #57: bad mermaid output"; fi
+cdtxt=$("$T" -compiled -trace-diff "$ASDIR/DiffTrace.tla" 2>&1 || true)
+if echo "$cdtxt" | grep -q 'x = 0 -> 1' && echo "$cdtxt" | grep -q 'x = 1 -> 2'; then ok "issue #57: -trace-diff compiled output"; else bad "issue #57: -trace-diff compiled output: $cdtxt"; fi
+
+cat > "$ASDIR/LiveMmd.tla" <<'EOF'
+---- MODULE LiveMmd ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 2
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Live == <> (x = 9)
+====
+EOF
+printf 'SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/LiveMmd.cfg"
+"$T" -interp -dumpTrace mermaid "$ASDIR/live.mmd" "$ASDIR/LiveMmd.tla" >/dev/null 2>&1 || true
+if grep -q "flowchart TD" "$ASDIR/live.mmd" && grep -q -- '-.->|"loop back to State' "$ASDIR/live.mmd"; then ok "issue #57: -dumpTrace mermaid liveness lasso"; else bad "issue #57: bad liveness mermaid"; fi
+
+# --- #52: tlz lint static analyzer (rules + clean spec + MCP tlz_lint)
+cat > "$ASDIR/LintBad.tla" <<'EOF'
+---- MODULE LintBad ----
+EXTENDS Naturals
+CONSTANTS N, UnusedC
+VARIABLES x, y, unused_v
+Init == x = 0 /\ y = 0
+Inc == x = x + 1 /\ UNCHANGED y
+Half == x' = x + 1
+Next == Inc \/ Half
+DeadHelper == \E x \in 0..N : x > 0
+====
+EOF
+printf 'CONSTANTS N = 2 UnusedC = 1\nINIT Init\nNEXT Next\n' > "$ASDIR/LintBad.cfg"
+jcheck "issue #52: tlz lint detects all 5 diagnostic categories" 'r["status"] == "warn" and {"unprimed-update", "missing-assignment", "unused-var", "unused-const", "unused-def", "shadowed-name"}.issubset({d["code"] for d in r["diagnostics"]}) and code == 0' "$T" lint -json "$ASDIR/LintBad.tla"
+
+cat > "$ASDIR/LintGood.tla" <<'EOF'
+---- MODULE LintGood ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+IncX == x < N /\ x' = x + 1 /\ UNCHANGED y
+IncY == y < N /\ y' = y + 1 /\ UNCHANGED x
+Next == IncX \/ IncY
+Inv == x <= N /\ y <= N
+====
+EOF
+printf 'CONSTANT N = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n' > "$ASDIR/LintGood.cfg"
+jcheck "issue #52: tlz lint clean spec returns ok with zero diagnostics" 'r["status"] == "ok" and r["diagnostics"] == [] and code == 0' "$T" lint -json "$ASDIR/LintGood.tla"
+
+# MCP check for tlz_lint and tlz_eval(whyNot)
+mcp_out=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tlz_lint","arguments":{"spec":"%s"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tlz_eval","arguments":{"spec":"%s","expr":"Send(3)","state":"x = 4 /\\\\ ready = FALSE","whyNot":true}}}\n' "$ASDIR/LintBad.tla" "$ASDIR/WhyNot.tla" | "$T" mcp)
+if echo "$mcp_out" | python3 -c '
+import sys, json
+lines = [json.loads(l) for l in sys.stdin if l.strip()]
+assert len(lines) == 2
+l1 = lines[0]["result"]["structuredContent"]
+l2 = lines[1]["result"]["structuredContent"]
+assert l1["status"] == "warn" and any(d["code"] == "unprimed-update" for d in l1["diagnostics"])
+assert l2["status"] == "ok" and l2["enabled"] is False and len(l2["failedGuards"]) >= 1
+'; then ok "issues #51 & #52: MCP tlz_lint and tlz_eval(whyNot)"; else bad "issues #51 & #52: MCP failed: $mcp_out"; fi
 
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

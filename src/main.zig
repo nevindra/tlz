@@ -22,6 +22,7 @@ const mcp = @import("mcp.zig");
 const format = @import("format.zig");
 const prep = @import("prep.zig");
 const cache = @import("cache.zig");
+const lint = @import("lint.zig");
 
 const Rep = format.Rep;
 const Prep = prep.Prep;
@@ -29,9 +30,10 @@ const Prep = prep.Prep;
 const usage =
     \\Usage:
     \\  tlz [check] [options] SPEC
-    \\  tlz eval [-config FILE] [-state STATE] [-json] SPEC 'EXPR'
+    \\  tlz eval [-config FILE] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\  tlz conform -trace FILE [options] SPEC
     \\  tlz inspect [-config FILE] [-I DIR] [-json] SPEC
+    \\  tlz lint [-config FILE] [-I DIR] [-json] SPEC
     \\  tlz cache [path | size | list | clean] [-json]
     \\  tlz mcp                                  MCP server over stdio
     \\  tlz version                              print the version
@@ -42,7 +44,8 @@ const usage =
     \\  -workers N | auto        worker threads (default: all cores)
     \\  -deadlock                do not check for deadlock
     \\  -coverage                report distinct/generated counts per action
-    \\  -dumpTrace itf|dot FILE  export counterexample trace as Apalache ITF JSON or Graphviz DOT
+    \\  -trace-diff              print only changed variables/fields in counterexample traces
+    \\  -dumpTrace itf|dot|mermaid FILE  export counterexample trace as ITF JSON, DOT, or Mermaid
     \\  -maxstates N             stop after N distinct states (exit 98)
     \\  -maxdepth N              stop at BFS depth N (exit 98)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
@@ -105,13 +108,14 @@ const conform_usage =
 
 const eval_usage =
     \\Usage:
-    \\  tlz eval [-config FILE] [-state STATE] [-json] SPEC 'EXPR'
+    \\  tlz eval [-config FILE] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\
     \\Evaluate a TLA+ expression using SPEC's definitions and its cfg's constants.
     \\
     \\  Without -state: EXPR is a constant expression.
     \\  With -state:    EXPR is evaluated in that state (a state predicate, a value,
     \\                  or an action such as Next or Send("a"), whose successors are listed).
+    \\  --why-not:      when an action has no successors, report the failing guard conjuncts.
     \\
     \\  STATE is either a TLA+ predicate (`x = 1 /\ y = <<>>`) or a JSON object:
     \\  a trace step from `tlz -json` (its "stateText", else "state"), or {"x": 1, ...}.
@@ -150,7 +154,10 @@ const Opts = struct {
     eval_mode: bool = false,
     eval_expr: ?[]const u8 = null,
     eval_state: ?[]const u8 = null,
+    why_not: bool = false,
     inspect: bool = false,
+    lint_mode: bool = false,
+    trace_diff: bool = false,
     dump_trace_fmt: ?[]const u8 = null,
     dump_trace_path: ?[]const u8 = null,
     simulate: bool = false,
@@ -193,10 +200,20 @@ fn runInterp(
     const t0 = std.Io.Timestamp.now(io, .awake);
     const p = &pr.p;
     const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
-    if (over == null and !o.json) std.debug.print("tlz: checking {s} with {s} on {d} worker(s)\n", .{ pr.spath, pr.cpath, o.workers });
+    var eff_workers = o.workers;
+    var sw_reason: ?[]const u8 = null;
+    if (pr.order_dep_builtin) |bname| {
+        if (eff_workers > 1) {
+            eff_workers = 1;
+            p.workers = 1;
+            sw_reason = bname;
+            if (over == null) note(o, "{s} depends on exploration order; using 1 worker", .{bname});
+        }
+    }
+    if (over == null and !o.json) std.debug.print("tlz: checking {s} with {s} on {d} worker(s)\n", .{ pr.spath, pr.cpath, eff_workers });
     var pp = format.ProgressPrinter{ .io = io, .json = o.json, .t0 = t0 };
     const res = check.run(p, .{
-        .threads = o.workers,
+        .threads = eff_workers,
         .check_deadlock = pr.check_deadlock,
         .io = io,
         .stats = o.stats,
@@ -237,7 +254,7 @@ fn runInterp(
     var fw = std.Io.File.stdout().writer(io, &buf);
     const w = &fw.interface;
     if (o.json) {
-        try format.jsonResult(a, w, p, res, o.coverage, .{ .path = "interp", .secs = secs, .spath = pr.spath });
+        try format.jsonResult(a, w, p, res, o.coverage, .{ .path = "interp", .secs = secs, .spath = pr.spath, .single_worker_reason = sw_reason });
         try w.flush();
         return code;
     }
@@ -252,7 +269,7 @@ fn runInterp(
             }
             if (res.trace) |trace| {
                 try w.print("Error: The behavior up to this point is:\n", .{});
-                try format.printTraceText(a, w, p, trace, res.trace_labels);
+                if (o.trace_diff) try format.printTraceDiff(a, w, p, trace, res.trace_labels) else try format.printTraceText(a, w, p, trace, res.trace_labels);
             } else {
                 try w.print("The violating state (depth {d}):\n", .{res.depth + 1});
                 for (res.bad_state.?, module.variables) |v, name| {
@@ -268,14 +285,18 @@ fn runInterp(
                 .init_pred => try w.print("Error: Property {s} is violated by the initial state.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
                 else => try w.print("Error: Temporal properties were violated.\nProperty {s} is violated.\n\nError: The following behavior constitutes a counter-example:\n\n", .{res.bad_invariant}),
             }
-            for (res.trace.?, 0..) |st, k| {
-                try w.print("State {d}: {s}\n", .{ k + 1, if (k == 0) "<Initial predicate>" else "<Next>" });
-                for (st, module.variables) |v, name| {
-                    try w.print("/\\ {s} = ", .{name});
-                    try V.format(v, p.intern.names.items, w);
+            if (o.trace_diff) {
+                try format.printTraceDiff(a, w, p, res.trace.?, res.trace_labels);
+            } else {
+                for (res.trace.?, 0..) |st, k| {
+                    try w.print("State {d}: {s}\n", .{ k + 1, if (k == 0) "<Initial predicate>" else "<Next>" });
+                    for (st, module.variables) |v, name| {
+                        try w.print("/\\ {s} = ", .{name});
+                        try V.format(v, p.intern.names.items, w);
+                        try w.print("\n", .{});
+                    }
                     try w.print("\n", .{});
                 }
-                try w.print("\n", .{});
             }
             if (res.back_to) |k| try w.print("Back to state {d}: <Next>\n\n", .{k + 1});
             if (res.stutter) try w.print("Stuttering\n\n", .{});
@@ -295,7 +316,7 @@ fn runInterp(
             try w.print("Error: {s}:{d}: {s}\n", .{ fl.file, fl.line, res.err_msg });
             if (res.trace) |trace| {
                 try w.print("Error: The error happened while expanding the last state of this behavior:\n", .{});
-                try format.printTraceText(a, w, p, trace, res.trace_labels);
+                if (o.trace_diff) try format.printTraceDiff(a, w, p, trace, res.trace_labels) else try format.printTraceText(a, w, p, trace, res.trace_labels);
             }
         },
     }
@@ -395,7 +416,9 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
             try w.print("Error: {s}:{d}: {s}\n", .{ fl.file, fl.line, res.err_msg });
         },
     }
-    if (res.trace) |tr| try format.printTraceText(a, w, p, tr, res.labels);
+    if (res.trace) |tr| {
+        if (o.trace_diff) try format.printTraceDiff(a, w, p, tr, res.labels) else try format.printTraceText(a, w, p, tr, res.labels);
+    }
     try w.print("The number of states generated: {d}\nSimulation using seed {d}\nFinished in {d:.2} s.\n", .{ res.generated, res.seed, secs });
     try w.flush();
     return code;
@@ -499,6 +522,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .json = o.json,
         .progress = o.progress,
         .fast = o.fast,
+        .trace_diff = o.trace_diff,
         .simulate = o.simulate,
         .sim_num = o.sim_num,
         .sim_depth = o.sim_depth,
@@ -515,9 +539,9 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
-const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
+const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
 pub fn main(init: std.process.Init) !u8 {
     return realMain(init) catch |e| {
@@ -552,6 +576,9 @@ fn realMain(init: std.process.Init) !u8 {
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "inspect")) {
         o.inspect = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "lint")) {
+        o.lint_mode = true;
         i += 1;
     }
     var bad: ?[]const u8 = null;
@@ -616,17 +643,19 @@ fn realMain(init: std.process.Init) !u8 {
             try inc_paths.append(a, args[i]);
         } else if (eq(u8, name, "dumpTrace")) {
             if (i + 2 >= args.len) {
-                bad = "-dumpTrace needs a format (itf or dot) and an output file";
+                bad = "-dumpTrace needs a format (itf, dot, or mermaid) and an output file";
                 break;
             }
             const df = args[i + 1];
-            if (!eq(u8, df, "itf") and !eq(u8, df, "dot")) {
-                bad = "-dumpTrace format must be 'itf' or 'dot'";
+            if (!eq(u8, df, "itf") and !eq(u8, df, "dot") and !eq(u8, df, "mermaid")) {
+                bad = "-dumpTrace format must be 'itf', 'dot', or 'mermaid'";
                 break;
             }
             o.dump_trace_fmt = df;
             o.dump_trace_path = args[i + 2];
             i += 2;
+        } else if (eq(u8, name, "trace-diff") or eq(u8, name, "difftrace")) {
+            o.trace_diff = true;
         } else if (eq(u8, name, "budget")) {
             i += 1;
             if (i >= args.len) {
@@ -665,6 +694,8 @@ fn realMain(init: std.process.Init) !u8 {
                 };
                 if (eq(u8, name, "maxstates")) o.max_states = n else o.max_depth = n;
             }
+        } else if (o.eval_mode and eq(u8, name, "why-not")) {
+            o.why_not = true;
         } else if (o.eval_mode and eq(u8, name, "state")) {
             i += 1;
             if (i >= args.len) {
@@ -814,7 +845,7 @@ fn realMain(init: std.process.Init) !u8 {
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
         defer pr.deinit();
-        return evalcmd.run(a, io, &pr.p, .{ .json = o.json, .expr_text = o.eval_expr.?, .has_state = o.eval_state != null }, pr.line_base);
+        return evalcmd.run(a, io, &pr.p, .{ .json = o.json, .expr_text = o.eval_expr.?, .has_state = o.eval_state != null, .why_not = o.why_not, .spath = pr.spath }, pr.line_base);
     }
     if (o.inspect) {
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz inspect [-config FILE] [-I DIR] [-json] SPEC" }, "no spec file given", .{});
@@ -843,6 +874,10 @@ fn realMain(init: std.process.Init) !u8 {
         try format.writeInspect(&fw.interface, &m, if (cfg_val) |*cv| cv else null, spath, o.json);
         try fw.interface.flush();
         return 0;
+    }
+    if (o.lint_mode) {
+        if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz lint [-config FILE] [-I DIR] [-json] SPEC" }, "no spec file given", .{});
+        return lint.run(a, io, .{ .spec = o.spec.?, .cfg_path = o.cfg_path, .search_paths = o.search_paths, .json = o.json });
     }
     if (o.spec == null) {
         if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});

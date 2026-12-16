@@ -101,6 +101,7 @@ pub const RunOpts = struct {
     json: bool,
     progress: bool,
     fast: bool = true,
+    trace_diff: bool = false,
     simulate: bool = false,
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
@@ -117,6 +118,7 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
     if (o.json) try argv.append(a, "-json");
     if (o.progress) try argv.append(a, "-progress");
     if (o.fast) try argv.append(a, "-fast") else try argv.append(a, "-deterministic");
+    if (o.trace_diff) try argv.append(a, "-trace-diff");
     if (o.simulate) {
         try argv.appendSlice(a, &.{
             "-simulate", try std.fmt.allocPrint(a, "{d}", .{o.sim_num}),

@@ -46,6 +46,7 @@ pub const Prep = struct {
     live: L.Live,
     check_deadlock: bool,
     auto_sym_orbits: usize = 0,
+    order_dep_builtin: ?[]const u8 = null,
     /// tlz eval: the first line of the appended definitions (0: none)
     line_base: u32 = 0,
 
@@ -243,6 +244,7 @@ fn indexOfName(xs: []const []const u8, name: []const u8) ?usize {
 
 /// The modules the spec EXTENDS and INSTANCEs (files next to it), merged into
 /// it; see modules.zig. 0, or the exit code of the reported failure.
+/// Loads EXTENDS/INSTANCE modules into `module_m` and appends their sources to `files`.
 pub fn loadModules(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, search_paths: []const []const u8, m: *ast.Module, files: *std.ArrayList(ast.SrcFile)) !u8 {
     var l = modules.Loader{ .a = a, .io = io, .dir = std.fs.path.dirname(spath), .search_paths = search_paths, .files = files };
     l.flatten(m) catch |e| switch (e) {
@@ -623,7 +625,135 @@ pub fn prepareBuffers(
             pr.auto_sym_orbits = auto_grp.orbits.len;
         }
     }
+    pr.order_dep_builtin = try findOrderDependentBuiltin(p, prop_nodes);
     return 0;
+}
+
+/// Statically detects builtins whose semantics depend on exploration order
+/// (`RandomElement`, `TLCSet`, register-indexed `TLCGet`, `Print`, `PrintT`).
+pub fn findOrderDependentBuiltin(p: *const E.Program, prop_nodes: []const *ast.Node) error{OutOfMemory}!?[]const u8 {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var visited: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+    if (try astOrderDep(p.init, &visited, sa)) |name| return name;
+    if (try astOrderDep(p.next, &visited, sa)) |name| return name;
+    for (p.invariants) |n| if (try astOrderDep(n, &visited, sa)) |name| return name;
+    for (p.constraints) |n| if (try astOrderDep(n, &visited, sa)) |name| return name;
+    for (p.action_constraints) |n| if (try astOrderDep(n, &visited, sa)) |name| return name;
+    if (p.view) |vn| if (try astOrderDep(vn, &visited, sa)) |name| return name;
+    for (prop_nodes) |n| if (try astOrderDep(n, &visited, sa)) |name| return name;
+    return null;
+}
+
+fn astOrderDep(n: *const ast.Node, visited: *std.AutoHashMapUnmanaged(*const ast.Def, void), a: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    switch (n.data) {
+        .ident => |id| switch (id.ref) {
+            .builtin => |b| switch (b) {
+                .random_element => return "RandomElement",
+                .tlc_set => return "TLCSet",
+                .tlc_get => return "TLCGet",
+                .print => return "Print",
+                .print_t => return "PrintT",
+                else => return null,
+            },
+            .op => |d| {
+                if (visited.contains(d)) return null;
+                try visited.put(a, d, {});
+                if (d.fn_binds) |bs| for (bs) |b| if (try astOrderDep(b.set, visited, a)) |hit| return hit;
+                return astOrderDep(d.body, visited, a);
+            },
+            else => return null,
+        },
+        .app => |ap| {
+            switch (ap.ref) {
+                .builtin => |b| switch (b) {
+                    .random_element => return "RandomElement",
+                    .tlc_set => return "TLCSet",
+                    .tlc_get => {
+                        // TLCGet("level") and TLCGet("config") are pure; integer register indices are stateful.
+                        if (ap.args.len != 1 or ap.args[0].data != .str) return "TLCGet";
+                    },
+                    .print => return "Print",
+                    .print_t => return "PrintT",
+                    else => {},
+                },
+                .op => |d| {
+                    if (!visited.contains(d)) {
+                        try visited.put(a, d, {});
+                        if (d.fn_binds) |bs| for (bs) |b| if (try astOrderDep(b.set, visited, a)) |hit| return hit;
+                        if (try astOrderDep(d.body, visited, a)) |hit| return hit;
+                    }
+                },
+                else => {},
+            }
+            for (ap.args) |arg| if (try astOrderDep(arg, visited, a)) |hit| return hit;
+            return null;
+        },
+        .choose => |ch| {
+            if (try astOrderDep(ch.set, visited, a)) |hit| return hit;
+            return astOrderDep(ch.body, visited, a);
+        },
+        .prime => |e| return astOrderDep(e, visited, a),
+        .unop => |u| return astOrderDep(u.e, visited, a),
+        .binop => |b| return (try astOrderDep(b.l, visited, a)) orelse try astOrderDep(b.r, visited, a),
+        .conj, .disj, .set_enum, .product, .tuple => |xs| {
+            for (xs) |x| if (try astOrderDep(x, visited, a)) |hit| return hit;
+            return null;
+        },
+        .if_ => |x| return (try astOrderDep(x.c, visited, a)) orelse (try astOrderDep(x.t, visited, a)) orelse try astOrderDep(x.e, visited, a),
+        .case_ => |x| {
+            for (x.arms) |arm| {
+                if (try astOrderDep(arm.cond, visited, a)) |hit| return hit;
+                if (try astOrderDep(arm.val, visited, a)) |hit| return hit;
+            }
+            if (x.other) |o| return astOrderDep(o, visited, a);
+            return null;
+        },
+        .let => |l| {
+            for (l.defs) |d| {
+                if (d.fn_binds) |bs| for (bs) |b| if (try astOrderDep(b.set, visited, a)) |hit| return hit;
+                if (try astOrderDep(d.body, visited, a)) |hit| return hit;
+            }
+            return astOrderDep(l.body, visited, a);
+        },
+        .exists, .forall => |q| {
+            for (q.binds) |b| if (try astOrderDep(b.set, visited, a)) |hit| return hit;
+            return astOrderDep(q.body, visited, a);
+        },
+        .set_filter => |x| return (try astOrderDep(x.set, visited, a)) orelse try astOrderDep(x.pred, visited, a),
+        .set_map => |x| {
+            for (x.binds) |b| if (try astOrderDep(b.set, visited, a)) |hit| return hit;
+            return astOrderDep(x.e, visited, a);
+        },
+        .record, .record_set => |fs| {
+            for (fs) |f| if (try astOrderDep(f.e, visited, a)) |hit| return hit;
+            return null;
+        },
+        .func => |f| {
+            for (f.binds) |b| if (try astOrderDep(b.set, visited, a)) |hit| return hit;
+            return astOrderDep(f.body, visited, a);
+        },
+        .func_set => |fs| return (try astOrderDep(fs.dom, visited, a)) orelse try astOrderDep(fs.rng, visited, a),
+        .apply => |ap| {
+            if (try astOrderDep(ap.f, visited, a)) |hit| return hit;
+            for (ap.args) |arg| if (try astOrderDep(arg, visited, a)) |hit| return hit;
+            return null;
+        },
+        .dot => |d| return astOrderDep(d.e, visited, a),
+        .except => |ex| {
+            if (try astOrderDep(ex.f, visited, a)) |hit| return hit;
+            for (ex.updates) |u| {
+                for (u.path) |pe| if (pe == .index) for (pe.index) |ix| if (try astOrderDep(ix, visited, a)) |hit| return hit;
+                if (try astOrderDep(u.val, visited, a)) |hit| return hit;
+            }
+            return null;
+        },
+        .action_sq, .action_angle => |as| return (try astOrderDep(as.a, visited, a)) orelse try astOrderDep(as.sub, visited, a),
+        .fairness => |f| return (try astOrderDep(f.sub, visited, a)) orelse try astOrderDep(f.a, visited, a),
+        .lambda => |d| return astOrderDep(d.body, visited, a),
+        .num, .str, .boolean, .boolean_set, .at => return null,
+    }
 }
 
 fn isModelFreeChooseSet(n: *const ast.Node) bool {

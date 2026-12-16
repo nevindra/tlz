@@ -214,7 +214,7 @@ pub fn coverageReport(a: std.mem.Allocator, p: *const E.Program, res: check.Resu
 }
 
 /// How a result came about, for the JSON tail.
-pub const RunInfo = struct { path: []const u8, secs: f64, spath: []const u8 };
+pub const RunInfo = struct { path: []const u8, secs: f64, spath: []const u8, single_worker_reason: ?[]const u8 = null };
 
 pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res: check.Result, coverage: bool, info: RunInfo) !void {
     const trace: ?[]const []const V.Value = res.trace orelse if (res.bad_state) |b| blk: {
@@ -272,6 +272,10 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
         }
         try w.writeAll("]}");
     }
+    if (info.single_worker_reason) |reason| {
+        try w.writeAll(",\"workers\":1,\"singleWorkerReason\":");
+        try rt.jsonStr(w, reason);
+    }
     try w.print(",\"path\":\"{s}\",\"elapsed\":{d:.3}", .{ info.path, info.secs });
     try jsonTail(w);
     try w.writeAll("}\n");
@@ -290,8 +294,110 @@ pub fn exitCode(res: check.Result) u8 {
 }
 
 pub fn printTraceText(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32) !void {
+    try printTraceTextOpts(a, w, p, trace, labels, false);
+}
+
+pub fn printTraceDiff(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32) !void {
+    try printTraceTextOpts(a, w, p, trace, labels, true);
+}
+
+fn formatValDiff(w: *std.Io.Writer, names: []const []const u8, var_name: []const u8, prev: V.Value, cur: V.Value) !void {
+    if (prev == .set and cur == .set) {
+        try w.print("/\\ {s} =", .{var_name});
+        var any_add = false;
+        for (cur.set) |x| if (!V.member(prev.set, x)) {
+            if (!any_add) {
+                try w.writeAll(" + {");
+                any_add = true;
+            } else try w.writeAll(", ");
+            try V.format(x, names, w);
+        };
+        if (any_add) try w.writeByte('}');
+        var any_rem = false;
+        for (prev.set) |x| if (!V.member(cur.set, x)) {
+            if (!any_rem) {
+                try w.writeAll(" - {");
+                any_rem = true;
+            } else try w.writeAll(", ");
+            try V.format(x, names, w);
+        };
+        if (any_rem) try w.writeByte('}');
+        try w.writeByte('\n');
+        return;
+    }
+    if (prev == .func and cur == .func) {
+        const pf = prev.func;
+        const cf = cur.func;
+        var all_str = cf.keys.len > 0 or pf.keys.len > 0;
+        for (pf.keys) |k| if (k != .str) {
+            all_str = false;
+            break;
+        };
+        if (all_str) for (cf.keys) |k| if (k != .str) {
+            all_str = false;
+            break;
+        };
+        try w.print("/\\ {s} (diff):\n", .{var_name});
+        for (cf.keys, cf.vals) |ck, cv| {
+            if (V.apply(pf, ck)) |pv| {
+                if (!V.eql(pv, cv)) {
+                    try w.writeAll("     ~ ");
+                    if (all_str) try w.print(".{s}: ", .{names[ck.str]}) else {
+                        try w.writeByte('[');
+                        try V.format(ck, names, w);
+                        try w.writeAll("]: ");
+                    }
+                    try V.format(pv, names, w);
+                    try w.writeAll(" -> ");
+                    try V.format(cv, names, w);
+                    try w.writeByte('\n');
+                }
+            } else {
+                try w.writeAll("     + ");
+                if (all_str) try w.print(".{s} = ", .{names[ck.str]}) else {
+                    try w.writeByte('[');
+                    try V.format(ck, names, w);
+                    try w.writeAll("] = ");
+                }
+                try V.format(cv, names, w);
+                try w.writeByte('\n');
+            }
+        }
+        for (pf.keys, pf.vals) |pk, pv| {
+            if (V.apply(cf, pk) == null) {
+                try w.writeAll("     - ");
+                if (all_str) try w.print(".{s} = ", .{names[pk.str]}) else {
+                    try w.writeByte('[');
+                    try V.format(pk, names, w);
+                    try w.writeAll("] = ");
+                }
+                try V.format(pv, names, w);
+                try w.writeByte('\n');
+            }
+        }
+        return;
+    }
+    try w.print("/\\ {s} = ", .{var_name});
+    try V.format(prev, names, w);
+    try w.writeAll(" -> ");
+    try V.format(cur, names, w);
+    try w.writeByte('\n');
+}
+
+fn printTraceTextOpts(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32, diff_only: bool) !void {
     for (trace, 0..) |st, k| {
         if (k == 0) try w.writeAll("State 1: <Initial predicate>\n") else try w.print("State {d}: <{s}>\n", .{ k + 1, E.stepName(p, if (labels) |ls| ls[k] else 0, a) });
+        if (diff_only and k > 0) {
+            var any = false;
+            for (st, trace[k - 1], p.m.variables) |v, prev, name| {
+                if (V.eql(v, prev)) continue;
+                any = true;
+                try formatValDiff(w, p.intern.names.items, name, prev, v);
+            }
+            if (!any) try w.writeAll("  (no variables changed)\n");
+            try w.writeByte('\n');
+            continue;
+        }
         if (p.alias) |an| {
             var ac = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{}, .level = @intCast(k + 1) };
             if (ac.eval(an, null)) |av| {
@@ -444,6 +550,76 @@ pub fn writeTraceDot(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Progra
     try w.writeAll("}\n");
 }
 
+fn writeMermaidEscaped(w: *std.Io.Writer, s: []const u8) !void {
+    for (s) |ch| switch (ch) {
+        '"' => try w.writeAll("#quot;"),
+        '<' => try w.writeAll("&lt;"),
+        '>' => try w.writeAll("&gt;"),
+        '\n' => try w.writeAll("\\n"),
+        else => try w.writeByte(ch),
+    };
+}
+
+/// Writes a counterexample trace as a Mermaid flowchart highlighting per-step
+/// variable diffs, set additions/removals (e.g. message sets), and lasso loops.
+pub fn writeTraceMermaid(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32, loop_to: ?usize) !void {
+    try w.writeAll("flowchart TD\n");
+    for (trace, 0..) |st, k| {
+        var lbl: std.Io.Writer.Allocating = .init(a);
+        defer lbl.deinit();
+        if (k == 0) {
+            try lbl.writer.writeAll("State 1: Init");
+            for (st, p.m.variables) |v, name| {
+                try lbl.writer.print("\\n{s} = ", .{name});
+                var vb: std.Io.Writer.Allocating = .init(a);
+                defer vb.deinit();
+                try V.format(v, p.intern.names.items, &vb.writer);
+                try writeMermaidEscaped(&lbl.writer, vb.written());
+            }
+        } else {
+            try lbl.writer.print("State {d}", .{k + 1});
+            var any = false;
+            for (st, trace[k - 1], p.m.variables) |v, prev, name| {
+                if (V.eql(v, prev)) continue;
+                any = true;
+                if (v == .set and prev == .set) {
+                    for (v.set) |elem| if (!V.member(prev.set, elem)) {
+                        var vb: std.Io.Writer.Allocating = .init(a);
+                        defer vb.deinit();
+                        try V.format(elem, p.intern.names.items, &vb.writer);
+                        try lbl.writer.print("\\n{s} + ", .{name});
+                        try writeMermaidEscaped(&lbl.writer, vb.written());
+                    };
+                    for (prev.set) |elem| if (!V.member(v.set, elem)) {
+                        var vb: std.Io.Writer.Allocating = .init(a);
+                        defer vb.deinit();
+                        try V.format(elem, p.intern.names.items, &vb.writer);
+                        try lbl.writer.print("\\n{s} - ", .{name});
+                        try writeMermaidEscaped(&lbl.writer, vb.written());
+                    };
+                } else {
+                    var vb: std.Io.Writer.Allocating = .init(a);
+                    defer vb.deinit();
+                    try V.format(v, p.intern.names.items, &vb.writer);
+                    try lbl.writer.print("\\n{s} = ", .{name});
+                    try writeMermaidEscaped(&lbl.writer, vb.written());
+                }
+            }
+            if (!any) try lbl.writer.writeAll("\\n(no change)");
+        }
+        try w.print("    s{d}[\"{s}\"]\n", .{ k, lbl.written() });
+        if (k > 0) {
+            const act_name = E.stepName(p, if (labels) |ls| ls[k] else 0, a);
+            try w.print("    s{d} -->|\"", .{k - 1});
+            try writeMermaidEscaped(w, act_name);
+            try w.print("\"| s{d}\n", .{k});
+        }
+    }
+    if (loop_to) |lt| if (trace.len > 0) {
+        try w.print("    s{d} -.->|\"loop back to State {d}\"| s{d}\n", .{ trace.len - 1, lt + 1, lt });
+    };
+}
+
 pub fn dumpTraceFile(
     a: std.mem.Allocator,
     io: std.Io,
@@ -460,6 +636,8 @@ pub fn dumpTraceFile(
         try writeTraceItf(&aw.writer, p, trace);
     } else if (std.mem.eql(u8, kind, "dot")) {
         try writeTraceDot(a, &aw.writer, p, trace, labels, loop_to);
+    } else if (std.mem.eql(u8, kind, "mermaid")) {
+        try writeTraceMermaid(a, &aw.writer, p, trace, labels, loop_to);
     } else return error.UnsupportedTraceFormat;
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = aw.written() });
 }

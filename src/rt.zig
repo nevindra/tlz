@@ -83,6 +83,12 @@ pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E) type {
         pub inline fn subseteq(self: @This(), other: @This()) bool {
             return (self.bits & ~other.bits) == 0;
         }
+        pub inline fn isEmpty(self: @This()) bool {
+            return self.bits == 0;
+        }
+        pub inline fn intersects(self: @This(), other: @This()) bool {
+            return (self.bits & other.bits) != 0;
+        }
         pub inline fn card(self: @This()) i64 {
             return @intCast(@popCount(self.bits));
         }
@@ -201,6 +207,10 @@ pub fn WideBitSet(comptime E: type, comptime dom_ptr: *const []const E, comptime
             inline for (0..W) |i| if ((self.words[i] & ~other.words[i]) != 0) return false;
             return true;
         }
+        pub inline fn intersects(self: @This(), other: @This()) bool {
+            inline for (0..W) |i| if ((self.words[i] & other.words[i]) != 0) return true;
+            return false;
+        }
         pub inline fn card(self: @This()) i64 {
             var n: i64 = 0;
             inline for (self.words) |w| n += @intCast(@popCount(w));
@@ -261,6 +271,43 @@ pub fn DomFn(comptime K: type, comptime dom_ptr: *const []const K, comptime N: u
         }
         pub fn toFn(self: @This(), a: std.mem.Allocator) std.mem.Allocator.Error!Fn(K, V) {
             return .{ .keys = dom_ptr.*, .vals = try a.dupe(V, &self.vals) };
+        }
+        pub const CmpOp = enum { eq, neq, lt, le, gt, ge };
+        inline fn cmpVec(self: @This(), comptime op: CmpOp, v: V) @Vector(N, bool) {
+            const vec: @Vector(N, V) = self.vals;
+            const spl: @Vector(N, V) = @splat(v);
+            return switch (op) {
+                .eq => vec == spl,
+                .neq => vec != spl,
+                .lt => vec < spl,
+                .le => vec <= spl,
+                .gt => vec > spl,
+                .ge => vec >= spl,
+            };
+        }
+        pub inline fn allCmp(self: @This(), comptime op: CmpOp, v: V) bool {
+            if (comptime N == 0) return true;
+            if (comptime N == 1) return switch (op) {
+                .eq => self.vals[0] == v,
+                .neq => self.vals[0] != v,
+                .lt => self.vals[0] < v,
+                .le => self.vals[0] <= v,
+                .gt => self.vals[0] > v,
+                .ge => self.vals[0] >= v,
+            };
+            return @reduce(.And, self.cmpVec(op, v));
+        }
+        pub inline fn anyCmp(self: @This(), comptime op: CmpOp, v: V) bool {
+            if (comptime N == 0) return false;
+            if (comptime N == 1) return switch (op) {
+                .eq => self.vals[0] == v,
+                .neq => self.vals[0] != v,
+                .lt => self.vals[0] < v,
+                .le => self.vals[0] <= v,
+                .gt => self.vals[0] > v,
+                .ge => self.vals[0] >= v,
+            };
+            return @reduce(.Or, self.cmpVec(op, v));
         }
     };
 }
@@ -2876,14 +2923,45 @@ pub const Visited = struct {
     pub const num_shards = 256;
     pub const shard_shift = 56;
 
+    pub const compact_min_shift: u6 = 12; // >= 4096 buckets/shard (40,960 slots) -> 8 + 12 = 20 implicit bits, 44-bit rem + 4-bit disp in 6 bytes
+
+    /// 64-byte cache-line associative bucket holding 10 exact quotiented 48-bit
+    /// fingerprint slots + 4-byte atomic header (len, lock, overflowed).
+    /// Lock-free reads for already-seen states; per-bucket 1-bit lock on insert.
+    pub const CompactBucket = extern struct {
+        hdr: u32 align(64) = 0,
+        entries: [10][6]u8 = @splat(.{ 0, 0, 0, 0, 0, 0 }),
+
+        pub const cap = 10;
+        const len_mask: u32 = 0xF;
+        const lock_bit: u32 = 1 << 4;
+        const ovf_bit: u32 = 1 << 5;
+
+        comptime {
+            if (@sizeOf(@This()) != 64) @compileError("CompactBucket must be 64 bytes");
+        }
+    };
+
     pub const Shard = struct {
         slots: []u64 = &.{},
+        /// Quotiented 64-byte cache-line buckets used when `!keep_parents` and `num_buckets >= 4096`.
+        /// Stores exact 64-bit fingerprints as `(disp + 1) << rem_bits | rem`, where
+        /// `rem_bits = 56 - log2(buckets.len)` and `disp_bits = log2(buckets.len) - 8`.
+        buckets: []CompactBucket = &.{},
+        /// Exact fallback for the rare keys whose linear bucket probe exceeds `max_disp`.
+        overflow: std.ArrayList(u64) = .empty,
         parents: []u64 = &.{},
         /// one bit per slot: claimed in the level being expanded (keyed only)
         fresh: []u64 = &.{},
-        /// max entries before this shard grows (80% load factor, keeping >= 1024 free slots above 2048)
+        /// max entries before this shard grows
         limit: usize = 0,
+        shift: u6 = 0,
+        lock: std.atomic.Value(bool) = .init(false),
         count: std.atomic.Value(usize) = .init(0),
+
+        pub inline fn capacity(sd: *const Shard) usize {
+            return if (sd.buckets.len > 0) sd.buckets.len * CompactBucket.cap else sd.slots.len;
+        }
     };
 
     shards: [num_shards]Shard = @splat(.{}),
@@ -2895,6 +2973,12 @@ pub const Visited = struct {
         const eighty = (n * 4) / 5;
         const safe = if (n > 1024) n - 1024 else n / 2;
         return @min(eighty, safe);
+    }
+
+    inline fn compactLimit(nbuckets: usize) usize {
+        const total = nbuckets * CompactBucket.cap;
+        const load88 = (total * 88) / 100;
+        return @min(load88, total - 1024);
     }
 
     pub inline fn shardIdx(fp: u64) usize {
@@ -2916,15 +3000,25 @@ pub const Visited = struct {
         var v = Visited{ .keep_parents = keep_parents };
         errdefer v.deinit();
         const lim = shardLimit(per);
+        const sh: u6 = @intCast(@ctz(per));
+        const use_compact = !keep_parents and per >= (@as(usize, 1) << compact_min_shift) * CompactBucket.cap;
+        const nbuckets = if (use_compact) std.math.ceilPowerOfTwoAssert(usize, (per + CompactBucket.cap - 1) / CompactBucket.cap) else 0;
+        const bsh: u6 = if (use_compact) @intCast(@ctz(nbuckets)) else sh;
         for (&v.shards) |*sd| {
-            const s = try pa.alloc(u64, per);
-            @memset(s, 0);
-            const p: []u64 = if (keep_parents) blk: {
-                const buf = try pa.alloc(u64, per);
-                @memset(buf, 0);
-                break :blk buf;
-            } else &.{};
-            sd.* = .{ .slots = s, .parents = p, .limit = lim };
+            if (use_compact) {
+                const bs = try pa.alloc(CompactBucket, nbuckets);
+                @memset(bs, .{});
+                sd.* = .{ .buckets = bs, .limit = compactLimit(nbuckets), .shift = bsh };
+            } else {
+                const s = try pa.alloc(u64, per);
+                @memset(s, 0);
+                const p: []u64 = if (keep_parents) blk: {
+                    const buf = try pa.alloc(u64, per);
+                    @memset(buf, 0);
+                    break :blk buf;
+                } else &.{};
+                sd.* = .{ .slots = s, .parents = p, .limit = lim, .shift = sh };
+            }
         }
         return v;
     }
@@ -2933,6 +3027,8 @@ pub const Visited = struct {
         const pa = std.heap.page_allocator;
         for (&v.shards) |*sd| {
             if (sd.slots.len > 0) pa.free(sd.slots);
+            if (sd.buckets.len > 0) pa.free(sd.buckets);
+            sd.overflow.deinit(pa);
             if (sd.parents.len > 0) pa.free(sd.parents);
             if (sd.fresh.len > 0) pa.free(sd.fresh);
             sd.* = .{};
@@ -2942,7 +3038,7 @@ pub const Visited = struct {
 
     pub fn totalSlots(v: *const Visited) usize {
         var tot: usize = 0;
-        for (&v.shards) |*sd| tot += sd.slots.len;
+        for (&v.shards) |*sd| tot += sd.capacity();
         return tot;
     }
 
@@ -2950,6 +3046,8 @@ pub const Visited = struct {
         var tot: usize = 0;
         for (&v.shards) |*sd| {
             tot += sd.slots.len * @sizeOf(u64);
+            tot += sd.buckets.len * @sizeOf(CompactBucket);
+            tot += sd.overflow.capacity * @sizeOf(u64);
             tot += sd.parents.len * @sizeOf(u64);
             tot += sd.fresh.len * @sizeOf(u64);
         }
@@ -2992,6 +3090,7 @@ pub const Visited = struct {
     pub fn insertNoCount(v: *Visited, fp0: u64, parent: u64) bool {
         const fp = normFp(fp0);
         const sd = &v.shards[shardIdx(fp)];
+        if (sd.buckets.len > 0) return insertCompactBucket(sd, fp);
         const mask = sd.slots.len - 1;
         var i: usize = @intCast(fp & mask);
         while (true) {
@@ -3008,6 +3107,125 @@ pub const Visited = struct {
             }
             i = (i + 1) & mask;
         }
+    }
+
+    /// Exact 64-bit quotiented insertion into 64-byte cache-line buckets.
+    /// Already-seen fingerprints complete 100% lock-free with zero atomic writes.
+    fn insertCompactBucket(sd: *Shard, fp: u64) bool {
+        const sh = sd.shift;
+        const rem_bits: u6 = @intCast(56 - @as(u7, sh));
+        const disp_bits: u6 = @intCast(@as(u7, sh) - 8);
+        const max_disp: usize = (@as(usize, 1) << disp_bits) - 2;
+        const rem_mask: u64 = (@as(u64, 1) << rem_bits) - 1;
+        const rem: u48 = @intCast((fp >> sh) & rem_mask);
+        const mask = sd.buckets.len - 1;
+        var bi: usize = @intCast(fp & mask);
+        var disp: usize = 0;
+        while (disp <= max_disp) : ({
+            disp += 1;
+            bi = (bi + 1) & mask;
+        }) {
+            const want: u48 = (@as(u48, @intCast(disp + 1)) << rem_bits) | rem;
+            const b = &sd.buckets[bi];
+            // 1. Lock-free fast-path scan of immutable published entries [0..n0]
+            const h0 = @atomicLoad(u32, &b.hdr, .acquire);
+            const n0: usize = h0 & CompactBucket.len_mask;
+            for (0..n0) |k| {
+                if (std.mem.readInt(u48, &b.entries[k], .little) == want) return false;
+            }
+            if (n0 == CompactBucket.cap and (h0 & CompactBucket.ovf_bit) != 0) continue;
+
+            // 2. Acquire per-bucket 1-bit lock (same cache line) to insert or mark overflow
+            var h = h0 & ~CompactBucket.lock_bit;
+            while (true) {
+                if (@cmpxchgWeak(u32, &b.hdr, h, h | CompactBucket.lock_bit, .acquire, .monotonic)) |actual| {
+                    if ((actual & CompactBucket.lock_bit) != 0) {
+                        std.atomic.spinLoopHint();
+                        h = @atomicLoad(u32, &b.hdr, .monotonic) & ~CompactBucket.lock_bit;
+                    } else {
+                        h = actual;
+                    }
+                } else break;
+            }
+            const cur_n: usize = h & CompactBucket.len_mask;
+            for (n0..cur_n) |k| {
+                if (std.mem.readInt(u48, &b.entries[k], .little) == want) {
+                    @atomicStore(u32, &b.hdr, h, .release);
+                    return false;
+                }
+            }
+            if (cur_n < CompactBucket.cap) {
+                std.mem.writeInt(u48, &b.entries[cur_n], want, .little);
+                @atomicStore(u32, &b.hdr, h + 1, .release);
+                _ = sd.count.fetchAdd(1, .monotonic);
+                return true;
+            }
+            @atomicStore(u32, &b.hdr, h | CompactBucket.ovf_bit, .release);
+        }
+        while (sd.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer sd.lock.store(false, .release);
+        for (sd.overflow.items) |x| if (x == fp) return false;
+        sd.overflow.append(std.heap.page_allocator, fp) catch @panic("out of memory in Visited overflow");
+        _ = sd.count.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    fn insertCompactBucketUnlocked(buckets: []CompactBucket, overflow: *std.ArrayList(u64), sh: u6, fp: u64) !void {
+        const rem_bits: u6 = @intCast(56 - @as(u7, sh));
+        const disp_bits: u6 = @intCast(@as(u7, sh) - 8);
+        const max_disp: usize = (@as(usize, 1) << disp_bits) - 2;
+        const rem_mask: u64 = (@as(u64, 1) << rem_bits) - 1;
+        const rem: u48 = @intCast((fp >> sh) & rem_mask);
+        const mask = buckets.len - 1;
+        var bi: usize = @intCast(fp & mask);
+        var disp: usize = 0;
+        while (disp <= max_disp) : ({
+            disp += 1;
+            bi = (bi + 1) & mask;
+        }) {
+            const b = &buckets[bi];
+            const n: usize = b.hdr & CompactBucket.len_mask;
+            if (n < CompactBucket.cap) {
+                const want: u48 = (@as(u48, @intCast(disp + 1)) << rem_bits) | rem;
+                std.mem.writeInt(u48, &b.entries[n], want, .little);
+                b.hdr += 1;
+                return;
+            }
+            b.hdr |= CompactBucket.ovf_bit;
+        }
+        try overflow.append(std.heap.page_allocator, fp);
+    }
+
+    pub fn contains(v: *const Visited, fp0: u64) bool {
+        const fp = normFp(fp0);
+        const sd = &v.shards[shardIdx(fp)];
+        if (sd.buckets.len > 0) {
+            const sh = sd.shift;
+            const rem_bits: u6 = @intCast(56 - @as(u7, sh));
+            const disp_bits: u6 = @intCast(@as(u7, sh) - 8);
+            const max_disp: usize = (@as(usize, 1) << disp_bits) - 2;
+            const rem_mask: u64 = (@as(u64, 1) << rem_bits) - 1;
+            const rem: u48 = @intCast((fp >> sh) & rem_mask);
+            const mask = sd.buckets.len - 1;
+            var bi: usize = @intCast(fp & mask);
+            var disp: usize = 0;
+            while (disp <= max_disp) : ({
+                disp += 1;
+                bi = (bi + 1) & mask;
+            }) {
+                const want: u48 = (@as(u48, @intCast(disp + 1)) << rem_bits) | rem;
+                const b = &sd.buckets[bi];
+                const h = b.hdr;
+                const n: usize = h & CompactBucket.len_mask;
+                for (0..n) |k| {
+                    if (std.mem.readInt(u48, &b.entries[k], .little) == want) return true;
+                }
+                if (n < CompactBucket.cap or (h & CompactBucket.ovf_bit) == 0) return false;
+            }
+            for (sd.overflow.items) |x| if (x == fp) return true;
+            return false;
+        }
+        return slotOf(sd, fp) != null;
     }
 
     inline fn isFresh(sd: *const Shard, i: usize) bool {
@@ -3113,10 +3331,57 @@ pub const Visited = struct {
     fn growShard(v: *Visited, si: usize) !void {
         const pa = std.heap.page_allocator;
         const sd = &v.shards[si];
+        if (!v.keep_parents and (sd.buckets.len > 0 or sd.slots.len >= 16384)) {
+            const new_nbuckets: usize = if (sd.buckets.len > 0) sd.buckets.len * 2 else (@as(usize, 1) << compact_min_shift);
+            const new_sh: u6 = @intCast(@ctz(new_nbuckets));
+            const new_bs = try pa.alloc(CompactBucket, new_nbuckets);
+            errdefer pa.free(new_bs);
+            @memset(new_bs, .{});
+            var new_ov: std.ArrayList(u64) = .empty;
+            errdefer new_ov.deinit(pa);
+            if (sd.buckets.len > 0) {
+                const old_bs = sd.buckets;
+                const old_sh = sd.shift;
+                const old_rem_bits: u6 = @intCast(56 - @as(u7, old_sh));
+                const old_rem_mask: u64 = (@as(u64, 1) << old_rem_bits) - 1;
+                const old_mask = old_bs.len - 1;
+                const si_hi: u64 = @as(u64, @intCast(si)) << shard_shift;
+                for (old_bs, 0..) |*b, bi| {
+                    const n: usize = b.hdr & CompactBucket.len_mask;
+                    for (0..n) |k| {
+                        const cur = std.mem.readInt(u48, &b.entries[k], .little);
+                        const disp: usize = @as(usize, @intCast(cur >> old_rem_bits)) - 1;
+                        const rem: u64 = @as(u64, cur) & old_rem_mask;
+                        const home: usize = (bi -% disp) & old_mask;
+                        const fp: u64 = si_hi | (rem << old_sh) | @as(u64, @intCast(home));
+                        try insertCompactBucketUnlocked(new_bs, &new_ov, new_sh, fp);
+                    }
+                }
+                for (sd.overflow.items) |fp| {
+                    try insertCompactBucketUnlocked(new_bs, &new_ov, new_sh, fp);
+                }
+                pa.free(old_bs);
+                sd.overflow.deinit(pa);
+            } else {
+                const old = sd.slots;
+                for (old) |fp| if (fp != 0) {
+                    try insertCompactBucketUnlocked(new_bs, &new_ov, new_sh, fp);
+                };
+                pa.free(old);
+                sd.slots = &.{};
+            }
+            sd.buckets = new_bs;
+            sd.overflow = new_ov;
+            sd.shift = new_sh;
+            sd.limit = compactLimit(new_nbuckets);
+            return;
+        }
+        const old_len = sd.slots.len;
+        const new_len = old_len * 2;
+        const new_sh: u6 = @intCast(@ctz(new_len));
         const old = sd.slots;
         const old_p = sd.parents;
         const old_f = sd.fresh;
-        const new_len = old.len * 2;
         const new_slots = try pa.alloc(u64, new_len);
         errdefer pa.free(new_slots);
         @memset(new_slots, 0);
@@ -3151,6 +3416,7 @@ pub const Visited = struct {
         sd.slots = new_slots;
         sd.parents = new_parents;
         sd.fresh = new_fresh;
+        sd.shift = new_sh;
         sd.limit = shardLimit(new_len);
         pa.free(old);
         if (old_p.len > 0) pa.free(old_p);
@@ -3237,8 +3503,25 @@ pub fn Search(comptime S: type) type {
 
     return struct {
         const Self = @This();
-        const BatchItem = struct { fp: u64, st: S.State, parent_fp: u64, key: u64 };
-        const DenseItem = struct { dk: usize, st: S.State };
+        const BatchItem = struct { fp: u64, st: S.State, parent_fp: u64, key: u64, changed: u64 };
+        const DenseItem = struct { dk: usize, st: S.State, changed: u64 };
+
+        inline fn changedMask(comptime same: comptime_int) u64 {
+            var m: u64 = 0;
+            inline for (0..fields.field_names.len) |i| {
+                if (((same >> i) & 1) == 0) {
+                    m |= @as(u64, 1) << @intCast(@min(i, 63));
+                }
+            }
+            return m;
+        }
+
+        inline fn checkInv(c: *Ctx, st: *const S.State, from_next: bool, changed: u64) anyerror!?[]const u8 {
+            if (comptime @hasDecl(S, "invariantChanged")) {
+                if (from_next) return S.invariantChanged(c, st, changed);
+            }
+            return S.invariant(c, st);
+        }
 
         const Shared = struct {
             visited: *Visited,
@@ -3330,6 +3613,7 @@ pub fn Search(comptime S: type) type {
             arena: std.heap.ArenaAllocator,
             cur_h: [nvars]u64 = undefined,
             cur_fp: u64 = 0, // 0 while generating initial states
+            from_next: bool = false,
             out: std.ArrayList(u8) = .empty,
             offsets: std.ArrayList(usize) = .empty,
             out_states: std.ArrayList(S.State) = .empty,
@@ -3478,7 +3762,7 @@ pub fn Search(comptime S: type) type {
                 for (w.dense_batch[0..n]) |*item| {
                     if (!d.testAndSet(item.dk)) continue;
                     added += 1;
-                    if (S.invariant(&c, &item.st) catch |e| {
+                    if (checkInv(&c, &item.st, w.from_next, item.changed) catch |e| {
                         if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
                         if (e == error.EvalFailed) {
                             w.failEvalAt(Key.of(w.cur_idx, 0), 0);
@@ -3528,8 +3812,13 @@ pub fn Search(comptime S: type) type {
                 for (w.batch[0..n]) |item| {
                     const fp = normFp(item.fp);
                     const sd = &v.shards[Visited.shardIdx(fp)];
-                    const slot: usize = @intCast(fp & (sd.slots.len - 1));
-                    @prefetch(&sd.slots[slot], .{ .rw = .read, .locality = 1, .cache = .data });
+                    if (sd.buckets.len > 0) {
+                        const bi: usize = @intCast(fp & (sd.buckets.len - 1));
+                        @prefetch(&sd.buckets[bi], .{ .rw = .read, .locality = 1, .cache = .data });
+                    } else {
+                        const slot: usize = @intCast(fp & (sd.slots.len - 1));
+                        @prefetch(&sd.slots[slot], .{ .rw = .read, .locality = 1, .cache = .data });
+                    }
                 }
                 var c = Ctx{ .a = w.arena.allocator() };
                 const saved_ctx = w.ctx;
@@ -3544,7 +3833,7 @@ pub fn Search(comptime S: type) type {
                     if (!v.insertNoCount(item.fp, item.parent_fp)) continue;
                     added += 1;
                     w.cur_fp = item.parent_fp;
-                    if (w.violatesAt(&item.st, item.fp, item.key) catch |e| {
+                    if (w.violatesAt(&item.st, item.fp, item.key, item.changed) catch |e| {
                         if (added > 0) _ = v.count.fetchAdd(added, .monotonic);
                         return e;
                     }) {
@@ -3559,12 +3848,12 @@ pub fn Search(comptime S: type) type {
             /// The invariants on a state just stored: TRUE, with the failure
             /// recorded, if one is violated or cannot be evaluated. The failure
             /// is that state's (its key may still go down).
-            fn violates(w: *Worker, st: *const S.State, fp: u64) !bool {
-                return w.violatesAt(st, fp, w.emitKey());
+            fn violates(w: *Worker, st: *const S.State, fp: u64, changed: u64) !bool {
+                return w.violatesAt(st, fp, w.emitKey(), changed);
             }
 
-            fn violatesAt(w: *Worker, st: *const S.State, fp: u64, key: u64) !bool {
-                const name = S.invariant(w.ctx, st) catch |e| {
+            fn violatesAt(w: *Worker, st: *const S.State, fp: u64, key: u64, changed: u64) !bool {
+                const name = checkInv(w.ctx, st, w.from_next, changed) catch |e| {
                     if (e != error.EvalFailed) return e;
                     w.failEvalAt(key, normFp(fp));
                     if (!w.sh.keyed) return e;
@@ -3595,9 +3884,10 @@ pub fn Search(comptime S: type) type {
                 if (w.mode != 0) return w.specialEmit(st, same, label);
                 w.generated += 1;
                 w.successors += 1;
+                const cmask: u64 = comptime changedMask(same);
                 if (comptime has_dense) if (w.sh.use_dense) {
                     const dk = S.packDense(&st) orelse return error.DenseOverflow;
-                    w.dense_batch[w.dense_len] = .{ .dk = dk, .st = st };
+                    w.dense_batch[w.dense_len] = .{ .dk = dk, .st = st, .changed = cmask };
                     w.dense_len += 1;
                     if (w.dense_len == batch_cap) try w.flushDenseBatch();
                     return;
@@ -3607,18 +3897,18 @@ pub fn Search(comptime S: type) type {
                 if (w.sh.constrained and !try w.inModel(&st)) {
                     // not stored and so never expanded, nor a step of the graph;
                     // invariants are still checked on it
-                    if (try S.invariant(w.ctx, &st)) |name| w.fail(.invariant, st, name, fp, true, w.emitKey(), 0);
+                    if (try checkInv(w.ctx, &st, w.from_next, cmask)) |name| w.fail(.invariant, st, name, fp, true, w.emitKey(), 0);
                     return;
                 }
                 if (w.sh.can_batch) {
-                    w.batch[w.batch_len] = .{ .fp = fp, .st = st, .parent_fp = w.cur_fp, .key = w.emitKey() };
+                    w.batch[w.batch_len] = .{ .fp = fp, .st = st, .parent_fp = w.cur_fp, .key = w.emitKey(), .changed = cmask };
                     w.batch_len += 1;
                     if (w.batch_len == batch_cap) try w.flushBatch();
                     return;
                 }
                 if (comptime S.has_graph) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
                 if (!try w.insertFp(fp)) return;
-                if (try w.violates(&st, fp)) return;
+                if (try w.violates(&st, fp, cmask)) return;
                 try w.keep(&st, fp);
             }
 
@@ -3773,6 +4063,7 @@ pub fn Search(comptime S: type) type {
                     _ = w.arena.reset(.retain_capacity);
                 }
                 const a = w.arena.allocator();
+                w.from_next = true;
                 w.cur = s_ptr;
                 var c = Ctx{ .a = a };
                 w.ctx = &c;
@@ -3807,6 +4098,7 @@ pub fn Search(comptime S: type) type {
             }
 
             fn expand(w: *Worker, bytes: []const u8) !void {
+                w.from_next = true;
                 w.successors = 0;
                 w.eval_failed = false;
                 defer if (w.sh.keyed) {
@@ -5014,6 +5306,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     var json = false;
     var no_deadlock = false;
     var sim_mode = false;
+    var trace_diff = false;
     var sim_num: u64 = 1000;
     var sim_depth: u64 = 100;
     var sim_seed: u64 = 1;
@@ -5049,6 +5342,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             ro.fast = true;
         } else if (std.mem.eql(u8, x, "-deterministic") or std.mem.eql(u8, x, "--deterministic")) {
             ro.fast = false;
+        } else if (std.mem.eql(u8, x, "-trace-diff") or std.mem.eql(u8, x, "--trace-diff")) {
+            trace_diff = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-simulate")) {
             i += 1;
             sim_mode = true;
@@ -5241,9 +5536,19 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             for (trace, 0..) |st, k| {
                 if (k == 0) try w.writeAll("State 1: <Initial predicate>\n") else try w.print("State {d}: <{s}>\n", .{ k + 1, S.stepName(if (sres.labels) |ls| ls[k] else 0) });
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
-                    try w.print("/\\ {s} = ", .{f});
-                    try printS(FT, S.var_shapes[fi], @field(st, f), S.names, w);
-                    try w.writeByte('\n');
+                    if (trace_diff and k > 0) {
+                        if (!eql(FT, @field(st, f), @field(trace[k - 1], f))) {
+                            try w.print("/\\ {s} = ", .{f});
+                            try printS(FT, S.var_shapes[fi], @field(trace[k - 1], f), S.names, w);
+                            try w.writeAll(" -> ");
+                            try printS(FT, S.var_shapes[fi], @field(st, f), S.names, w);
+                            try w.writeByte('\n');
+                        }
+                    } else {
+                        try w.print("/\\ {s} = ", .{f});
+                        try printS(FT, S.var_shapes[fi], @field(st, f), S.names, w);
+                        try w.writeByte('\n');
+                    }
                 }
                 try w.writeByte('\n');
             }
@@ -5354,11 +5659,24 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 try w.print("Error: The behavior up to this point is:\n", .{});
                 for (trace, 0..) |st, k| {
                     if (k == 0) try w.print("State 1: <Initial predicate>\n", .{}) else try w.print("State {d}: <{s}>\n", .{ k + 1, if (res.trace_labels) |ls| S.labelName(ls[k]) else "Next" });
+                    var any_changed = false;
                     inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
-                        try w.print("/\\ {s} = ", .{f});
-                        try printVar(S, fi, FT, @field(st, f), w);
-                        try w.print("\n", .{});
+                        if (trace_diff and k > 0) {
+                            if (!eql(FT, @field(st, f), @field(trace[k - 1], f))) {
+                                any_changed = true;
+                                try w.print("/\\ {s} = ", .{f});
+                                try printVar(S, fi, FT, @field(trace[k - 1], f), w);
+                                try w.writeAll(" -> ");
+                                try printVar(S, fi, FT, @field(st, f), w);
+                                try w.print("\n", .{});
+                            }
+                        } else {
+                            try w.print("/\\ {s} = ", .{f});
+                            try printVar(S, fi, FT, @field(st, f), w);
+                            try w.print("\n", .{});
+                        }
                     }
+                    if (trace_diff and k > 0 and !any_changed) try w.writeAll("  (no variables changed)\n");
                     try w.print("\n", .{});
                 }
             } else {
@@ -5380,11 +5698,24 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             }
             for (res.trace.?, 0..) |st, k| {
                 try w.print("State {d}: {s}\n", .{ k + 1, if (k == 0) "<Initial predicate>" else "<Next>" });
+                var any_changed = false;
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
-                    try w.print("/\\ {s} = ", .{f});
-                    try printVar(S, fi, FT, @field(st, f), w);
-                    try w.print("\n", .{});
+                    if (trace_diff and k > 0) {
+                        if (!eql(FT, @field(st, f), @field(res.trace.?[k - 1], f))) {
+                            any_changed = true;
+                            try w.print("/\\ {s} = ", .{f});
+                            try printVar(S, fi, FT, @field(res.trace.?[k - 1], f), w);
+                            try w.writeAll(" -> ");
+                            try printVar(S, fi, FT, @field(st, f), w);
+                            try w.print("\n", .{});
+                        }
+                    } else {
+                        try w.print("/\\ {s} = ", .{f});
+                        try printVar(S, fi, FT, @field(st, f), w);
+                        try w.print("\n", .{});
+                    }
                 }
+                if (trace_diff and k > 0 and !any_changed) try w.writeAll("  (no variables changed)\n");
                 try w.print("\n", .{});
             }
             if (res.back_to) |k| try w.print("Back to state {d}: <Next>\n\n", .{k + 1});
@@ -5397,11 +5728,24 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 try w.print("Error: The error happened while expanding the last state of this behavior:\n", .{});
                 for (trace, 0..) |st, k| {
                     if (k == 0) try w.print("State 1: <Initial predicate>\n", .{}) else try w.print("State {d}: <{s}>\n", .{ k + 1, if (res.trace_labels) |ls| S.labelName(ls[k]) else "Next" });
+                    var any_changed = false;
                     inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
-                        try w.print("/\\ {s} = ", .{f});
-                        try printVar(S, fi, FT, @field(st, f), w);
-                        try w.print("\n", .{});
+                        if (trace_diff and k > 0) {
+                            if (!eql(FT, @field(st, f), @field(trace[k - 1], f))) {
+                                any_changed = true;
+                                try w.print("/\\ {s} = ", .{f});
+                                try printVar(S, fi, FT, @field(trace[k - 1], f), w);
+                                try w.writeAll(" -> ");
+                                try printVar(S, fi, FT, @field(st, f), w);
+                                try w.print("\n", .{});
+                            }
+                        } else {
+                            try w.print("/\\ {s} = ", .{f});
+                            try printVar(S, fi, FT, @field(st, f), w);
+                            try w.print("\n", .{});
+                        }
                     }
+                    if (trace_diff and k > 0 and !any_changed) try w.writeAll("  (no variables changed)\n");
                     try w.print("\n", .{});
                 }
             }
@@ -5432,16 +5776,51 @@ test "Visited sharded growth preserves entries, parents, and keyed fixLevel" {
             try std.testing.expect(v.insert(fp, 0));
         }
         try std.testing.expectEqual(@as(usize, n), v.count.load(.monotonic));
-        try std.testing.expect(v.shards[0].slots.len >= 8192);
-        try std.testing.expect(v.shards[42].slots.len >= 8192);
+        try std.testing.expect(v.shards[0].capacity() >= 8192);
+        try std.testing.expect(v.shards[42].capacity() >= 8192);
         // Untouched shards must NOT have grown!
-        try std.testing.expectEqual(@as(usize, 2048), v.shards[1].slots.len);
+        try std.testing.expectEqual(@as(usize, 2048), v.shards[1].capacity());
         // Duplicate check after multiple shard resizes
         i = 1;
         while (i <= n) : (i += 1) {
             const shard: u64 = if (i & 1 == 0) 0 else 42;
             const fp = (shard << 56) | (mix(0x12345678, i) & 0x00ff_ffff_ffff_ffff);
             try std.testing.expect(!v.insert(fp, 0));
+            try std.testing.expect(v.contains(fp));
+        }
+    }
+    // 1b. Compact 64-byte cache-line bucket quotienting: probe wraps, overflow list, 1-bit discrimination across resizes
+    {
+        var v = try Visited.initOpts(1 << 18, false);
+        defer v.deinit();
+        // Grow shard 5 until it upgrades to CompactBucket (4096 buckets = 40,960 slots)
+        while (v.shards[5].buckets.len == 0) try v.growShard(5);
+        try std.testing.expectEqual(@as(usize, 4096), v.shards[5].buckets.len);
+        // Force 160 keys onto home bucket = 4094 in shard 5 so probes wrap 4095->0 AND spill past 15 buckets (150 slots) into overflow
+        var wrapped: [160]u64 = undefined;
+        for (&wrapped, 0..) |*slot, k| {
+            const fp = (@as(u64, 5) << 56) | (@as(u64, k + 1) << 12) | 4094;
+            slot.* = fp;
+            try std.testing.expect(v.insert(fp, 0));
+        }
+        try std.testing.expect(v.shards[5].overflow.items.len == 10);
+        // Re-inserting must return false, and 1-bit flipped keys must NOT match
+        for (wrapped) |fp| {
+            try std.testing.expect(!v.insert(fp, 0));
+            try std.testing.expect(!v.contains(fp ^ (@as(u64, 1) << 0)));
+            try std.testing.expect(!v.contains(fp ^ (@as(u64, 1) << 24)));
+            try std.testing.expect(!v.contains(fp ^ (@as(u64, 1) << 55)));
+            try std.testing.expect(!v.contains(fp ^ (@as(u64, 1) << 56)));
+        }
+        // Grow shard 5 twice (4096 -> 8192 -> 16384 buckets) and verify exact round-trip + overflow drain
+        try v.growShard(5);
+        try v.growShard(5);
+        try std.testing.expectEqual(@as(usize, 16384), v.shards[5].buckets.len);
+        try std.testing.expectEqual(@as(usize, 0), v.shards[5].overflow.items.len);
+        for (wrapped) |fp| {
+            try std.testing.expect(v.contains(fp));
+            try std.testing.expect(!v.insert(fp, 0));
+            try std.testing.expect(!v.contains(fp ^ (@as(u64, 1) << 55)));
         }
     }
     // 2. With parents + keyed + fixLevel across shard growth
@@ -5466,4 +5845,23 @@ test "Visited sharded growth preserves entries, parents, and keyed fixLevel" {
             try std.testing.expectEqual(@as(?u64, normFp(root_fp)), v.parentOf(fp));
         }
     }
+}
+
+test "DomFn SIMD allCmp and anyCmp" {
+    const dom_arr = [_]i64{ 1, 2, 3, 4 };
+    const dom_sl: []const i64 = &dom_arr;
+    const FInt = DomFn(i64, &dom_sl, 4, i64);
+    const f: FInt = .{ .vals = .{ 2, 2, 2, 2 } };
+    try std.testing.expect(f.allCmp(.eq, 2));
+    try std.testing.expect(!f.anyCmp(.neq, 2));
+    try std.testing.expect(f.allCmp(.ge, 2));
+    try std.testing.expect(!f.anyCmp(.gt, 2));
+    const g = f.setAt(2, 5);
+    try std.testing.expect(!g.allCmp(.eq, 2));
+    try std.testing.expect(g.anyCmp(.gt, 4));
+    try std.testing.expect(g.allCmp(.ge, 2));
+    const FBool = DomFn(i64, &dom_sl, 4, bool);
+    const fb: FBool = .{ .vals = .{ true, true, true, true } };
+    try std.testing.expect(fb.allCmp(.eq, true));
+    try std.testing.expect(!fb.anyCmp(.eq, false));
 }

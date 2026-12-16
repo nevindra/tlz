@@ -457,7 +457,7 @@ pub fn closed(n: *const Node, inner: u32) bool {
 
 /// TRUE when n refers to none of the k bound variables nearest outside it
 /// (locals inner .. inner+k-1 where it stands), and has no @.
-fn closedIn(n: *const Node, inner: u32, k: u32) bool {
+pub fn closedIn(n: *const Node, inner: u32, k: u32) bool {
     return switch (n.data) {
         .num, .str, .boolean, .boolean_set => true,
         .at => false,
