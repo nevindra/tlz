@@ -1486,6 +1486,24 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             },
         };
     };
+    if (p.postcondition) |pn| if (res.outcome == .ok) {
+        var pc_arena = std.heap.ArenaAllocator.init(pa);
+        defer pc_arena.deinit();
+        var pc = E.Ctx{ .p = p, .a = pc_arena.allocator(), .next = &.{} };
+        const ok = pc.evalBool(pn, null) catch |e| switch (e) {
+            error.EvalFailed => {
+                res.outcome = .eval_error;
+                res.err_msg = pa.dupe(u8, pc.err_msg) catch "";
+                res.err_line = pc.err_line;
+                return res;
+            },
+            else => return e,
+        };
+        if (!ok) {
+            res.outcome = .invariant;
+            res.bad_invariant = p.postcondition_name;
+        }
+    };
     return res;
 }
 

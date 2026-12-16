@@ -170,6 +170,18 @@ pub fn writeTrace(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
         try writeStateJson(w, p, st);
         try w.writeAll(",\"stateText\":");
         try writeStateText(a, w, p, st);
+        if (p.alias) |an| {
+            var ac = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{}, .level = @intCast(k + 1) };
+            if (ac.eval(an, null)) |av| {
+                try w.writeAll(",\"alias\":");
+                try conform.writeValueJson(p.intern.names.items, w, av);
+                try w.writeAll(",\"aliasText\":");
+                var ab: std.Io.Writer.Allocating = .init(a);
+                defer ab.deinit();
+                try V.format(av, p.intern.names.items, &ab.writer);
+                try rt.jsonStr(w, ab.written());
+            } else |_| {}
+        }
         try w.writeByte('}');
     }
     try w.writeByte(']');
@@ -280,6 +292,27 @@ pub fn exitCode(res: check.Result) u8 {
 pub fn printTraceText(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, trace: []const []const V.Value, labels: ?[]const u32) !void {
     for (trace, 0..) |st, k| {
         if (k == 0) try w.writeAll("State 1: <Initial predicate>\n") else try w.print("State {d}: <{s}>\n", .{ k + 1, E.stepName(p, if (labels) |ls| ls[k] else 0, a) });
+        if (p.alias) |an| {
+            var ac = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{}, .level = @intCast(k + 1) };
+            if (ac.eval(an, null)) |av| {
+                if (av == .func) {
+                    var all_str = true;
+                    for (av.func.keys) |fk| if (fk != .str) {
+                        all_str = false;
+                        break;
+                    };
+                    if (all_str and av.func.keys.len > 0) {
+                        for (av.func.keys, av.func.vals) |fk, fv| {
+                            try w.print("/\\ {s} = ", .{p.intern.names.items[fk.str]});
+                            try V.format(fv, p.intern.names.items, w);
+                            try w.writeByte('\n');
+                        }
+                        try w.writeByte('\n');
+                        continue;
+                    }
+                }
+            } else |_| {}
+        }
         for (st, p.m.variables) |v, name| {
             try w.print("/\\ {s} = ", .{name});
             try V.format(v, p.intern.names.items, w);

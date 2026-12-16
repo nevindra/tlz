@@ -144,6 +144,7 @@ const Opts = struct {
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
     seed: ?u64 = null,
+    search_paths: []const []const u8 = &.{},
 
     fn toPrep(o: *const Opts) prep.Opts {
         return .{
@@ -156,6 +157,7 @@ const Opts = struct {
             .eval_mode = o.eval_mode,
             .eval_expr = o.eval_expr,
             .eval_state = o.eval_state,
+            .search_paths = o.search_paths,
         };
     }
 };
@@ -466,7 +468,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     }, bin.?, cpath, epr.spath, epr.p.src_files);
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed" };
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "dumpTrace", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -489,6 +491,11 @@ fn realMain(init: std.process.Init) !u8 {
 
     var o = Opts{ .workers = std.Thread.getCpuCount() catch 1 };
     var paths: std.ArrayList([]const u8) = .empty;
+    var inc_paths: std.ArrayList([]const u8) = .empty;
+    if (init.environ_map.get("TLA_LIBRARY")) |lib_env| {
+        var it = std.mem.splitScalar(u8, lib_env, ':');
+        while (it.next()) |dir| if (dir.len > 0) try inc_paths.append(a, dir);
+    }
     var i: usize = 1;
     if (i < args.len and std.mem.eql(u8, args[i], "check")) i += 1 else if (i < args.len and std.mem.eql(u8, args[i], "conform")) {
         o.conform = true;
@@ -549,6 +556,13 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             o.cfg_path = args[i];
+        } else if (eq(u8, name, "I")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-I needs a directory";
+                break;
+            }
+            try inc_paths.append(a, args[i]);
         } else if (eq(u8, name, "budget")) {
             i += 1;
             if (i >= args.len) {
@@ -701,6 +715,7 @@ fn realMain(init: std.process.Init) !u8 {
             break;
         }
     }
+    o.search_paths = inc_paths.items;
     const rep = Rep{ .a = a, .io = io, .json = o.json };
     if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
     if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));

@@ -87,6 +87,11 @@ pub const Program = struct {
     err_hint: ?[]const u8 = null,
     /// VIEW (cfg): states with the same value of it are the same state
     view: ?*Node = null,
+    /// ALIAS (cfg): record expression rendered alongside counterexample trace steps
+    alias: ?*Node = null,
+    /// POSTCONDITION (cfg): predicate evaluated after the full search completes
+    postcondition: ?*Node = null,
+    postcondition_name: []const u8 = "",
     /// SYMMETRY (cfg): the permutation group (see symmetry.zig), identity left out
     sym: []const []const u32 = &.{},
     /// RandomElement's generator (-seed)
@@ -111,6 +116,7 @@ pub const Program = struct {
 const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "Nat", .nat },
     .{ "Int", .int },
+    .{ "STRING", .string_set },
     .{ "Cardinality", .cardinality },
     .{ "Len", .len },
     .{ "Append", .append },
@@ -1927,6 +1933,7 @@ pub const Ctx = struct {
                 .builtin => |b| switch (b) {
                     .nat => return x == .int and x.int >= 0,
                     .int => return x == .int,
+                    .string_set => return x == .str,
                     else => {},
                 },
                 // x \in D for a definition D == {y \in SUBSET S : P}: tested
@@ -2006,7 +2013,7 @@ pub const Ctx = struct {
     fn isFiniteExpr(c: *Ctx, n: *Node, arg: *Node, env: Env) Error!bool {
         if (arg.data == .ident) switch (arg.data.ident.ref) {
             .builtin => |b| switch (b) {
-                .nat, .int => return false,
+                .nat, .int, .string_set => return false,
                 else => {},
             },
             .op => |d| if (d.fn_binds == null and d.params.len == 0 and @atomicLoad(?*anyopaque, &d.cached, .acquire) == null) return c.isFiniteExpr(n, d.body, null),
@@ -2031,7 +2038,7 @@ pub const Ctx = struct {
             .cardinality, .is_finite_set, .len, .head, .tail, .print_t, .to_string, .tlc_get, .random_element, .permutations, .seq_set => 1,
             .append, .concat, .print, .assert, .tlc_set, .select_seq, .sort_seq => 2,
             .subseq => 3,
-            .nat, .int, .unbounded, .none_of => null,
+            .nat, .int, .string_set, .unbounded, .none_of => null,
         };
         if (want) |w| if (args.len != w) return c.fail(n, "built-in '{s}' takes {d} argument(s), got {d}", .{ @tagName(b), w, args.len });
         switch (b) {
@@ -2090,7 +2097,7 @@ pub const Ctx = struct {
                 if (lo < 1 or hi > s.len) return c.fail(n, "SubSeq out of range", .{});
                 return .{ .seq = s[@intCast(lo - 1)..@intCast(hi)] };
             },
-            .nat, .int, .seq_set => return c.fail(n, "infinite set used as a value", .{}),
+            .nat, .int, .string_set, .seq_set => return c.fail(n, "infinite set used as a value", .{}),
             .print => {
                 c.next_reads +%= 1; // a side effect: never memoized
                 const out = try c.eval(args[0], env);

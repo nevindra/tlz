@@ -35,6 +35,7 @@ pub const Loader = struct {
     a: std.mem.Allocator,
     io: std.Io,
     dir: ?[]const u8,
+    search_paths: []const []const u8 = &.{},
     files: *std.ArrayList(ast.SrcFile),
     /// error.ParseFailed: the file, its text and the parser's diagnosis
     parse_path: []const u8 = "",
@@ -100,8 +101,21 @@ pub const Loader = struct {
         const fname = try std.fmt.allocPrint(l.a, "{s}.tla", .{name});
         var path = if (l.dir) |d| try std.fs.path.join(l.a, &.{ d, fname }) else fname;
         // a standard module is never read from a file; a CommunityModules one
-        // is, if the spec ships its own
-        const file = if (indexOf(&builtin_modules, name) != null) null else std.Io.Dir.cwd().readFileAlloc(l.io, path, l.a, .limited(1 << 26)) catch null;
+        // is, if the spec ships its own (in spec dir or -I / TLA_LIBRARY dirs)
+        var file: ?[]u8 = null;
+        if (indexOf(&builtin_modules, name) == null) {
+            file = std.Io.Dir.cwd().readFileAlloc(l.io, path, l.a, .limited(1 << 26)) catch null;
+            if (file == null) {
+                for (l.search_paths) |sd| {
+                    const cand = try std.fs.path.join(l.a, &.{ sd, fname });
+                    if (std.Io.Dir.cwd().readFileAlloc(l.io, cand, l.a, .limited(1 << 26))) |buf| {
+                        path = cand;
+                        file = buf;
+                        break;
+                    } else |_| {}
+                }
+            }
+        }
         const src = file orelse blk: {
             const s = stdlib.source(name) orelse {
                 try l.cache.put(l.a, name, null);
@@ -158,10 +172,23 @@ pub const Loader = struct {
         for (mod.defs) |d| try names.put(l.a, d.name, {});
         var subst_free: std.StringHashMapUnmanaged(void) = .empty;
         for (with) |w| try collectFree(l.a, w, &subst_free);
-        var c = Cloner{ .a = l.a, .params = params.items, .with = with, .names = &names, .prefix = prefix, .subst_free = &subst_free };
+        for (inst.params) |ip| try subst_free.put(l.a, ip, {});
+        var c = Cloner{ .a = l.a, .params = params.items, .with = with, .names = &names, .prefix = prefix, .subst_free = &subst_free, .inst_params = inst.params };
         for (mod.defs) |d| {
             const nd = try c.def(d);
             nd.name = if (prefix.len > 0) try std.fmt.allocPrint(l.a, "{s}{s}", .{ prefix, d.name }) else d.name;
+            if (inst.params.len > 0) {
+                const np = try l.a.alloc([]const u8, inst.params.len + nd.params.len);
+                @memcpy(np[0..inst.params.len], inst.params);
+                @memcpy(np[inst.params.len..], nd.params);
+                nd.params = np;
+                if (nd.arity.len > 0) {
+                    const na = try l.a.alloc(u8, inst.params.len + nd.arity.len);
+                    @memset(na[0..inst.params.len], 0);
+                    @memcpy(na[inst.params.len..], nd.arity);
+                    nd.arity = na;
+                }
+            }
             nd.local = inst.local or d.local;
             try out.append(l.a, nd);
         }
@@ -337,6 +364,7 @@ const Cloner = struct {
     names: *const std.StringHashMapUnmanaged(void),
     prefix: []const u8,
     subst_free: *const std.StringHashMapUnmanaged(void),
+    inst_params: []const []const u8 = &.{},
     scope: std.ArrayList([]const u8) = .empty,
     /// alpha-renamings for binders that would otherwise capture names in `with`
     alpha: std.ArrayList(struct { from: []const u8, to: []const u8 }) = .empty,
@@ -477,7 +505,17 @@ const Cloner = struct {
             .ident => |*x| if (c.bound(x.name)) {
                 if (c.alphaOf(x.name)) |to| x.name = to;
             } else {
-                x.name = try c.rename(x.name);
+                const orig = x.name;
+                const ren = try c.rename(orig);
+                if (c.inst_params.len > 0 and c.names.contains(orig) and c.prefix.len > 0) {
+                    const iargs = try c.a.alloc(*Node, c.inst_params.len);
+                    for (c.inst_params, iargs) |ip, *ia| {
+                        const in = try c.a.create(Node);
+                        in.* = .{ .line = out.line, .data = .{ .ident = .{ .name = ip } } };
+                        ia.* = in;
+                    }
+                    out.data = .{ .app = .{ .name = ren, .args = iargs } };
+                } else x.name = ren;
             },
             .app => |*x| if (c.bound(x.name)) {
                 if (c.alphaOf(x.name)) |to| x.name = to;
@@ -485,7 +523,20 @@ const Cloner = struct {
                 if (indexOf(c.params, x.name)) |i| {
                     // an operator parameter replaced by an operator's name
                     if (c.with[i].data == .ident) x.name = c.with[i].data.ident.name;
-                } else x.name = try c.rename(x.name);
+                } else {
+                    const orig = x.name;
+                    x.name = try c.rename(orig);
+                    if (c.inst_params.len > 0 and c.names.contains(orig) and c.prefix.len > 0) {
+                        const nargs = try c.a.alloc(*Node, c.inst_params.len + x.args.len);
+                        for (c.inst_params, 0..) |ip, idx| {
+                            const in = try c.a.create(Node);
+                            in.* = .{ .line = out.line, .data = .{ .ident = .{ .name = ip } } };
+                            nargs[idx] = in;
+                        }
+                        @memcpy(nargs[c.inst_params.len..], x.args);
+                        x.args = nargs;
+                    }
+                }
             },
             else => {},
         };

@@ -118,13 +118,11 @@ pub const Parser = struct {
                     _ = p.advance();
                     const nt = p.raw();
                     if (nt.tag == .ident and std.mem.eql(u8, nt.text, "INSTANCE")) {
-                        var inst = try p.parseInstance(null);
+                        var inst = try p.parseInstance(null, &.{});
                         inst.local = true;
                         try instances.append(p.a, inst);
-                    } else if (nt.tag == .ident and p.rawAt(1).tag == .def_eq and p.rawAt(2).tag == .ident and std.mem.eql(u8, p.rawAt(2).text, "INSTANCE")) {
-                        const iname = p.advance().text;
-                        _ = p.advance();
-                        var inst = try p.parseInstance(iname);
+                    } else if (p.startsNamedInstance()) {
+                        var inst = try p.parseNamedInstance();
                         inst.local = true;
                         try instances.append(p.a, inst);
                     } else {
@@ -133,11 +131,9 @@ pub const Parser = struct {
                         try defs.append(p.a, d);
                     }
                 } else if (std.mem.eql(u8, t.text, "INSTANCE")) {
-                    try instances.append(p.a, try p.parseInstance(null));
-                } else if (p.rawAt(1).tag == .def_eq and p.rawAt(2).tag == .ident and std.mem.eql(u8, p.rawAt(2).text, "INSTANCE")) {
-                    const iname = p.advance().text;
-                    _ = p.advance();
-                    try instances.append(p.a, try p.parseInstance(iname));
+                    try instances.append(p.a, try p.parseInstance(null, &.{}));
+                } else if (p.startsNamedInstance()) {
+                    try instances.append(p.a, try p.parseNamedInstance());
                 } else if (std.mem.eql(u8, t.text, "RECURSIVE")) {
                     try p.skipRecursive();
                 } else if (isProofWord(t.text)) {
@@ -176,8 +172,39 @@ pub const Parser = struct {
         try assumes.append(p.a, .{ .node = e, .name = aname, .l1 = first.line, .c1 = first.col, .l2 = last.line, .c2 = last.col + @as(u32, @intCast(last.text.len)) - 1 });
     }
 
+    /// TRUE when pos starts `Name == INSTANCE` or `Name(p1, p2) == INSTANCE`.
+    fn startsNamedInstance(p: *Parser) bool {
+        if (p.raw().tag != .ident) return false;
+        var k: usize = 1;
+        if (p.rawAt(k).tag == .lparen) {
+            k += 1;
+            var d: usize = 1;
+            while (d > 0) : (k += 1) {
+                const tg = p.rawAt(k).tag;
+                if (tg == .eof) return false;
+                if (tg == .lparen) d += 1 else if (tg == .rparen) d -= 1;
+            }
+        }
+        return p.rawAt(k).tag == .def_eq and p.rawAt(k + 1).tag == .ident and std.mem.eql(u8, p.rawAt(k + 1).text, "INSTANCE");
+    }
+
+    fn parseNamedInstance(p: *Parser) Error!ast.Instance {
+        const iname = p.advance().text;
+        var ips: std.ArrayList([]const u8) = .empty;
+        if (p.accept(.lparen)) {
+            while (true) {
+                const nm = try p.expect(.ident, "expected instance parameter name");
+                try ips.append(p.a, nm.text);
+                if (!p.accept(.comma)) break;
+            }
+            _ = try p.expect(.rparen, "expected )");
+        }
+        _ = try p.expect(.def_eq, "expected ==");
+        return p.parseInstance(iname, try ips.toOwnedSlice(p.a));
+    }
+
     /// INSTANCE M [WITH p <- e, ...], the INSTANCE keyword at pos.
-    fn parseInstance(p: *Parser, name: ?[]const u8) Error!ast.Instance {
+    fn parseInstance(p: *Parser, name: ?[]const u8, params: []const []const u8) Error!ast.Instance {
         const kw = p.advance();
         const mod = try p.expect(.ident, "expected a module name after INSTANCE");
         var substs: std.ArrayList(ast.InstSubst) = .empty;
@@ -192,7 +219,7 @@ pub const Parser = struct {
                 if (!p.accept(.comma)) break;
             }
         }
-        return .{ .name = name, .module = mod.text, .substs = try substs.toOwnedSlice(p.a), .line = kw.line, .col = kw.col };
+        return .{ .name = name, .params = params, .module = mod.text, .substs = try substs.toOwnedSlice(p.a), .line = kw.line, .col = kw.col };
     }
 
     /// RECURSIVE F(_, _), G(_): only a forward declaration, and tlz resolves
@@ -661,6 +688,18 @@ pub const Parser = struct {
                 }
                 if (p.peekTag() == .lparen) {
                     const args = try p.parseArgs();
+                    if (p.peekTag() == .bang and (p.rawAt(1).tag == .ident or p.rawAt(1).tag == .number)) {
+                        // Parameterized instance reference: M(a, b)!Op or M(a, b)!Op(z)
+                        var qname = t.text;
+                        while (p.peekTag() == .bang and (p.rawAt(1).tag == .ident or p.rawAt(1).tag == .number)) {
+                            _ = p.advance();
+                            qname = try std.fmt.allocPrint(p.a, "{s}!{s}", .{ qname, p.advance().text });
+                        }
+                        var all: std.ArrayList(*Node) = .empty;
+                        try all.appendSlice(p.a, args);
+                        if (p.peekTag() == .lparen) try all.appendSlice(p.a, try p.parseArgs());
+                        return p.node(t.line, .{ .app = .{ .name = qname, .args = try all.toOwnedSlice(p.a) } });
+                    }
                     if (p.peekTag() == .colon_colon) {
                         _ = p.advance(); // a label with parameters: Lab(x):: e
                         return p.parseExpr(0);

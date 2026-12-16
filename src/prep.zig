@@ -31,6 +31,7 @@ pub const Opts = struct {
     eval_mode: bool = false,
     eval_expr: ?[]const u8 = null,
     eval_state: ?[]const u8 = null,
+    search_paths: []const []const u8 = &.{},
 };
 
 /// Everything the interpreter and the compiler need, built from a spec and its cfg.
@@ -240,8 +241,8 @@ fn indexOfName(xs: []const []const u8, name: []const u8) ?usize {
 
 /// The modules the spec EXTENDS and INSTANCEs (files next to it), merged into
 /// it; see modules.zig. 0, or the exit code of the reported failure.
-pub fn loadModules(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, m: *ast.Module, files: *std.ArrayList(ast.SrcFile)) !u8 {
-    var l = modules.Loader{ .a = a, .io = io, .dir = std.fs.path.dirname(spath), .files = files };
+pub fn loadModules(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, search_paths: []const []const u8, m: *ast.Module, files: *std.ArrayList(ast.SrcFile)) !u8 {
+    var l = modules.Loader{ .a = a, .io = io, .dir = std.fs.path.dirname(spath), .search_paths = search_paths, .files = files };
     l.flatten(m) catch |e| switch (e) {
         error.ParseFailed => {
             const path = l.parse_path;
@@ -322,7 +323,7 @@ pub fn prepareBuffers(
     var files: std.ArrayList(ast.SrcFile) = .empty;
     try files.append(a, .{ .path = spath, .module = module.name, .src = src });
     if (io) |real_io| {
-        const code = try loadModules(a, real_io, rep, spath, &module_m, &files);
+        const code = try loadModules(a, real_io, rep, spath, o.search_paths, &module_m, &files);
         if (code != 0) return code;
     }
     const src_files = files.items;
@@ -514,11 +515,18 @@ pub fn prepareBuffers(
     p.action_constraints = acons;
     p.action_constraint_names = cfg.action_constraints.items;
 
-    inline for (.{ cfg.view, cfg.symmetry, cfg.alias }, .{ "view", "symmetry", "alias" }) |named, what| if (named) |nm| {
+    inline for (.{ cfg.view, cfg.symmetry, cfg.alias, cfg.postcondition }, .{ "view", "symmetry", "alias", "postcondition" }) |named, what| if (named) |nm| {
         const n = try identNode(a, nm.name);
         r.node(n) catch return rep.failAt("config", 151, .{ .file = cpath, .line = nm.line, .col = nm.col }, "The " ++ what ++ " {s} specified in the configuration file\nis not defined in the specification.", .{nm.name});
         if (comptime std.mem.eql(u8, what, "view")) {
             p.view = n;
+            E.markUsed(n);
+        } else if (comptime std.mem.eql(u8, what, "alias")) {
+            p.alias = n;
+            E.markUsed(n);
+        } else if (comptime std.mem.eql(u8, what, "postcondition")) {
+            p.postcondition = n;
+            p.postcondition_name = nm.name;
             E.markUsed(n);
         } else if (comptime std.mem.eql(u8, what, "symmetry")) {
             var sc = E.Ctx{ .p = p, .a = a, .next = &.{} };
@@ -578,6 +586,8 @@ pub fn prepareBuffers(
     for (invs) |n| E.fold(p, n);
     for (cons) |n| E.fold(p, n);
     for (acons) |n| E.fold(p, n);
+    if (p.alias) |an| E.fold(p, an);
+    if (p.postcondition) |pn| E.fold(p, pn);
 
     pr.live = .{};
     if (prop_nodes.len > 0) {
@@ -607,6 +617,7 @@ pub fn prepareBuffers(
 pub fn notCompilable(pr: *const Prep) ?[]const u8 {
     for (pr.live.fair) |f| if (!f.cond) return "WF/SF inside a property is checked by the interpreter only";
     if (pr.live.auts.len > 0 or pr.live.atoms.len > 0) return "this temporal property is checked by the interpreter only";
+    if (pr.p.postcondition != null) return "POSTCONDITION is checked by the interpreter only";
     return null;
 }
 

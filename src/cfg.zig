@@ -23,10 +23,11 @@ pub const Config = struct {
     constraints: std.ArrayList([]const u8) = .empty,
     action_constraints: std.ArrayList([]const u8) = .empty,
     check_deadlock: bool = true,
-    /// SYMMETRY / VIEW / ALIAS: a definition's name, and where it is
+    /// SYMMETRY / VIEW / ALIAS / POSTCONDITION: a definition's name, and where it is
     symmetry: ?Named = null,
     view: ?Named = null,
     alias: ?Named = null,
+    postcondition: ?Named = null,
 };
 
 pub const Named = struct { name: []const u8, line: u32, col: u32 };
@@ -38,7 +39,7 @@ pub const Subst = struct { name: []const u8, def: []const u8, line: u32, col: u3
 pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0 };
 
 /// The keywords a cfg may use, for messages.
-pub const keywords = "SPECIFICATION, INIT, NEXT, CONSTANT(S), INVARIANT(S), PROPERTY/PROPERTIES, CONSTRAINT(S), ACTION_CONSTRAINT(S), CHECK_DEADLOCK, SYMMETRY, VIEW, ALIAS";
+pub const keywords = "SPECIFICATION, INIT, NEXT, CONSTANT(S), INVARIANT(S), PROPERTY/PROPERTIES, CONSTRAINT(S), ACTION_CONSTRAINT(S), CHECK_DEADLOCK, SYMMETRY, VIEW, ALIAS, POSTCONDITION";
 
 const Section = enum { none, constants, invariants, properties, constraints, action_constraints };
 
@@ -122,7 +123,7 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                 sec = .action_constraints;
                 i += 1;
                 continue;
-            } else if (eq(word, "SYMMETRY") or eq(word, "VIEW") or eq(word, "ALIAS")) {
+            } else if (eq(word, "SYMMETRY") or eq(word, "VIEW") or eq(word, "ALIAS") or eq(word, "POSTCONDITION")) {
                 const nt = ts[i + 1];
                 i += 1;
                 const nm = (try readName(a, ts, &i)) orelse {
@@ -132,7 +133,7 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                     return error.CfgError;
                 };
                 const named: Named = .{ .name = nm, .line = nt.line, .col = nt.col };
-                if (eq(word, "SYMMETRY")) c.symmetry = named else if (eq(word, "VIEW")) c.view = named else c.alias = named;
+                if (eq(word, "SYMMETRY")) c.symmetry = named else if (eq(word, "VIEW")) c.view = named else if (eq(word, "ALIAS")) c.alias = named else c.postcondition = named;
                 sec = .none;
                 continue;
             }

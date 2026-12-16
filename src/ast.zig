@@ -6,6 +6,7 @@ const std = @import("std");
 pub const Builtin = enum {
     nat,
     int,
+    string_set, // STRING (infinite set of all strings)
     cardinality,
     len,
     append,
@@ -183,6 +184,7 @@ pub const Assume = struct {
 /// INSTANCE M WITH p <- e, ... (named: N == INSTANCE M ...; its definitions are N!D).
 pub const Instance = struct {
     name: ?[]const u8,
+    params: []const []const u8 = &.{},
     module: []const u8,
     substs: []const InstSubst,
     line: u32,

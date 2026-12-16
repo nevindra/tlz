@@ -2268,6 +2268,7 @@ pub const Compiler = struct {
             .ident => |id| if (id.ref == .builtin) switch (id.ref.builtin) {
                 .nat => return if (x.ty.* == .int) c.pr("({s} >= 0)", .{x.code}) else if (x.ty.* == .unknown) "true" else "false",
                 .int => return if (x.ty.* == .int or x.ty.* == .unknown) "true" else "false",
+                .string_set => return if (x.ty.* == .str) c.pr("(!rt.isModel({s}))", .{x.code}) else if (x.ty.* == .unknown) "true" else "false",
                 else => {},
             },
             .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
@@ -2450,7 +2451,7 @@ pub const Compiler = struct {
             .is_finite_set => {
                 const arg = args[0];
                 if (arg.data == .ident and arg.data.ident.ref == .builtin) switch (arg.data.ident.ref.builtin) {
-                    .nat, .int => return .{ .code = "false", .ty = t_bool },
+                    .nat, .int, .string_set => return .{ .code = "false", .ty = t_bool },
                     else => {},
                 };
                 if (arg.data == .app and arg.data.app.ref == .builtin and arg.data.app.ref.builtin == .seq_set) {
@@ -2520,7 +2521,7 @@ pub const Compiler = struct {
                     lbl, out, en, sq.code, x, x, test_.code, out, x, lbl, en, out,
                 }), .ty = sq.ty };
             },
-            .nat, .int, .seq_set => return c.fail(n.line, "builtin not supported when compiling", .{}),
+            .nat, .int, .string_set, .seq_set => return c.fail(n.line, "builtin not supported when compiling", .{}),
         }
     }
 
