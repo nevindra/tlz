@@ -108,6 +108,135 @@ pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E) type {
     };
 }
 
+/// Fixed-size multi-word bitset (`[W]u64`, up to 256 elements) for small static
+/// finite universes including record/tuple sets (e.g. PaxosCommit's `Message`).
+/// Value-typed (`isFixedState == true`), zero heap allocation, with an L1-resident
+/// O(1) open-addressing lookup table initialized once in `setup()`.
+pub fn WideBitSet(comptime E: type, comptime dom_ptr: *const []const E, comptime W: usize) type {
+    return struct {
+        words: [W]u64 = @splat(0),
+        pub const is_wide_bitset = true;
+        pub const Elem = E;
+        pub const num_words = W;
+
+        const table_cap = 1024;
+        const table_mask = table_cap - 1;
+        var idx_table: [table_cap]u16 = @splat(0xffff);
+
+        pub fn initIndex() void {
+            @memset(&idx_table, 0xffff);
+            const dom = dom_ptr.*;
+            for (dom, 0..) |x, i| {
+                var slot: usize = @intCast(hash(E, 0x517cc1b7, x) & table_mask);
+                while (idx_table[slot] != 0xffff) slot = (slot + 1) & table_mask;
+                idx_table[slot] = @intCast(i);
+            }
+        }
+
+        pub inline fn domain() []const E {
+            return dom_ptr.*;
+        }
+        pub inline fn empty() @This() {
+            return .{ .words = @splat(0) };
+        }
+        pub inline fn full() @This() {
+            var out: @This() = .{ .words = @splat(0) };
+            const n = dom_ptr.*.len;
+            for (0..n) |i| out.words[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
+            return out;
+        }
+        pub inline fn isEmpty(self: @This()) bool {
+            inline for (self.words) |w| if (w != 0) return false;
+            return true;
+        }
+        pub inline fn bit(idx: usize) @This() {
+            var out: @This() = .{ .words = @splat(0) };
+            out.words[idx >> 6] = @as(u64, 1) << @intCast(idx & 63);
+            return out;
+        }
+        pub inline fn lookup(x: E) ?usize {
+            const dom = dom_ptr.*;
+            var slot: usize = @intCast(hash(E, 0x517cc1b7, x) & table_mask);
+            while (true) : (slot = (slot + 1) & table_mask) {
+                const id = idx_table[slot];
+                if (id == 0xffff) return null;
+                if (eql(E, dom[id], x)) return id;
+            }
+        }
+        pub inline fn hasBit(self: @This(), idx: usize) bool {
+            return (self.words[idx >> 6] & (@as(u64, 1) << @intCast(idx & 63))) != 0;
+        }
+        pub inline fn has(self: @This(), x: E) bool {
+            const idx = lookup(x) orelse return false;
+            return self.hasBit(idx);
+        }
+        pub inline fn addChecked(self: @This(), x: E) error{BitSetOverflow}!@This() {
+            const idx = lookup(x) orelse return error.BitSetOverflow;
+            var out = self;
+            out.words[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+            return out;
+        }
+        pub inline fn removeElem(self: @This(), x: E) @This() {
+            const idx = lookup(x) orelse return self;
+            var out = self;
+            out.words[idx >> 6] &= ~(@as(u64, 1) << @intCast(idx & 63));
+            return out;
+        }
+        pub inline fn cup(self: @This(), other: @This()) @This() {
+            var out: @This() = undefined;
+            inline for (0..W) |i| out.words[i] = self.words[i] | other.words[i];
+            return out;
+        }
+        pub inline fn cap(self: @This(), other: @This()) @This() {
+            var out: @This() = undefined;
+            inline for (0..W) |i| out.words[i] = self.words[i] & other.words[i];
+            return out;
+        }
+        pub inline fn minus(self: @This(), other: @This()) @This() {
+            var out: @This() = undefined;
+            inline for (0..W) |i| out.words[i] = self.words[i] & ~other.words[i];
+            return out;
+        }
+        pub inline fn subseteq(self: @This(), other: @This()) bool {
+            inline for (0..W) |i| if ((self.words[i] & ~other.words[i]) != 0) return false;
+            return true;
+        }
+        pub inline fn card(self: @This()) i64 {
+            var n: i64 = 0;
+            inline for (self.words) |w| n += @intCast(@popCount(w));
+            return n;
+        }
+        pub fn toSlice(self: @This(), a: std.mem.Allocator) std.mem.Allocator.Error![]const E {
+            const dom = dom_ptr.*;
+            const out = try a.alloc(E, @intCast(self.card()));
+            var k: usize = 0;
+            inline for (0..W) |wi| {
+                var m = self.words[wi];
+                while (m != 0) : (m &= m - 1) {
+                    out[k] = dom[wi * 64 + @ctz(m)];
+                    k += 1;
+                }
+            }
+            return out;
+        }
+        pub fn fromSlice(xs: []const E) @This() {
+            var out: @This() = .{ .words = @splat(0) };
+            for (xs) |x| {
+                if (lookup(x)) |idx| out.words[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+            }
+            return out;
+        }
+        pub fn fromSliceChecked(xs: []const E) error{BitSetOverflow}!@This() {
+            var out: @This() = .{ .words = @splat(0) };
+            for (xs) |x| {
+                const idx = lookup(x) orelse return error.BitSetOverflow;
+                out.words[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+            }
+            return out;
+        }
+    };
+}
+
 /// Fixed-domain inline flat function `[D -> V]` for a static domain `D` of size `N`.
 /// Stores `vals: [N]V` inline with zero heap allocation on copy or EXCEPT, and keeps
 /// `isFixedState == true` whenever `V` is fixed-size.
@@ -155,6 +284,40 @@ pub fn bitsetBigUnion(comptime BS: type, s: []const BS) BS {
     var u: u64 = 0;
     for (s) |x| u |= x.bits;
     return .{ .bits = u };
+}
+
+pub fn wideBitsetPowerset(comptime WBS: type, a: std.mem.Allocator, s: WBS) ![]const WBS {
+    const k: usize = @intCast(s.card());
+    if (k > 20) return error.SubsetTooLarge;
+    var active: [20]usize = undefined;
+    var ai: usize = 0;
+    inline for (0..WBS.num_words) |wi| {
+        var m = s.words[wi];
+        while (m != 0) : (m &= m - 1) {
+            active[ai] = wi * 64 + @ctz(m);
+            ai += 1;
+        }
+    }
+    const total = @as(usize, 1) << @intCast(k);
+    const out = try a.alloc(WBS, total);
+    for (0..total) |mask| {
+        var subset = WBS.empty();
+        var mm = mask;
+        while (mm != 0) : (mm &= mm - 1) {
+            const idx = active[@ctz(mm)];
+            subset.words[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+        }
+        out[mask] = subset;
+    }
+    return normalize(WBS, out);
+}
+
+pub fn wideBitsetBigUnion(comptime WBS: type, s: []const WBS) WBS {
+    var out = WBS.empty();
+    for (s) |x| {
+        inline for (0..WBS.num_words) |i| out.words[i] |= x.words[i];
+    }
+    return out;
 }
 
 pub fn domFuncSet(comptime DF: type, a: std.mem.Allocator, rng: []const DF.ValT) ![]const DF {
@@ -267,7 +430,20 @@ pub fn toValS(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, n
             break :blk if (sh[0] == 'Q') .{ .seq = out } else .{ .set = normalize(Val, out) };
         },
         .@"struct" => |s| blk: {
-            if (comptime isBitSet(T)) {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const out = try a.alloc(Val, @intCast(v.card()));
+                var idx: usize = 0;
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) {
+                        out[idx] = try toValS(T.Elem, esh, a, names, dom[wi * 64 + @ctz(m)]);
+                        idx += 1;
+                    }
+                }
+                break :blk .{ .set = out };
+            } else if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
                 const out = try a.alloc(Val, @popCount(v.bits));
@@ -530,6 +706,10 @@ fn isBitSet(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_bitset");
 }
 
+fn isWideBitSet(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_wide_bitset");
+}
+
 fn isDomFn(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_dom_fn");
 }
@@ -556,6 +736,19 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
             return .eq;
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                const ca = a.card();
+                const cb = b.card();
+                if (ca != cb) return std.math.order(ca, cb);
+                inline for (0..T.num_words) |wi| {
+                    const diff = a.words[wi] ^ b.words[wi];
+                    if (diff != 0) {
+                        const lowest = diff & (~diff +% 1);
+                        return if ((a.words[wi] & lowest) != 0) .lt else .gt;
+                    }
+                }
+                return .eq;
+            }
             if (comptime isBitSet(T)) {
                 const ca = @popCount(a.bits);
                 const cb = @popCount(b.bits);
@@ -619,6 +812,7 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
             }
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) return std.mem.eql(u64, &a.words, &b.words);
             if (comptime isBitSet(T)) return a.bits == b.bits;
             if (comptime isDomFn(T)) {
                 for (a.vals, b.vals) |x, y| if (!eql(T.ValT, x, y)) return false;
@@ -661,6 +855,7 @@ pub fn zero(comptime T: type) T {
         },
         .pointer => return &.{},
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) return .{ .words = @splat(0) };
             if (comptime isBitSet(T)) return .{ .bits = 0 };
             var v: T = undefined;
             inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = zero(FT);
@@ -711,6 +906,11 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
             return x;
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                var x = h ^ 0x9e3779b97f4a7c15;
+                inline for (v.words) |w| x = mix(x, w);
+                return x;
+            }
             if (comptime isBitSet(T)) return mix(h, v.bits ^ 0x9e3779b97f4a7c15);
             if (comptime isDomFn(T)) {
                 var x = mix(h, T.dom_len);
@@ -851,6 +1051,11 @@ fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
             return n;
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                var n: usize = 0;
+                inline for (v.words) |w| n += varLen(w);
+                return n;
+            }
             if (comptime isBitSet(T)) return varLen(v.bits);
             if (comptime isDomFn(T)) {
                 var n: usize = 0;
@@ -911,6 +1116,10 @@ fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: 
             for (v) |e| writeImpl(p.child, out, e, compact);
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                inline for (v.words) |w| putVar(out, w);
+                return;
+            }
             if (comptime isBitSet(T)) {
                 putVar(out, v.bits);
                 return;
@@ -1000,6 +1209,11 @@ pub const Reader = struct {
                 return xs;
             },
             .@"struct" => |s| {
+                if (comptime isWideBitSet(T)) {
+                    var res: T = undefined;
+                    inline for (&res.words) |*w| w.* = r.getVar();
+                    return res;
+                }
                 if (comptime isBitSet(T)) return .{ .bits = r.getVar() };
                 if (comptime isDomFn(T)) {
                     var res: T = undefined;
@@ -1395,7 +1609,21 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
             try w.writeAll("}");
         },
         .@"struct" => |s| {
-            if (comptime isBitSet(T)) {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                try w.writeAll("{");
+                var first = true;
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) {
+                        if (!first) try w.writeAll(", ");
+                        first = false;
+                        try print(T.Elem, dom[wi * 64 + @ctz(m)], names, w);
+                    }
+                }
+                try w.writeAll("}");
+                return;
+            } else if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 try w.writeAll("{");
                 var m = v.bits;
@@ -1549,6 +1777,7 @@ fn hasIds(comptime T: type) bool {
         .array => |arr| hasIds(arr.child),
         .pointer => |p| hasIds(p.child),
         .@"struct" => |s| blk: {
+            if (comptime isWideBitSet(T)) break :blk hasIds(T.Elem);
             if (comptime isBitSet(T)) break :blk hasIds(T.Elem);
             if (comptime isDomFn(T)) break :blk hasIds(T.Key) or hasIds(T.ValT);
             inline for (s.field_types) |FT| {
@@ -1578,6 +1807,20 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
             return if (sh[0] == 'S') normalize(pt.child, out) else out;
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                var out = T.empty();
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) {
+                        const mapped = try permute(T.Elem, esh, a, dom[wi * 64 + @ctz(m)], p);
+                        const new_idx = T.lookup(mapped).?;
+                        out.words[new_idx >> 6] |= @as(u64, 1) << @intCast(new_idx & 63);
+                    }
+                }
+                return out;
+            }
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -1726,6 +1969,21 @@ fn invHashT(comptime T: type, comptime sh: []const u8, v: T, self_slot: ?u32, co
             return mix(mix(0x56 +% v.len, acc), xr);
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                var acc: u64 = 0;
+                var xr: u64 = 0;
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) {
+                        const eh = mix(0x55, invHashT(T.Elem, esh, dom[wi * 64 + @ctz(m)], self_slot, colors, oi));
+                        acc +%= eh;
+                        xr ^= eh;
+                    }
+                }
+                return mix(mix(@as(u64, 0x56) +% @as(u64, @intCast(v.card())), acc), xr);
+            }
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -1825,6 +2083,16 @@ fn accumSigsT(comptime T: type, comptime sh: []const u8, v: T, ctx: u64, sigs: [
             }
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const sc = mix(ctx, @as(u64, 0x53455400) +% @as(u64, @intCast(v.card())));
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) accumSigsT(T.Elem, esh, dom[wi * 64 + @ctz(m)], sc, sigs, used, colors, oi);
+                }
+                return;
+            }
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -2151,6 +2419,22 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
             try w.writeAll(if (seq) ">>" else "}");
         },
         .@"struct" => |s| {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                try w.writeAll("{");
+                var first = true;
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) {
+                        if (!first) try w.writeAll(", ");
+                        first = false;
+                        try printS(T.Elem, esh, dom[wi * 64 + @ctz(m)], names, w);
+                    }
+                }
+                try w.writeAll("}");
+                return;
+            }
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -2250,7 +2534,21 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
             try w.writeByte(']');
         },
         .@"struct" => |s| {
-            if (comptime isBitSet(T)) {
+            if (comptime isWideBitSet(T)) {
+                const dom = T.domain();
+                try w.writeByte('[');
+                var first = true;
+                inline for (0..T.num_words) |wi| {
+                    var m = v.words[wi];
+                    while (m != 0) : (m &= m - 1) {
+                        if (!first) try w.writeByte(',');
+                        first = false;
+                        try printJson(T.Elem, dom[wi * 64 + @ctz(m)], names, w);
+                    }
+                }
+                try w.writeByte(']');
+                return;
+            } else if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 try w.writeByte('[');
                 var m = v.bits;
@@ -4163,6 +4461,7 @@ pub fn jsonSetupError(io: std.Io, kind: []const u8, msg: []const u8) void {
 /// main() of a compiled spec: same output and exit codes as tlz.
 pub fn main(comptime S: type, init: std.process.Init) !u8 {
     return mainInner(S, init) catch |e| {
+        if (e == error.BitSetOverflow) return 97;
         // with -json, even an internal error ends in one JSON object
         const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
         const json = for (args) |x| {

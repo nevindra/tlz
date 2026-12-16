@@ -489,7 +489,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         io.random(&sb);
         break :blk std.mem.readInt(u64, &sb, .little) >> 11;
     };
-    return cache.runBinary(a, io, .{
+    const rc = try cache.runBinary(a, io, .{
         .workers = o.workers,
         .json = o.json,
         .progress = o.progress,
@@ -502,6 +502,12 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .max_depth = o.max_depth,
         .deadline_ns = o.deadline_ns,
     }, bin.?, cpath, epr.spath, epr.p.src_files);
+    if (rc == 97) {
+        note(o, "bitset domain exceeded -> interpreter", .{});
+        if (o.simulate) return runSim(a, io, o, epr);
+        return runInterp(a, io, o, epr, null, null, null, null);
+    }
+    return rc;
 }
 
 const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
