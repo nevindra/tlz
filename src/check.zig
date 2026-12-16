@@ -107,14 +107,15 @@ const Replay = struct {
     target: u64,
     cur_h: []const u64,
     keep: std.mem.Allocator,
+    check_con: bool = true,
     found: ?[]Value = null,
     label: u32 = 0,
 
     fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
         const r: *Replay = @ptrCast(@alignCast(ctx));
         if (r.found != null) return;
-        // Respect CONSTRAINT / ACTION_CONSTRAINT so replay never picks an out-of-model successor
-        if (c.p.constraints.len > 0 or c.p.action_constraints.len > 0) {
+        // Respect CONSTRAINT / ACTION_CONSTRAINT so replay never picks an out-of-model intermediate successor
+        if (r.check_con and (c.p.constraints.len > 0 or c.p.action_constraints.len > 0)) {
             const vals = try c.a.alloc(Value, c.next.len);
             for (vals, c.next) |*v, nv| v.* = nv orelse return error.EvalFailed;
             if (!c.init_mode) for (c.p.action_constraints) |an| {
@@ -155,7 +156,11 @@ pub fn replay(p: *const E.Program, fps: []const u64, a: std.mem.Allocator) ![]co
 
 /// replay, also naming the action of each step (labels[k] for state k).
 pub fn replayL(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32) ![]const []const Value {
-    return replayFrom(p, fps, a, labels, null, null);
+    return replayFrom(p, fps, a, labels, null, null, false);
+}
+
+pub fn replayLOut(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32) ![]const []const Value {
+    return replayFrom(p, fps, a, labels, null, null, true);
 }
 
 /// A lasso's states (see replayL). With a VIEW, the state a step leads to can
@@ -164,18 +169,18 @@ pub fn replayL(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labe
 /// The same at the end: `loop`, the state the cycle returns to, must be the one
 /// the last step leads to, and a state that stutters forever the stored one.
 fn replayLasso(p: *const E.Program, visited: *const Visited, fps: []const u64, loop: ?usize, a: std.mem.Allocator, labels: *[]u32, jumped: *bool) ![]const []const Value {
-    if (!reduced(p)) return replayFrom(p, fps, a, labels, visited, jumped);
+    if (!reduced(p)) return replayFrom(p, fps, a, labels, visited, jumped, false);
     const pa = std.heap.page_allocator;
     const last = fps.len - 1;
     if (loop) |l| {
         const closed = try std.mem.concat(pa, u64, &.{ fps, fps[l .. l + 1] });
         defer pa.free(closed);
-        const states = try replayFrom(p, closed, a, labels, visited, jumped);
+        const states = try replayFrom(p, closed, a, labels, visited, jumped, false);
         if (!sameState(states[last + 1], states[l])) jumped.* = true;
         labels.* = labels.*[0..fps.len];
         return states[0..fps.len];
     }
-    const states = try replayFrom(p, fps, a, labels, visited, jumped);
+    const states = try replayFrom(p, fps, a, labels, visited, jumped, false);
     const path = try visited.path(pa, fps[last]);
     defer pa.free(path);
     const kept = try replayL(p, path, a, null);
@@ -191,7 +196,7 @@ fn sameState(x: []const Value, y: []const Value) bool {
     return true;
 }
 
-fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32, visited: ?*const Visited, jumped: ?*bool) anyerror![]const []const Value {
+fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labels: ?*[]u32, visited: ?*const Visited, jumped: ?*bool, allow_last_out: bool) anyerror![]const []const Value {
     const pa = std.heap.page_allocator;
     const nvars = p.m.variables.len;
     const states = try a.alloc([]const Value, fps.len);
@@ -210,7 +215,7 @@ fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, label
         _ = arena.reset(.retain_capacity);
         const sa = arena.allocator();
         const next = try sa.alloc(?Value, nvars);
-        var sink = Replay{ .target = normFp(fp), .cur_h = cur_h, .keep = a };
+        var sink = Replay{ .target = normFp(fp), .cur_h = cur_h, .keep = a, .check_con = !(allow_last_out and k + 1 == fps.len) };
         // an error past the state looked for is not the trace's
         if (k == 0) {
             @memset(next, null);
@@ -1433,7 +1438,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
                 const all = try pa.alloc(u64, fps.len + 1);
                 @memcpy(all[0..fps.len], fps);
                 all[fps.len] = normFp(res.bad_fp);
-                res.trace = replayL(p, all, pa, &labs) catch null;
+                res.trace = replayLOut(p, all, pa, &labs) catch null;
                 if (res.trace != null) res.trace_labels = labs;
             } else |_| {}
         } else if (visited.path(pa, res.bad_fp)) |fps| {
@@ -1522,7 +1527,7 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
         const all = try pa.alloc(u64, fps.len + 1);
         @memcpy(all[0..fps.len], fps);
         all[fps.len] = av.to;
-        res.trace = try replayL(p, all, pa, &res_labs);
+        res.trace = try replayLOut(p, all, pa, &res_labs);
         res.trace_labels = res_labs;
         res.outcome = .property;
         res.prop_kind = .action_box;
