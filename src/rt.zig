@@ -274,8 +274,10 @@ pub fn DomFn(comptime K: type, comptime dom_ptr: *const []const K, comptime N: u
         }
         pub const CmpOp = enum { eq, neq, lt, le, gt, ge };
         inline fn cmpVec(self: @This(), comptime op: CmpOp, v: V) @Vector(N, bool) {
-            const vec: @Vector(N, V) = self.vals;
-            const spl: @Vector(N, V) = @splat(v);
+            const Raw = if (@typeInfo(V) == .@"enum") @typeInfo(V).@"enum".tag_type else V;
+            const vec: @Vector(N, Raw) = @bitCast(self.vals);
+            const raw_v: Raw = if (@typeInfo(V) == .@"enum") @intFromEnum(v) else v;
+            const spl: @Vector(N, Raw) = @splat(raw_v);
             return switch (op) {
                 .eq => vec == spl,
                 .neq => vec != spl,
@@ -5864,4 +5866,14 @@ test "DomFn SIMD allCmp and anyCmp" {
     const fb: FBool = .{ .vals = .{ true, true, true, true } };
     try std.testing.expect(fb.allCmp(.eq, true));
     try std.testing.expect(!fb.anyCmp(.eq, false));
+    const FStr = DomFn(i64, &dom_sl, 4, Str);
+    const s1: Str = @enumFromInt(1);
+    const s2: Str = @enumFromInt(2);
+    const fs: FStr = .{ .vals = .{ s1, s1, s1, s1 } };
+    try std.testing.expect(fs.allCmp(.eq, s1));
+    try std.testing.expect(fs.allCmp(.neq, s2));
+    try std.testing.expect(!fs.anyCmp(.eq, s2));
+    const fs2 = fs.setAt(3, s2);
+    try std.testing.expect(!fs2.allCmp(.eq, s1));
+    try std.testing.expect(fs2.anyCmp(.eq, s2));
 }
