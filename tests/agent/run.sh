@@ -411,5 +411,30 @@ assert l1["status"] == "warn" and any(d["code"] == "unprimed-update" for d in l1
 assert l2["status"] == "ok" and l2["enabled"] is False and len(l2["failedGuards"]) >= 1
 '; then ok "issues #51 & #52: MCP tlz_lint and tlz_eval(whyNot)"; else bad "issues #51 & #52: MCP failed: $mcp_out"; fi
 
+# --- #66: compact State packing + sound overflow fallback (int & EnumStr)
+cat > "$ASDIR/PackOverflowInt.tla" <<'EOF'
+---- MODULE PackOverflowInt ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..255
+Init == x = 254
+Next == x < 260 /\ x' = x + 1
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/PackOverflowInt.cfg"
+jcheck "issue #66: narrow int overflow falls back cleanly and catches TypeOK violation" 'r["status"] == "invariant" and r["name"] == "TypeOK" and r["trace"][-1]["state"]["x"] == 256 and code == 12' "$T" -compiled -json "$ASDIR/PackOverflowInt.tla"
+
+cat > "$ASDIR/PackOverflowEnum.tla" <<'EOF'
+---- MODULE PackOverflowEnum ----
+VARIABLE st
+TypeOK == st \in {"idle", "busy"}
+Init == st = "idle"
+Next == \/ (st = "idle" /\ st' = "busy")
+        \/ (st = "busy" /\ st' = "error")
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/PackOverflowEnum.cfg"
+jcheck "issue #66: EnumStr out-of-domain falls back cleanly and catches TypeOK violation" 'r["status"] == "invariant" and r["name"] == "TypeOK" and r["trace"][-1]["state"]["st"] == "error" and code == 12' "$T" -compiled -json "$ASDIR/PackOverflowEnum.tla"
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

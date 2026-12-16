@@ -96,6 +96,147 @@ pub fn cacheKey(code: []const u8) [32]u8 {
     return hh;
 }
 
+pub const FastHit = struct {
+    bin: []const u8,
+    consts: []const u8,
+    spath: []const u8,
+    src_files: []const ast.SrcFile,
+};
+
+fn sha256Hex(data: []const u8) [64]u8 {
+    var dg: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &dg, .{});
+    var out: [64]u8 = undefined;
+    hex(&out, &dg);
+    return out;
+}
+
+fn selfExeFingerprint(a: std.mem.Allocator, io: std.Io) ?[16]u8 {
+    const exe = std.process.executablePathAlloc(io, a) catch return null;
+    const st = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return null;
+    var buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], st.size, .little);
+    std.mem.writeInt(i64, buf[8..16], @truncate(st.mtime.nanoseconds), .little);
+    return buf;
+}
+
+/// Computes a fast front-end cache key from `(tlz exe stat, spec_src, cfg_src, flags, search_paths)`.
+pub fn fastCacheKey(a: std.mem.Allocator, io: std.Io, spec_src: []const u8, cfg_src: []const u8, no_deadlock: bool, auto_symmetry: bool, search_paths: []const []const u8) ?[32]u8 {
+    const exe_fp = selfExeFingerprint(a, io) orelse return null;
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update(&exe_fp);
+    sha.update("\x00");
+    sha.update(spec_src);
+    sha.update("\x00");
+    sha.update(cfg_src);
+    sha.update(&.{ @intFromBool(no_deadlock), @intFromBool(auto_symmetry) });
+    for (search_paths) |sp| {
+        sha.update("\x00");
+        sha.update(sp);
+    }
+    var dg: [32]u8 = undefined;
+    sha.final(&dg);
+    var hh: [32]u8 = undefined;
+    hex(&hh, dg[0..16]);
+    return hh;
+}
+
+/// Checks if a verified fast-cache entry exists for `(spath, cpath, flags)`.
+/// Re-hashes every imported `.tla` file listed in the manifest so stale imports never hit.
+pub fn lookupFastCache(
+    a: std.mem.Allocator,
+    io: std.Io,
+    cache_dir: []const u8,
+    spec_arg: []const u8,
+    cfg_arg: ?[]const u8,
+    no_deadlock: bool,
+    auto_symmetry: bool,
+    search_paths: []const []const u8,
+    fast_key_out: *?[32]u8,
+) ?FastHit {
+    var base = spec_arg;
+    var spath = spec_arg;
+    if (std.mem.endsWith(u8, spec_arg, ".tla")) {
+        base = spec_arg[0 .. spec_arg.len - 4];
+    } else {
+        const t = std.fmt.allocPrint(a, "{s}.tla", .{spec_arg}) catch return null;
+        if (exists(io, t) or !exists(io, spec_arg)) spath = t;
+    }
+    const cpath = cfg_arg orelse (std.fmt.allocPrint(a, "{s}.cfg", .{base}) catch return null);
+    const cwd = std.Io.Dir.cwd();
+    const spec_src = cwd.readFileAlloc(io, spath, a, .limited(1 << 26)) catch return null;
+    const cfg_src = cwd.readFileAlloc(io, cpath, a, .limited(1 << 22)) catch return null;
+    const fk = fastCacheKey(a, io, spec_src, cfg_src, no_deadlock, auto_symmetry, search_paths) orelse return null;
+    fast_key_out.* = fk;
+
+    const meta_path = std.fmt.allocPrint(a, "{s}/fast/{s}.meta", .{ cache_dir, &fk }) catch return null;
+    const consts_path = std.fmt.allocPrint(a, "{s}/fast/{s}.consts", .{ cache_dir, &fk }) catch return null;
+    if (!exists(io, consts_path)) return null;
+    const meta = cwd.readFileAlloc(io, meta_path, a, .limited(1 << 20)) catch return null;
+
+    var it = std.mem.splitScalar(u8, meta, '\n');
+    const bin_hash = std.mem.trim(u8, it.next() orelse return null, " \r\t");
+    if (bin_hash.len != 32) return null;
+    const bin_path = std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, bin_hash }) catch return null;
+    if (!exists(io, bin_path)) return null;
+
+    var files: std.ArrayList(ast.SrcFile) = .empty;
+    files.append(a, .{ .path = spath, .module = "", .src = "" }) catch return null;
+    while (it.next()) |line0| {
+        const line = std.mem.trim(u8, line0, " \r\t");
+        if (line.len == 0) continue;
+        if (line.len < 66 or line[64] != ' ') return null;
+        const want_hash = line[0..64];
+        const fpath = line[65..];
+        const fdata = cwd.readFileAlloc(io, fpath, a, .limited(1 << 26)) catch return null;
+        const got_hash = sha256Hex(fdata);
+        if (!std.mem.eql(u8, want_hash, &got_hash)) return null;
+        files.append(a, .{ .path = fpath, .module = "", .src = "" }) catch return null;
+    }
+    return .{ .bin = bin_path, .consts = consts_path, .spath = spath, .src_files = files.items };
+}
+
+pub fn saveFastCache(
+    a: std.mem.Allocator,
+    io: std.Io,
+    cache_dir: []const u8,
+    fk: [32]u8,
+    bin_hash: []const u8,
+    consts_blob: []const u8,
+    src_files: []const ast.SrcFile,
+) void {
+    const cwd = std.Io.Dir.cwd();
+    const fdir = std.fmt.allocPrint(a, "{s}/fast", .{cache_dir}) catch return;
+    cwd.createDirPath(io, fdir) catch return;
+    var meta: std.ArrayList(u8) = .empty;
+    meta.appendSlice(a, bin_hash) catch return;
+    meta.append(a, '\n') catch return;
+    if (src_files.len > 1) {
+        for (src_files[1..]) |f| {
+            const h = sha256Hex(f.src);
+            meta.appendSlice(a, &h) catch return;
+            meta.append(a, ' ') catch return;
+            meta.appendSlice(a, f.path) catch return;
+            meta.append(a, '\n') catch return;
+        }
+    }
+    var sfx: [8]u8 = undefined;
+    randomSuffix(io, &sfx);
+    const c_tmp = std.fmt.allocPrint(a, "{s}/{s}.consts.{s}", .{ fdir, &fk, sfx }) catch return;
+    const c_dst = std.fmt.allocPrint(a, "{s}/{s}.consts", .{ fdir, &fk }) catch return;
+    const m_tmp = std.fmt.allocPrint(a, "{s}/{s}.meta.{s}", .{ fdir, &fk, sfx }) catch return;
+    const m_dst = std.fmt.allocPrint(a, "{s}/{s}.meta", .{ fdir, &fk }) catch return;
+    cwd.writeFile(io, .{ .sub_path = c_tmp, .data = consts_blob }) catch return;
+    cwd.rename(c_tmp, cwd, c_dst, io) catch {
+        cwd.deleteFile(io, c_tmp) catch {};
+        return;
+    };
+    cwd.writeFile(io, .{ .sub_path = m_tmp, .data = meta.items }) catch return;
+    cwd.rename(m_tmp, cwd, m_dst, io) catch {
+        cwd.deleteFile(io, m_tmp) catch {};
+    };
+}
+
 pub const RunOpts = struct {
     workers: usize,
     json: bool,

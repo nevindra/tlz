@@ -11,7 +11,7 @@ const std = @import("std");
 const G = @import("graph.zig");
 
 /// The tlz version, and the version of the JSON result format (`schema`).
-pub const version = "0.4.0";
+pub const version = "0.5.0";
 pub const schema = 2;
 
 pub const Str = enum(u32) { _ };
@@ -44,11 +44,13 @@ pub fn Fn(comptime K: type, comptime V: type) type {
     };
 }
 
-/// 8-byte u64 bitset specialized to a small static sorted domain (1..64 elements).
+/// Compact bitset specialized to a small static sorted domain (1..64 elements).
+/// Uses the smallest power-of-2 word (`u8`/`u16`/`u32`/`u64`) that fits `N` bits.
 /// Value-typed (isFixedState == true), zero heap allocations, 1-instruction set ops.
-pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E) type {
+pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E, comptime N: usize) type {
     return struct {
-        bits: u64 = 0,
+        pub const Bits = if (N <= 8) u8 else if (N <= 16) u16 else if (N <= 32) u32 else u64;
+        bits: Bits = 0,
         pub const is_bitset = true;
         pub const Elem = E;
         pub inline fn domain() []const E {
@@ -59,13 +61,13 @@ pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E) type {
         }
         pub inline fn full() @This() {
             const n = dom_ptr.*.len;
-            return .{ .bits = if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1 };
+            return .{ .bits = if (n >= @bitSizeOf(Bits)) ~@as(Bits, 0) else (@as(Bits, 1) << @intCast(n)) - 1 };
         }
         pub inline fn bit(idx: usize) @This() {
-            return .{ .bits = @as(u64, 1) << @intCast(idx) };
+            return .{ .bits = @as(Bits, 1) << @intCast(idx) };
         }
         pub inline fn hasBit(self: @This(), idx: usize) bool {
-            return (self.bits & (@as(u64, 1) << @intCast(idx))) != 0;
+            return (self.bits & (@as(Bits, 1) << @intCast(idx))) != 0;
         }
         pub inline fn has(self: @This(), x: E) bool {
             const idx = indexOf(E, dom_ptr.*, x) orelse return false;
@@ -105,13 +107,118 @@ pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E) type {
         }
         pub fn fromSlice(xs: []const E) @This() {
             const dom = dom_ptr.*;
-            var bits: u64 = 0;
+            var bits: Bits = 0;
             for (xs) |x| {
-                if (indexOf(E, dom, x)) |idx| bits |= @as(u64, 1) << @intCast(idx);
+                if (indexOf(E, dom, x)) |idx| bits |= @as(Bits, 1) << @intCast(idx);
+            }
+            return .{ .bits = bits };
+        }
+        pub inline fn addChecked(self: @This(), x: E) error{BitSetOverflow}!@This() {
+            const idx = indexOf(E, dom_ptr.*, x) orelse return error.BitSetOverflow;
+            return .{ .bits = self.bits | (@as(Bits, 1) << @intCast(idx)) };
+        }
+        pub inline fn removeElem(self: @This(), x: E) @This() {
+            const idx = indexOf(E, dom_ptr.*, x) orelse return self;
+            return .{ .bits = self.bits & ~(@as(Bits, 1) << @intCast(idx)) };
+        }
+        pub fn fromSliceChecked(xs: []const E) error{BitSetOverflow}!@This() {
+            const dom = dom_ptr.*;
+            var bits: Bits = 0;
+            for (xs) |x| {
+                const idx = indexOf(E, dom, x) orelse return error.BitSetOverflow;
+                bits |= @as(Bits, 1) << @intCast(idx);
             }
             return .{ .bits = bits };
         }
     };
+}
+
+/// 1-byte index representation for a `Str` value from a small static sorted domain (<= 256).
+pub fn EnumStr(comptime dom_ptr: *const []const Str, comptime has_models: bool) type {
+    return struct {
+        idx: u8 = 0,
+        pub const is_enum_str = true;
+        pub const may_have_models = has_models;
+        pub inline fn domain() []const Str {
+            return dom_ptr.*;
+        }
+        pub inline fn toStr(self: @This()) Str {
+            return dom_ptr.*[self.idx];
+        }
+        pub inline fn fromStrChecked(s: Str) error{BitSetOverflow}!@This() {
+            const i = indexOf(Str, dom_ptr.*, s) orelse return error.BitSetOverflow;
+            return .{ .idx = @intCast(i) };
+        }
+    };
+}
+
+pub inline fn asStrVal(v: anytype) Str {
+    if (comptime isEnumStr(@TypeOf(v))) return v.toStr();
+    return v;
+}
+
+/// Checked narrowing conversion from wide expression types to compact `State` field storage.
+pub inline fn packVal(comptime Dst: type, v: anytype) error{BitSetOverflow}!Dst {
+    const Src = @TypeOf(v);
+    if (comptime Src == Dst) return v;
+    if (comptime @typeInfo(Dst) == .int and @typeInfo(Src) == .int) {
+        return std.math.cast(Dst, v) orelse return error.BitSetOverflow;
+    }
+    if (comptime isEnumStr(Dst) and Src == Str) {
+        return Dst.fromStrChecked(v);
+    }
+    if (comptime isDomFn(Dst) and isDomFn(Src)) {
+        var out: Dst = undefined;
+        inline for (0..Dst.dom_len) |i| out.vals[i] = try packVal(Dst.ValT, v.vals[i]);
+        return out;
+    }
+    if (comptime @typeInfo(Dst) == .@"struct" and @typeInfo(Src) == .@"struct") {
+        if (comptime @hasDecl(Dst, "fixed_has_mask") and @hasField(Src, "$has")) {
+            if (@as(u64, v.@"$has") != Dst.fixed_has_mask) return error.BitSetOverflow;
+        }
+        const ds = @typeInfo(Dst).@"struct";
+        var out: Dst = undefined;
+        inline for (ds.field_names, ds.field_types) |f, FT| {
+            @field(out, f) = try packVal(FT, @field(v, f));
+        }
+        return out;
+    }
+    @compileError("cannot pack " ++ @typeName(Src) ++ " to " ++ @typeName(Dst));
+}
+
+/// Widening conversion from compact `State` field storage to expression types.
+pub inline fn unpackVal(comptime Dst: type, v: anytype) Dst {
+    const Src = @TypeOf(v);
+    if (comptime Src == Dst) return v;
+    if (comptime @typeInfo(Dst) == .int and @typeInfo(Src) == .int) {
+        return @intCast(v);
+    }
+    if (comptime Dst == Str and isEnumStr(Src)) {
+        return v.toStr();
+    }
+    if (comptime isDomFn(Dst) and isDomFn(Src)) {
+        var out: Dst = undefined;
+        inline for (0..Dst.dom_len) |i| out.vals[i] = unpackVal(Dst.ValT, v.vals[i]);
+        return out;
+    }
+    if (comptime @typeInfo(Dst) == .@"struct" and @typeInfo(Src) == .@"struct") {
+        if (comptime @hasDecl(Src, "fixed_has_mask") and @hasField(Dst, "$has")) {
+            var out: Dst = zero(Dst);
+            out.@"$has" = @intCast(Src.fixed_has_mask);
+            const ss = @typeInfo(Src).@"struct";
+            inline for (ss.field_names) |f| {
+                @field(out, f) = unpackVal(@FieldType(Dst, f), @field(v, f));
+            }
+            return out;
+        }
+        const ds = @typeInfo(Dst).@"struct";
+        var out: Dst = undefined;
+        inline for (ds.field_names, ds.field_types) |f, FT| {
+            @field(out, f) = unpackVal(FT, @field(v, f));
+        }
+        return out;
+    }
+    @compileError("cannot unpack " ++ @typeName(Src) ++ " to " ++ @typeName(Dst));
 }
 
 /// Fixed-size multi-word bitset (`[W]u64`, up to 256 elements) for small static
@@ -319,7 +426,7 @@ pub fn bitsetPowerset(comptime BS: type, a: std.mem.Allocator, s: BS) ![]const B
     if (k > 20) return error.SubsetTooLarge;
     const total = @as(usize, 1) << @intCast(k);
     const out = try a.alloc(BS, total);
-    var sub_mask: u64 = s.bits;
+    var sub_mask: BS.Bits = s.bits;
     var i: usize = 0;
     while (true) : (i += 1) {
         out[i] = .{ .bits = sub_mask };
@@ -330,7 +437,7 @@ pub fn bitsetPowerset(comptime BS: type, a: std.mem.Allocator, s: BS) ![]const B
 }
 
 pub fn bitsetBigUnion(comptime BS: type, s: []const BS) BS {
-    var u: u64 = 0;
+    var u: BS.Bits = 0;
     for (s) |x| u |= x.bits;
     return .{ .bits = u };
 }
@@ -492,6 +599,8 @@ pub fn toValS(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, n
                     }
                 }
                 break :blk .{ .set = out };
+            } else if (comptime isEnumStr(T)) {
+                break :blk .{ .str = v.toStr() };
             } else if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -755,6 +864,10 @@ fn isBitSet(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_bitset");
 }
 
+fn isEnumStr(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_enum_str");
+}
+
 fn isWideBitSet(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_wide_bitset");
 }
@@ -798,6 +911,7 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
                 }
                 return .eq;
             }
+            if (comptime isEnumStr(T)) return std.math.order(a.idx, b.idx);
             if (comptime isBitSet(T)) {
                 const ca = @popCount(a.bits);
                 const cb = @popCount(b.bits);
@@ -862,6 +976,7 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
         },
         .@"struct" => |s| {
             if (comptime isWideBitSet(T)) return std.mem.eql(u64, &a.words, &b.words);
+            if (comptime isEnumStr(T)) return a.idx == b.idx;
             if (comptime isBitSet(T)) return a.bits == b.bits;
             if (comptime isDomFn(T)) {
                 for (a.vals, b.vals) |x, y| if (!eql(T.ValT, x, y)) return false;
@@ -905,6 +1020,7 @@ pub fn zero(comptime T: type) T {
         .pointer => return &.{},
         .@"struct" => |s| {
             if (comptime isWideBitSet(T)) return .{ .words = @splat(0) };
+            if (comptime isEnumStr(T)) return .{ .idx = 0 };
             if (comptime isBitSet(T)) return .{ .bits = 0 };
             var v: T = undefined;
             inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = zero(FT);
@@ -919,7 +1035,8 @@ pub fn zero(comptime T: type) T {
 /// the mask `$has` first, whose bit i-1 is field i).
 inline fn present(comptime T: type, v: T, comptime i: usize) bool {
     if (comptime !@hasField(T, "$has")) return true;
-    return v.@"$has" & (@as(i64, 1) << @intCast(i - 1)) != 0;
+    const HT = @FieldType(T, "$has");
+    return (v.@"$has" & (@as(HT, 1) << @intCast(i - 1))) != 0;
 }
 
 fn lessThan(comptime T: type) fn (void, T, T) bool {
@@ -942,7 +1059,7 @@ pub inline fn mix(h: u64, x: u64) u64 {
 pub fn hash(comptime T: type, h: u64, v: T) u64 {
     switch (@typeInfo(T)) {
         .bool => return mix(h, @intFromBool(v)),
-        .int => return mix(h, @bitCast(@as(i64, v))),
+        .int => |ii| return mix(h, if (ii.signedness == .signed) @bitCast(@as(i64, v)) else @as(u64, v)),
         .@"enum" => return mix(h, @backingInt(v)),
         .array => |arr| {
             var x = mix(h, arr.len);
@@ -960,7 +1077,8 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
                 inline for (v.words) |w| x = mix(x, w);
                 return x;
             }
-            if (comptime isBitSet(T)) return mix(h, v.bits ^ 0x9e3779b97f4a7c15);
+            if (comptime isEnumStr(T)) return mix(h, v.idx);
+            if (comptime isBitSet(T)) return mix(h, @as(u64, v.bits) ^ 0x9e3779b97f4a7c15);
             if (comptime isDomFn(T)) {
                 var x = mix(h, T.dom_len);
                 for (v.vals) |e| x = hash(T.ValT, x, e);
@@ -968,7 +1086,7 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
             }
             var x = h;
             if (comptime @hasField(T, "$has")) {
-                x = hash(i64, x, v.@"$has");
+                x = hash(@FieldType(T, "$has"), x, v.@"$has");
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
                     if (comptime i == 0) continue;
                     if (present(T, v, i)) x = hash(FT, x, @field(v, f));
@@ -1087,7 +1205,7 @@ pub fn stateLen(comptime T: type, v: T) usize {
 fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
     switch (@typeInfo(T)) {
         .bool => return 1,
-        .int => return varLen(zig(v)),
+        .int => |ii| return varLen(if (ii.signedness == .signed) zig(@as(i64, v)) else @as(u64, v)),
         .@"enum" => return varLen(encodeAtom(@backingInt(v))),
         .array => |arr| {
             var n: usize = 0;
@@ -1105,6 +1223,7 @@ fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
                 inline for (v.words) |w| n += varLen(w);
                 return n;
             }
+            if (comptime isEnumStr(T)) return 1;
             if (comptime isBitSet(T)) return varLen(v.bits);
             if (comptime isDomFn(T)) {
                 var n: usize = 0;
@@ -1121,7 +1240,7 @@ fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
                 return n;
             }
             if (comptime compact and @hasField(T, "$has")) {
-                var n = encodedLenImpl(i64, v.@"$has", true);
+                var n = encodedLenImpl(@FieldType(T, "$has"), v.@"$has", true);
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
                     if (comptime i == 0) continue;
                     if (present(T, v, i)) n += encodedLenImpl(FT, @field(v, f), true);
@@ -1155,7 +1274,7 @@ pub fn writeState(comptime T: type, out: *std.ArrayList(u8), v: T) void {
 fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: bool) void {
     switch (@typeInfo(T)) {
         .bool => out.appendAssumeCapacity(@intFromBool(v)),
-        .int => putVar(out, zig(v)),
+        .int => |ii| putVar(out, if (ii.signedness == .signed) zig(@as(i64, v)) else @as(u64, v)),
         .@"enum" => putVar(out, encodeAtom(@backingInt(v))),
         .array => |arr| {
             for (v) |e| writeImpl(arr.child, out, e, compact);
@@ -1167,6 +1286,10 @@ fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: 
         .@"struct" => |s| {
             if (comptime isWideBitSet(T)) {
                 inline for (v.words) |w| putVar(out, w);
+                return;
+            }
+            if (comptime isEnumStr(T)) {
+                out.appendAssumeCapacity(v.idx);
                 return;
             }
             if (comptime isBitSet(T)) {
@@ -1187,7 +1310,7 @@ fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: 
                 return;
             }
             if (comptime compact and @hasField(T, "$has")) {
-                writeImpl(i64, out, v.@"$has", true);
+                writeImpl(@FieldType(T, "$has"), out, v.@"$has", true);
                 inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
                     if (comptime i == 0) continue;
                     if (present(T, v, i)) writeImpl(FT, out, @field(v, f), true);
@@ -1241,9 +1364,13 @@ pub const Reader = struct {
                 r.i += 1;
                 return r.b[r.i - 1] != 0;
             },
-            .int => {
+            .int => |ii| {
                 const z = r.getVar();
-                return @bitCast((z >> 1) ^ (0 -% (z & 1)));
+                if (ii.signedness == .signed) {
+                    const s64: i64 = @bitCast((z >> 1) ^ (0 -% (z & 1)));
+                    return @intCast(s64);
+                }
+                return @intCast(z);
             },
             .@"enum" => return @fromBackingInt(@intCast(decodeAtom(r.getVar()))),
             .array => |arr| {
@@ -1263,7 +1390,11 @@ pub const Reader = struct {
                     inline for (&res.words) |*w| w.* = r.getVar();
                     return res;
                 }
-                if (comptime isBitSet(T)) return .{ .bits = r.getVar() };
+                if (comptime isEnumStr(T)) {
+                    r.i += 1;
+                    return .{ .idx = r.b[r.i - 1] };
+                }
+                if (comptime isBitSet(T)) return .{ .bits = @intCast(r.getVar()) };
                 if (comptime isDomFn(T)) {
                     var res: T = undefined;
                     for (&res.vals) |*x| x.* = try r.readImpl(T.ValT, a, compact);
@@ -1280,7 +1411,7 @@ pub const Reader = struct {
                 }
                 if (comptime compact and @hasField(T, "$has")) {
                     var v: T = undefined;
-                    v.@"$has" = try r.readImpl(i64, a, true);
+                    v.@"$has" = try r.readImpl(@FieldType(T, "$has"), a, true);
                     inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
                         if (comptime i == 0) continue;
                         @field(v, f) = if (present(T, v, i)) try r.readImpl(FT, a, true) else zero(FT);
@@ -1672,6 +1803,8 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                 }
                 try w.writeAll("}");
                 return;
+            } else if (comptime isEnumStr(T)) {
+                return print(Str, v.toStr(), names, w);
             } else if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 try w.writeAll("{");
@@ -1827,6 +1960,7 @@ fn hasIds(comptime T: type) bool {
         .pointer => |p| hasIds(p.child),
         .@"struct" => |s| blk: {
             if (comptime isWideBitSet(T)) break :blk hasIds(T.Elem);
+            if (comptime isEnumStr(T)) break :blk T.may_have_models;
             if (comptime isBitSet(T)) break :blk hasIds(T.Elem);
             if (comptime isDomFn(T)) break :blk hasIds(T.Key) or hasIds(T.ValT);
             inline for (s.field_types) |FT| {
@@ -1870,15 +2004,20 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
                 }
                 return out;
             }
+            if (comptime isEnumStr(T)) {
+                if (comptime !T.may_have_models) return v;
+                const mapped = try permute(Str, "p", a, v.toStr(), p);
+                return .{ .idx = @intCast(indexOf(Str, T.domain(), mapped).?) };
+            }
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
-                var out: u64 = 0;
+                var out: T.Bits = 0;
                 var m = v.bits;
                 while (m != 0) : (m &= m - 1) {
                     const mapped = try permute(T.Elem, esh, a, dom[@ctz(m)], p);
                     const new_idx = indexOf(T.Elem, dom, mapped).?;
-                    out |= @as(u64, 1) << @intCast(new_idx);
+                    out |= @as(T.Bits, 1) << @intCast(new_idx);
                 }
                 return .{ .bits = out };
             }
@@ -1990,7 +2129,7 @@ fn invHashT(comptime T: type, comptime sh: []const u8, v: T, self_slot: ?u32, co
     if (comptime !hasIds(T)) return hash(T, 0x1111, v);
     switch (@typeInfo(T)) {
         .bool => return mix(0x11, @intFromBool(v)),
-        .int => return mix(0x22, @bitCast(@as(i64, v))),
+        .int => |ii| return mix(0x22, if (ii.signedness == .signed) @bitCast(@as(i64, v)) else @as(u64, v)),
         .@"enum" => {
             if (!isModel(v)) return mix(0x33, strId(v));
             const m = strId(v);
@@ -2033,6 +2172,7 @@ fn invHashT(comptime T: type, comptime sh: []const u8, v: T, self_slot: ?u32, co
                 }
                 return mix(mix(@as(u64, 0x56) +% @as(u64, @intCast(v.card())), acc), xr);
             }
+            if (comptime isEnumStr(T)) return invHashT(Str, "p", v.toStr(), self_slot, colors, oi);
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -2074,7 +2214,7 @@ fn invHashT(comptime T: type, comptime sh: []const u8, v: T, self_slot: ?u32, co
                 return mix(mix(0x77 +% v.keys.len, acc), xr);
             }
             var h: u64 = 0x88;
-            if (comptime @hasField(T, "$has")) h = mix(h, @bitCast(v.@"$has"));
+            if (comptime @hasField(T, "$has")) h = mix(h, @as(u64, v.@"$has"));
             comptime var off: usize = 1;
             inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
                 if (comptime std.mem.eql(u8, f, "$has")) continue;
@@ -2140,6 +2280,10 @@ fn accumSigsT(comptime T: type, comptime sh: []const u8, v: T, ctx: u64, sigs: [
                     var m = v.words[wi];
                     while (m != 0) : (m &= m - 1) accumSigsT(T.Elem, esh, dom[wi * 64 + @ctz(m)], sc, sigs, used, colors, oi);
                 }
+                return;
+            }
+            if (comptime isEnumStr(T)) {
+                if (comptime T.may_have_models) accumSigsT(Str, "p", v.toStr(), ctx, sigs, used, colors, oi);
                 return;
             }
             if (comptime isBitSet(T)) {
@@ -2484,6 +2628,9 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
                 try w.writeAll("}");
                 return;
             }
+            if (comptime isEnumStr(T)) {
+                return print(Str, v.toStr(), names, w);
+            }
             if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -2597,6 +2744,8 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                 }
                 try w.writeByte(']');
                 return;
+            } else if (comptime isEnumStr(T)) {
+                return printJson(Str, v.toStr(), names, w);
             } else if (comptime isBitSet(T)) {
                 const dom = T.domain();
                 try w.writeByte('[');
@@ -2997,7 +3146,7 @@ pub const Visited = struct {
 
     pub fn initOpts(n: usize, keep_parents: bool) !Visited {
         const pa = std.heap.page_allocator;
-        const want_per = @max(@as(usize, 2048), (n + num_shards - 1) / num_shards);
+        const want_per = @max(@as(usize, 256), (n + num_shards - 1) / num_shards);
         const per = std.math.ceilPowerOfTwoAssert(usize, want_per);
         var v = Visited{ .keep_parents = keep_parents };
         errdefer v.deinit();
@@ -5781,7 +5930,7 @@ test "Visited sharded growth preserves entries, parents, and keyed fixLevel" {
         try std.testing.expect(v.shards[0].capacity() >= 8192);
         try std.testing.expect(v.shards[42].capacity() >= 8192);
         // Untouched shards must NOT have grown!
-        try std.testing.expectEqual(@as(usize, 2048), v.shards[1].capacity());
+        try std.testing.expectEqual(@as(usize, 1024), v.shards[1].capacity());
         // Duplicate check after multiple shard resizes
         i = 1;
         while (i <= n) : (i += 1) {
@@ -5876,4 +6025,69 @@ test "DomFn SIMD allCmp and anyCmp" {
     const fs2 = fs.setAt(3, s2);
     try std.testing.expect(!fs2.allCmp(.eq, s1));
     try std.testing.expect(fs2.anyCmp(.eq, s2));
+}
+
+test "compact BitSet widths, EnumStr, and packVal/unpackVal" {
+    const d4_arr = [_]i64{ 1, 2, 3, 4 };
+    const d4: []const i64 = &d4_arr;
+    const BS4 = BitSet(i64, &d4, 4);
+    try std.testing.expectEqual(@as(usize, 1), @sizeOf(BS4));
+    try std.testing.expectEqual(u8, BS4.Bits);
+    const BS14 = BitSet(i64, &d4, 14);
+    try std.testing.expectEqual(@as(usize, 2), @sizeOf(BS14));
+    try std.testing.expectEqual(u16, BS14.Bits);
+    const BS20 = BitSet(i64, &d4, 20);
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(BS20));
+    try std.testing.expectEqual(u32, BS20.Bits);
+    const BS40 = BitSet(i64, &d4, 40);
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(BS40));
+    try std.testing.expectEqual(u64, BS40.Bits);
+
+    var bs = BS4.empty();
+    bs = try bs.addChecked(2);
+    bs = try bs.addChecked(4);
+    try std.testing.expectEqual(@as(i64, 2), bs.card());
+    try std.testing.expect(bs.has(2) and bs.has(4) and !bs.has(1));
+    try std.testing.expectError(error.BitSetOverflow, bs.addChecked(99));
+
+    // EnumStr 1-byte packing + overflow check + round-trip encoding
+    const sdom_arr = [_]Str{ @enumFromInt(10), @enumFromInt(20), @enumFromInt(30) };
+    const sdom: []const Str = &sdom_arr;
+    const ES = EnumStr(&sdom, false);
+    try std.testing.expectEqual(@as(usize, 1), @sizeOf(ES));
+    const e1 = try packVal(ES, @as(Str, @enumFromInt(20)));
+    try std.testing.expectEqual(@as(Str, @enumFromInt(20)), unpackVal(Str, e1));
+    try std.testing.expectError(error.BitSetOverflow, packVal(ES, @as(Str, @enumFromInt(99))));
+
+    // Narrow int packVal/unpackVal + overflow check + varint encode/decode
+    try std.testing.expectEqual(@as(u8, 200), try packVal(u8, @as(i64, 200)));
+    try std.testing.expectError(error.BitSetOverflow, packVal(u8, @as(i64, 256)));
+    try std.testing.expectError(error.BitSetOverflow, packVal(u8, @as(i64, -1)));
+    try std.testing.expectEqual(@as(i8, -5), try packVal(i8, @as(i64, -5)));
+    try std.testing.expectError(error.BitSetOverflow, packVal(i8, @as(i64, 128)));
+
+    // Fixed-mask variant record pack/unpack
+    const WideV = struct { @"$has": u8, a: i64, b: Str, c: i64 };
+    const PackV = struct {
+        a: i8,
+        b: ES,
+        pub const fixed_has_mask: u64 = 0b011;
+    };
+    try std.testing.expectEqual(@as(usize, 2), @sizeOf(PackV));
+    const wv = WideV{ .@"$has" = 0b011, .a = -7, .b = @enumFromInt(30), .c = 0 };
+    const pv = try packVal(PackV, wv);
+    const uv = unpackVal(WideV, pv);
+    try std.testing.expect(eql(WideV, wv, uv));
+    try std.testing.expectError(error.BitSetOverflow, packVal(PackV, WideV{ .@"$has" = 0b111, .a = 0, .b = @enumFromInt(10), .c = 1 }));
+
+    // Compact state encode/decode round-trip with narrow int, BitSet, EnumStr
+    const S = struct { x: i8, y: u16, s: BS4, e: ES };
+    const orig = S{ .x = -42, .y = 500, .s = bs, .e = e1 };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    try buf.ensureTotalCapacity(std.testing.allocator, stateLen(S, orig));
+    writeState(S, &buf, orig);
+    var rd = Reader{ .b = buf.items };
+    const dec = try rd.readState(S, std.testing.allocator);
+    try std.testing.expect(eql(S, orig, dec));
 }

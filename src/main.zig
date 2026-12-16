@@ -30,8 +30,8 @@ const Prep = prep.Prep;
 const usage =
     \\Usage:
     \\  tlz [check] [options] SPEC
-    \\  tlz eval [-config FILE] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
-    \\  tlz conform -trace FILE [options] SPEC
+    \\  tlz eval [-config FILE] [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
+    \\  tlz conform -trace FILE|- [options] SPEC
     \\  tlz inspect [-config FILE] [-I DIR] [-json] SPEC
     \\  tlz lint [-config FILE] [-I DIR] [-json] SPEC
     \\  tlz cache [path | size | list | clean] [-json]
@@ -82,7 +82,7 @@ const usage =
 
 const conform_usage =
     \\Usage:
-    \\  tlz conform -trace FILE [options] SPEC
+    \\  tlz conform -trace FILE|- [options] SPEC
     \\
     \\Check that a recorded run (JSON Lines) is a behaviour of SPEC.
     \\
@@ -108,7 +108,7 @@ const conform_usage =
 
 const eval_usage =
     \\Usage:
-    \\  tlz eval [-config FILE] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
+    \\  tlz eval [-config FILE] [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\
     \\Evaluate a TLA+ expression using SPEC's definitions and its cfg's constants.
     \\
@@ -432,6 +432,34 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     defer arena.deinit();
     const a = arena.allocator();
 
+    const cache_dir = try cache.cacheDir(a, io, init.environ_map);
+    var fast_key: ?[32]u8 = null;
+    if (o.spec) |sp| {
+        if (cache.lookupFastCache(a, io, cache_dir, sp, o.cfg_path, o.no_deadlock, o.auto_symmetry, o.search_paths, &fast_key)) |hit| {
+            note(o, "path=compiled (fast-cached)", .{});
+            const sim_seed = o.seed orelse blk: {
+                var sb: [8]u8 = undefined;
+                io.random(&sb);
+                break :blk std.mem.readInt(u64, &sb, .little) >> 11;
+            };
+            const rc = try cache.runBinary(a, io, .{
+                .workers = o.workers,
+                .json = o.json,
+                .progress = o.progress,
+                .fast = o.fast,
+                .trace_diff = o.trace_diff,
+                .simulate = o.simulate,
+                .sim_num = o.sim_num,
+                .sim_depth = o.sim_depth,
+                .sim_seed = sim_seed,
+                .max_states = o.max_states,
+                .max_depth = o.max_depth,
+                .deadline_ns = o.deadline_ns,
+            }, hit.bin, hit.consts, hit.spath, hit.src_files);
+            if (rc != 97) return rc;
+        }
+    }
+
     const epr = try a.create(Prep);
     const pc = try prep.prepare(a, io, o.toPrep(), rep, epr);
     if (pc != 0) return pc;
@@ -449,7 +477,6 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     }
     const e = em.?;
 
-    const cache_dir = try cache.cacheDir(a, io, init.environ_map);
     const hh = cache.cacheKey(e.code);
     const hash: []const u8 = &hh;
     const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, hash });
@@ -461,12 +488,6 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     if (cache.exists(io, cached_bin)) {
         bin = cached_bin;
     } else {
-        if (!cache.haveZig(io)) {
-            if (o.mode == .compiled) return rep.fail("semantic", 150, "zig was not found in PATH; cannot build the compiled checker", .{});
-            std.debug.print("tlz: zig not found in PATH: using the interpreter only\n", .{});
-            if (o.simulate) return runSim(a, io, o, epr);
-            return runInterp(a, io, o, epr, null, null, null, null);
-        }
         var build_s: f64 = 0;
         if (o.mode == .auto and !o.simulate) {
             var arena2 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -480,6 +501,12 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             const budget = o.budget orelse 2.0;
             const code = try runInterp(a2, io, o, ipr, budget, &over, &budget_stats, "path=interp");
             if (!over) return code;
+        }
+        if (!cache.haveZig(io)) {
+            if (o.mode == .compiled) return rep.fail("semantic", 150, "zig was not found in PATH; cannot build the compiled checker", .{});
+            std.debug.print("tlz: zig not found in PATH: using the interpreter only\n", .{});
+            if (o.simulate) return runSim(a, io, o, epr);
+            return runInterp(a, io, o, epr, null, null, null, null);
         }
         const t0 = std.Io.Timestamp.now(io, .awake);
         cwd.createDirPath(io, cache_dir) catch {};
@@ -511,6 +538,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     defer cwd.deleteTree(io, wd) catch {};
     const cpath = try std.fmt.allocPrint(a, "{s}/consts.bin", .{wd});
     cwd.writeFile(io, .{ .sub_path = cpath, .data = e.blob }) catch return rep.fail("semantic", 255, "cannot write {s}", .{cpath});
+    if (fast_key) |fk| cache.saveFastCache(a, io, cache_dir, fk, hash, e.blob, epr.p.src_files);
     note(o, "{s}", .{how});
     const sim_seed = o.seed orelse blk: {
         var sb: [8]u8 = undefined;

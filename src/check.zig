@@ -1139,7 +1139,7 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
 fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     var res = Result{};
     const t_start = nowNs(opts.io);
-    var visited = try Visited.init(1 << 19);
+    var visited = try Visited.init(1 << 16);
     const nvars = p.m.variables.len;
     const pa = std.heap.page_allocator;
 
@@ -1193,15 +1193,14 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         res.generated += w.generated;
         w.generated = 0;
     }
-    if (opts.threads > 1) try visited.keyed();
-
     var frontier: std.ArrayList([]const u8) = .empty;
     var prev_bufs: std.ArrayList(std.ArrayList(u8)) = .empty;
     sh.lists = try pa.alloc([]const rt.KeyedState, opts.threads);
     defer E.deinitThreadScratch();
     defer sh.next.deinit(pa);
     for (workers, 0..) |*w, i| w.part = i;
-    // Spawn persistent worker threads (1..threads-1); main thread is worker 0.
+    // Lazily spawn persistent worker threads only once a level is wide enough
+    // (>= 256 states) to amortize thread creation and keyed fresh bitmaps.
     const pool: []std.Thread = if (opts.threads > 1) try pa.alloc(std.Thread, opts.threads - 1) else &.{};
     defer if (opts.threads > 1) pa.free(pool);
     errdefer {
@@ -1214,8 +1213,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         pa.free(sh.gen_at);
         for (workers) |*w| w.deinit();
     }
-    for (pool, workers[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.poolLoop, .{w});
-    var pool_live = pool.len > 0;
+    var pool_live = false;
     defer if (pool_live) {
         pool_live = false;
         sh.pool_stop.store(true, .release);
@@ -1289,7 +1287,12 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         sh.cursor.store(0, .monotonic);
         sh.fail_key.store(Key.none, .monotonic);
         sh.next_len.store(0, .monotonic);
-        sh.keyed = opts.threads > 1;
+        if (!pool_live and opts.threads > 1 and frontier.items.len >= 256) {
+            try visited.keyed();
+            for (pool, workers[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, Worker.poolLoop, .{w});
+            pool_live = true;
+        }
+        sh.keyed = pool_live;
         if (sh.keyed) {
             pa.free(sh.level_fps);
             pa.free(sh.gen_at);
@@ -1299,7 +1302,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             @memset(sh.gen_at, 0);
         }
         for (workers) |*w| w.expanded = 0;
-        if (opts.threads == 1) {
+        if (!pool_live) {
             workers[0].run();
         } else {
             sh.level_barrier.wait(opts.io, opts.threads);

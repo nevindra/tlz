@@ -6,9 +6,10 @@ JSON it prints, and the exit codes. The README covers the rest.
 ## The loop
 
 ```sh
-tlz -json -timeout 120 Spec.tla          # check; read the last line of stdout
-tlz eval -json Spec.tla 'Inv' -state '…' # ask why: evaluate in a state from the trace
-tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
+tlz lint -json Spec.tla                         # static check before searching
+tlz -json -timeout 120 Spec.tla                 # check; read the last line of stdout
+tlz eval -json Spec.tla 'Inv' -state '…'        # ask why: evaluate in a state from the trace
+tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard conjuncts
 # fix the spec (or the code), check again
 ```
 
@@ -16,15 +17,16 @@ tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
 
 | task | recommended CLI | notes |
 |---|---|---|
-| Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; instant feedback |
-| Default safety check (unknown size) | `tlz -json -timeout 120 Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with batched `@prefetch`, 256-shard compact quotiented visited table, delta invariants, and branchless BitSet/SIMD lowering |
-| Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips the 2 s interpreter warm-up and runs the cached native binary immediately |
+| Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; ~1 ms / ~12 MB on tiny specs |
+| Default safety check (unknown size) | `tlz -json -timeout 120 Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with auto-packed compact `State` structs, 256-shard 64-byte quotiented visited table, batched `@prefetch`, delta invariants, and branchless BitSet/SIMD lowering |
+| Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips 2 s interpreter warm-up and hits the warm front-end cache (~2–6 ms startup) |
 | Safety check with symmetric model-value `CONSTANTS` | `tlz -json -auto-symmetry -timeout 120 Spec.tla` | Soundly reduces state space & RAM by 10×–40,000× (automatically skipped if `PROPERTIES` or non-scalar `CHOOSE` is present) |
 | Need exact 1-worker counterexample tie-breaking | `tlz -json -deterministic -timeout 120 Spec.tla` | Keyed multi-worker BFS matches 1-worker violation order identically |
 | Huge / unbounded spec (bug hunting) | `tlz -json -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets; check `mode` and `propertiesNotChecked` |
 | Inspect structure before editing | `tlz inspect -json Spec.tla` | Lists constants, variables, definitions, and cfg directives without searching |
 | Catch common spec bugs before checking | `tlz lint -json Spec.tla` | Static check for unprimed updates (`x = x + 1`), missing assignments, unused declarations, and shadowed names |
 | Debug why an action is disabled | `tlz eval -json --why-not Spec.tla 'Act' -state '…'` | Lists exact failing guard conjuncts with file, line, expression, and value |
+| Human-readable counterexample diffs / diagrams | `tlz -trace-diff Spec.tla` / `tlz -dumpTrace mermaid out.mmd Spec.tla` | `-trace-diff` shows only changed fields/entries; `-dumpTrace` exports `itf`, `dot`, or `mermaid` (interpreter) |
 
 1. **Always bound the run.** A spec with an unbounded variable (a counter, a growing queue) never
    finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
@@ -46,10 +48,10 @@ tlz eval -json Spec.tla 'Next' -state '…'# what can happen next from there
 
 ## Results (`schema` 2)
 
-Every result of a check, simulation, `tlz eval`, `tlz conform`, `tlz inspect`, or `tlz cache` has
+Every result of a check, simulation, `tlz eval`, `tlz conform`, `tlz inspect`, `tlz lint`, or `tlz cache` has
 `status`, `version` and `schema` (2). Results of a search also have `generated`,
 `distinct`, `queue` and `depth`, the `path` taken (`interp` or `compiled`), and `elapsed` in
-seconds.
+seconds (plus `singleWorkerReason` when `RandomElement` forces 1 worker for determinism).
 
 | status | exit | meaning | extra fields |
 |---|---:|---|---|
@@ -163,6 +165,7 @@ claude mcp add tlz -- tlz mcp
   other constants (e.g. a distinguished `Leader`) or non-scalar `CHOOSE`, and is disabled when
   `PROPERTIES` are checked. Expect `distinct` to be the number of symmetry orbits rather than raw
   states.
+- `-coverage` and `-dumpTrace` run in the interpreter and cannot be combined with `-compiled`.
 - `-maxstates` is checked between chunks of states, so the count can go a little past N.
 - An `error` trace ends at the state that was being expanded. The failing expression was
   evaluated on that state or on one of its successors.
