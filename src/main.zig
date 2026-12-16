@@ -55,6 +55,7 @@ const usage =
     \\  -interp                  interpreter only (do not compile)
     \\  -compiled                compiled only (build or use cache)
     \\  -fast                    non-deterministic parallel BFS (faster on many cores)
+    \\  -auto-symmetry           auto-detect symmetric model-value CONSTANT sets (safety)
     \\  -budget SECS             interpreter time before compiling (default: 2)
     \\  -v                       show the path taken (interp / compiled)
     \\  --parse SPEC...          parse only
@@ -130,6 +131,7 @@ const Opts = struct {
     no_deadlock: bool = false,
     mode: Mode = .auto,
     fast: bool = false,
+    auto_symmetry: bool = false,
     verbose: bool = false,
     coverage: bool = false,
     conform: bool = false,
@@ -168,6 +170,7 @@ const Opts = struct {
             .eval_expr = o.eval_expr,
             .eval_state = o.eval_state,
             .search_paths = o.search_paths,
+            .auto_symmetry = o.auto_symmetry,
         };
     }
 };
@@ -409,6 +412,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const pc = try prep.prepare(a, io, o.toPrep(), rep, epr);
     if (pc != 0) return pc;
     defer epr.deinit();
+    if (epr.auto_sym_orbits > 0) note(o, "auto-symmetry: {d} orbit(s)", .{epr.auto_sym_orbits});
     if (epr.p.init.data == .boolean and !epr.p.init.data.boolean) return runInterp(a, io, o, epr, null, null, null, null);
 
     var why: []const u8 = "";
@@ -510,7 +514,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -757,6 +761,8 @@ fn realMain(init: std.process.Init) !u8 {
             o.mode = .compiled;
         } else if (eq(u8, name, "fast")) {
             o.fast = true;
+        } else if (eq(u8, name, "auto-symmetry")) {
+            o.auto_symmetry = true;
         } else if (eq(u8, name, "v") or eq(u8, name, "verbose")) {
             o.verbose = true;
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
@@ -919,6 +925,7 @@ fn realMain(init: std.process.Init) !u8 {
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
         defer pr.deinit();
+        if (pr.auto_sym_orbits > 0) note(&o, "auto-symmetry: {d} orbit(s)", .{pr.auto_sym_orbits});
         return runInterp(a, io, &o, pr, o.budget, null, null, null);
     }
     return hybrid(init, &o);

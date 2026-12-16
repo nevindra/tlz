@@ -32,6 +32,7 @@ pub const Opts = struct {
     eval_expr: ?[]const u8 = null,
     eval_state: ?[]const u8 = null,
     search_paths: []const []const u8 = &.{},
+    auto_symmetry: bool = false,
 };
 
 /// Everything the interpreter and the compiler need, built from a spec and its cfg.
@@ -44,6 +45,7 @@ pub const Prep = struct {
     prop_nodes: []*ast.Node,
     live: L.Live,
     check_deadlock: bool,
+    auto_sym_orbits: usize = 0,
     /// tlz eval: the first line of the appended definitions (0: none)
     line_base: u32 = 0,
 
@@ -614,7 +616,199 @@ pub fn prepareBuffers(
         if (lc.bitsUsed() > 64) return rep.fail("unsupported", 151, "{s}: the properties use more than 64 fairness conditions and actions", .{cpath});
         pr.live = try lc.finish();
     }
+    if (o.auto_symmetry and p.sym.isEmpty() and prop_nodes.len == 0) {
+        const auto_grp = try detectAutoSymmetry(a, p);
+        if (!auto_grp.isEmpty()) {
+            p.sym = auto_grp;
+            pr.auto_sym_orbits = auto_grp.orbits.len;
+        }
+    }
     return 0;
+}
+
+fn isModelFreeChooseSet(n: *const ast.Node) bool {
+    switch (n.data) {
+        .boolean_set => return true,
+        .ident => |id| return id.ref == .builtin and (id.ref.builtin == .nat or id.ref.builtin == .int),
+        .binop => |b| return b.op == .dotdot,
+        else => {},
+    }
+    if (n.kval) |kp| {
+        const v = @as(*const V.Value, @ptrCast(@alignCast(kp))).*;
+        if (v == .set) {
+            for (v.set) |e| if (e != .int and e != .boolean) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn astIsSymmetrySafe(n: *const ast.Node, visited: *std.AutoHashMapUnmanaged(*const ast.Def, void), a: std.mem.Allocator) error{OutOfMemory}!bool {
+    switch (n.data) {
+        .ident => |id| switch (id.ref) {
+            .builtin => |b| switch (b) {
+                .sort_seq, .to_string, .tlc_get, .tlc_set, .print, .print_t, .random_element, .permutations => return false,
+                else => return true,
+            },
+            .op => |d| {
+                if (visited.contains(d)) return true;
+                try visited.put(a, d, {});
+                if (d.fn_binds) |bs| for (bs) |b| if (!try astIsSymmetrySafe(b.set, visited, a)) return false;
+                return astIsSymmetrySafe(d.body, visited, a);
+            },
+            else => return true,
+        },
+        .app => |ap| {
+            switch (ap.ref) {
+                .builtin => |b| switch (b) {
+                    .sort_seq, .to_string, .tlc_get, .tlc_set, .print, .print_t, .random_element, .permutations => return false,
+                    else => {},
+                },
+                .op => |d| {
+                    if (!visited.contains(d)) {
+                        try visited.put(a, d, {});
+                        if (d.fn_binds) |bs| for (bs) |b| if (!try astIsSymmetrySafe(b.set, visited, a)) return false;
+                        if (!try astIsSymmetrySafe(d.body, visited, a)) return false;
+                    }
+                },
+                else => {},
+            }
+            for (ap.args) |arg| if (!try astIsSymmetrySafe(arg, visited, a)) return false;
+            return true;
+        },
+        .choose => |ch| {
+            if (!isModelFreeChooseSet(ch.set)) return false;
+            if (!try astIsSymmetrySafe(ch.set, visited, a)) return false;
+            return astIsSymmetrySafe(ch.body, visited, a);
+        },
+        .prime => |e| return astIsSymmetrySafe(e, visited, a),
+        .unop => |u| return astIsSymmetrySafe(u.e, visited, a),
+        .binop => |b| return (try astIsSymmetrySafe(b.l, visited, a)) and try astIsSymmetrySafe(b.r, visited, a),
+        .conj, .disj, .set_enum, .product, .tuple => |xs| {
+            for (xs) |x| if (!try astIsSymmetrySafe(x, visited, a)) return false;
+            return true;
+        },
+        .if_ => |x| return (try astIsSymmetrySafe(x.c, visited, a)) and (try astIsSymmetrySafe(x.t, visited, a)) and try astIsSymmetrySafe(x.e, visited, a),
+        .case_ => |x| {
+            for (x.arms) |arm| if (!(try astIsSymmetrySafe(arm.cond, visited, a)) or !try astIsSymmetrySafe(arm.val, visited, a)) return false;
+            if (x.other) |o| return astIsSymmetrySafe(o, visited, a);
+            return true;
+        },
+        .let => |l| {
+            for (l.defs) |d| {
+                if (d.fn_binds) |bs| for (bs) |b| if (!try astIsSymmetrySafe(b.set, visited, a)) return false;
+                if (!try astIsSymmetrySafe(d.body, visited, a)) return false;
+            }
+            return astIsSymmetrySafe(l.body, visited, a);
+        },
+        .exists, .forall => |q| {
+            for (q.binds) |b| if (!try astIsSymmetrySafe(b.set, visited, a)) return false;
+            return astIsSymmetrySafe(q.body, visited, a);
+        },
+        .set_filter => |x| return (try astIsSymmetrySafe(x.set, visited, a)) and try astIsSymmetrySafe(x.pred, visited, a),
+        .set_map => |x| {
+            for (x.binds) |b| if (!try astIsSymmetrySafe(b.set, visited, a)) return false;
+            return astIsSymmetrySafe(x.e, visited, a);
+        },
+        .record, .record_set => |fs| {
+            for (fs) |f| if (!try astIsSymmetrySafe(f.e, visited, a)) return false;
+            return true;
+        },
+        .func => |f| {
+            for (f.binds) |b| if (!try astIsSymmetrySafe(b.set, visited, a)) return false;
+            return astIsSymmetrySafe(f.body, visited, a);
+        },
+        .func_set => |fs| return (try astIsSymmetrySafe(fs.dom, visited, a)) and try astIsSymmetrySafe(fs.rng, visited, a),
+        .apply => |ap| {
+            if (!try astIsSymmetrySafe(ap.f, visited, a)) return false;
+            for (ap.args) |arg| if (!try astIsSymmetrySafe(arg, visited, a)) return false;
+            return true;
+        },
+        .dot => |d| return astIsSymmetrySafe(d.e, visited, a),
+        .except => |ex| {
+            if (!try astIsSymmetrySafe(ex.f, visited, a)) return false;
+            for (ex.updates) |u| {
+                for (u.path) |pe| if (pe == .index) for (pe.index) |ix| if (!try astIsSymmetrySafe(ix, visited, a)) return false;
+                if (!try astIsSymmetrySafe(u.val, visited, a)) return false;
+            }
+            return true;
+        },
+        .action_sq, .action_angle => |as| return (try astIsSymmetrySafe(as.a, visited, a)) and try astIsSymmetrySafe(as.sub, visited, a),
+        .fairness => |f| return (try astIsSymmetrySafe(f.sub, visited, a)) and try astIsSymmetrySafe(f.a, visited, a),
+        .lambda => |d| return astIsSymmetrySafe(d.body, visited, a),
+        .num, .str, .boolean, .boolean_set, .at => return true,
+    }
+}
+
+/// Soundly detects product-of-symmetric-groups orbits from model-value CONSTANT
+/// sets whose elements are never distinguished by other constants or by
+/// symmetry-breaking AST constructs (CHOOSE on non-scalar sets, SortSeq, etc.).
+pub fn detectAutoSymmetry(a: std.mem.Allocator, p: *const E.Program) error{OutOfMemory}!Sym.Group {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+
+    var visited: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+    if (!try astIsSymmetrySafe(p.init, &visited, sa)) return .{};
+    if (!try astIsSymmetrySafe(p.next, &visited, sa)) return .{};
+    for (p.invariants) |n| if (!try astIsSymmetrySafe(n, &visited, sa)) return .{};
+    for (p.constraints) |n| if (!try astIsSymmetrySafe(n, &visited, sa)) return .{};
+    for (p.action_constraints) |n| if (!try astIsSymmetrySafe(n, &visited, sa)) return .{};
+    if (p.view) |vn| if (!try astIsSymmetrySafe(vn, &visited, sa)) return .{};
+
+    var valid_orbits: std.ArrayList([]const u32) = .empty;
+    for (p.consts, 0..) |cv, ci| {
+        if (cv != .set or cv.set.len < 2) continue;
+        var all_model = true;
+        var max_id: u32 = 0;
+        for (cv.set) |e| {
+            if (e != .model) {
+                all_model = false;
+                break;
+            }
+            max_id = @max(max_id, e.model);
+        }
+        if (!all_model) continue;
+
+        const orb = try sa.alloc(u32, cv.set.len);
+        for (cv.set, orb) |e, *slot| slot.* = e.model;
+        std.mem.sort(u32, orb, {}, std.sort.asc(u32));
+        var w: usize = 0;
+        for (orb) |x| {
+            if (w == 0 or orb[w - 1] != x) {
+                orb[w] = x;
+                w += 1;
+            }
+        }
+        if (w < 2) continue;
+        const uniq = orb[0..w];
+
+        // S_k is generated by star transpositions (uniq[0], uniq[r]) for r = 1..k-1.
+        // Every other constant must be invariant under all generators.
+        const map = try sa.alloc(u32, @as(usize, max_id) + 1);
+        for (map, 0..) |*slot, k| slot.* = @intCast(k);
+        var invariant = true;
+        for (1..uniq.len) |r| {
+            const x0 = uniq[0];
+            const xr = uniq[r];
+            map[x0] = xr;
+            map[xr] = x0;
+            for (p.consts, 0..) |other, cj| {
+                if (cj == ci) continue;
+                const mapped = try Sym.permute(sa, other, map);
+                if (!V.eql(mapped, other)) {
+                    invariant = false;
+                    break;
+                }
+            }
+            map[x0] = x0;
+            map[xr] = xr;
+            if (!invariant) break;
+        }
+        if (invariant) try valid_orbits.append(sa, uniq);
+    }
+    if (valid_orbits.items.len == 0) return .{};
+    return Sym.fromOrbitSets(a, valid_orbits.items);
 }
 
 /// Symbolically extracts orbits from `Permutations(S)` and unions

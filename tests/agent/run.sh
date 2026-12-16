@@ -150,5 +150,44 @@ assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_eval"
 assert ms[3]["result"]["structuredContent"]["status"] == "invariant" and not ms[3]["result"]["isError"]
 assert ms[4]["result"]["isError"]'; then ok "mcp"; else bad "mcp: $(printf '%s' "$out" | head -c 300)"; fi
 
+# --- -auto-symmetry soundness (positive, distinguished leader, partial orbit, unsafe CHOOSE)
+ASDIR=$(mktemp -d)
+trap 'rm -rf "$ASDIR"' EXIT
+cat > "$ASDIR/Sym.tla" <<'EOF'
+---- MODULE Sym ----
+EXTENDS FiniteSets
+CONSTANT Nodes
+VARIABLE s
+Init == s = {}
+Next == \E n \in Nodes : n \notin s /\ s' = s \cup {n}
+Inv == Cardinality(s) < 3
+====
+EOF
+printf 'CONSTANT Nodes = {n1, n2, n3, n4}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/Sym.cfg"
+jcheck "auto-symmetry: symmetric spec finds violation (interp)" 'r["status"] == "invariant" and r["distinct"] == 3 and len(r["trace"]) == 4 and code == 12' "$T" -json -interp -auto-symmetry "$ASDIR/Sym.tla"
+jcheck "auto-symmetry: symmetric spec finds violation (compiled)" 'r["status"] == "invariant" and r["distinct"] == 3 and len(r["trace"]) == 4 and r["path"] == "compiled" and code == 12' "$T" -json -compiled -auto-symmetry "$ASDIR/Sym.tla"
+
+cat > "$ASDIR/Partial.tla" <<'EOF'
+---- MODULE Partial ----
+CONSTANT Nodes, Leader, Followers
+VARIABLE s
+Init == s = {}
+Next == \E n \in Nodes : n \notin s /\ s' = s \cup {n}
+====
+EOF
+printf 'CONSTANT Nodes = {n1, n2, n3, n4}\nCONSTANT Leader = n1\nCONSTANT Followers = {n2, n3, n4}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/Partial.cfg"
+jcheck "auto-symmetry: rejects Nodes with Leader, keeps Followers orbit" 'r["status"] == "ok" and r["distinct"] == 8 and code == 0' "$T" -json -interp -auto-symmetry "$ASDIR/Partial.tla"
+
+cat > "$ASDIR/Choose.tla" <<'EOF'
+---- MODULE Choose ----
+CONSTANT Nodes
+VARIABLE s
+Init == s = {}
+Next == (\E n \in Nodes : n \notin s /\ s' = s \cup {n}) \/ (s /= {} /\ s' = s \ {CHOOSE x \in s : TRUE})
+====
+EOF
+printf 'CONSTANT Nodes = {n1, n2, n3}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/Choose.cfg"
+jcheck "auto-symmetry: soundly rejects unsafe CHOOSE on model values" 'r["status"] == "ok" and r["distinct"] == 8 and code == 0' "$T" -json -interp -auto-symmetry "$ASDIR/Choose.tla"
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail
