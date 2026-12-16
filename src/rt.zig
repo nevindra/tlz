@@ -676,6 +676,75 @@ pub fn append(comptime T: type, a: std.mem.Allocator, s: []const T, x: T) ![]con
     return out;
 }
 
+/// a :> b — singleton function mapping k to v.
+pub fn fnSingle(comptime K: type, comptime V: type, a: std.mem.Allocator, k: K, v: V) !Fn(K, V) {
+    const ks = try a.alloc(K, 1);
+    const vs = try a.alloc(V, 1);
+    ks[0] = k;
+    vs[0] = v;
+    return .{ .keys = ks, .vals = vs };
+}
+
+/// Sequence as a function on 1..len (for @@ on sequences).
+pub fn seqFn(comptime V: type, a: std.mem.Allocator, s: []const V) !Fn(i64, V) {
+    const ks = try a.alloc(i64, s.len);
+    for (ks, 1..) |*k, i| k.* = @intCast(i);
+    return .{ .keys = ks, .vals = s };
+}
+
+/// f @@ g — left-biased function merge (TLC semantics: f wins on duplicate keys).
+pub fn fnMerge(comptime K: type, comptime V: type, a: std.mem.Allocator, f: Fn(K, V), g: Fn(K, V)) !Fn(K, V) {
+    if (f.keys.len == 0) return g;
+    if (g.keys.len == 0) return f;
+    const ks = try a.alloc(K, f.keys.len + g.keys.len);
+    const vs = try a.alloc(V, f.keys.len + g.keys.len);
+    var i: usize = 0;
+    var j: usize = 0;
+    var k: usize = 0;
+    while (i < f.keys.len and j < g.keys.len) : (k += 1) switch (cmp(K, f.keys[i], g.keys[j])) {
+        .lt => {
+            ks[k] = f.keys[i];
+            vs[k] = f.vals[i];
+            i += 1;
+        },
+        .gt => {
+            ks[k] = g.keys[j];
+            vs[k] = g.vals[j];
+            j += 1;
+        },
+        .eq => {
+            ks[k] = f.keys[i];
+            vs[k] = f.vals[i];
+            i += 1;
+            j += 1;
+        },
+    };
+    while (i < f.keys.len) : (i += 1) {
+        ks[k] = f.keys[i];
+        vs[k] = f.vals[i];
+        k += 1;
+    }
+    while (j < g.keys.len) : (j += 1) {
+        ks[k] = g.keys[j];
+        vs[k] = g.vals[j];
+        k += 1;
+    }
+    return .{ .keys = ks[0..k], .vals = vs[0..k] };
+}
+
+/// Assert(ok, msg): returns TRUE if ok, else fails with TLC's Assert error message.
+pub fn assertCond(c: *Ctx, line: u32, comptime M: type, ok: bool, msg: M, names: []const []const u8) !bool {
+    if (ok) return true;
+    var aw: std.Io.Writer.Allocating = .init(c.a);
+    try aw.writer.writeAll("The first argument of Assert evaluated to FALSE; the second argument was: ");
+    if (M == Str and !isModel(msg)) {
+        try aw.writer.writeAll(names[strId(msg)]);
+    } else {
+        try print(M, msg, names, &aw.writer);
+    }
+    return c.fail(line, aw.written());
+}
+
 // ---------------------------------------------------------------- printing
 
 fn writeTlaStr(w: *std.Io.Writer, s: []const u8) !void {

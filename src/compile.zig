@@ -234,6 +234,8 @@ pub const Compiler = struct {
     /// the cfg's ACTION_CONSTRAINTs, compiled as predicates over (s, t)
     acands: std.ArrayList(Cand) = .empty,
     cur_cand: ?usize = null,
+    /// index of the recursive function currently being emitted (for memoized self-calls)
+    cur_recfn: ?usize = null,
     /// PROPERTIES of the cfg: their state predicates, the fairness actions and
     /// the subscript checks are compiled too (see genAll)
     live: ?*const L.Live = null,
@@ -1820,6 +1822,10 @@ pub const Compiler = struct {
             c.final = was_final;
             if (c.final) {
                 if (c.recfns.items[i].vt.* == .unknown) return c.fail(n.line, "cannot infer the result type of '{s}'", .{d.name});
+                const can_memo = caps.len == 0 and (k.ty.* == .int or k.ty.* == .boolean or k.ty.* == .str or k.ty.* == .model);
+                const saved_rec = c.cur_recfn;
+                if (can_memo) c.cur_recfn = i;
+                defer c.cur_recfn = saved_rec;
                 const dom_check = try c.inSet(.{ .code = "farg", .ty = k.ty }, bs[0].set, body_env0, null);
                 body = try c.expr(d.body, benv, null, c.recfns.items[i].vt);
                 var params: std.ArrayList(u8) = .empty;
@@ -1828,9 +1834,18 @@ pub const Compiler = struct {
                     try params.print(c.a, "p{d}: {s}, ", .{ j, try c.zt(t) });
                     try touches.print(c.a, "rt.touch(p{d}); ", .{j});
                 }
-                try c.fn_decls.print(c.a, "fn {s}(c: *rt.Ctx, s: *const State, {s}farg: {s}) anyerror!{s} {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(farg);\n    {s}\n    if (!{s}) return c.fail({d}, \"argument outside the function's domain\");\n    return {s};\n}}\n\n", .{
-                    c.recfns.items[i].name, params.items, try c.zt(k.ty), try c.zt(c.recfns.items[i].vt), touches.items, dom_check, d.line, body.code,
-                });
+                const kt_s = try c.zt(k.ty);
+                const vt_s = try c.zt(c.recfns.items[i].vt);
+                if (can_memo) {
+                    try c.fn_decls.print(c.a, "fn {s}_memo(c: *rt.Ctx, s: *const State, memo: *std.AutoHashMapUnmanaged({s}, {s}), farg: {s}) anyerror!{s} {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(farg);\n    if (memo.get(farg)) |hit| return hit;\n    if (!{s}) return c.fail({d}, \"argument outside the function's domain\");\n    const res = {s};\n    try memo.put(c.a, farg, res);\n    return res;\n}}\n\nfn {s}(c: *rt.Ctx, s: *const State, farg: {s}) anyerror!{s} {{\n    var memo: std.AutoHashMapUnmanaged({s}, {s}) = .empty;\n    return {s}_memo(c, s, &memo, farg);\n}}\n\n", .{
+                        c.recfns.items[i].name, kt_s, vt_s, kt_s, vt_s, dom_check,              d.line, body.code,
+                        c.recfns.items[i].name, kt_s, vt_s, kt_s, vt_s, c.recfns.items[i].name,
+                    });
+                } else {
+                    try c.fn_decls.print(c.a, "fn {s}(c: *rt.Ctx, s: *const State, {s}farg: {s}) anyerror!{s} {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(farg);\n    {s}\n    if (!{s}) return c.fail({d}, \"argument outside the function's domain\");\n    return {s};\n}}\n\n", .{
+                        c.recfns.items[i].name, params.items, kt_s, vt_s, touches.items, dom_check, d.line, body.code,
+                    });
+                }
             }
             break :blk i;
         };
@@ -1839,6 +1854,9 @@ pub const Compiler = struct {
         var args: std.ArrayList(u8) = .empty;
         for (ec.caps.items) |x| try args.print(c.a, "{s}, ", .{x.code});
         const sarg = if (c.in_setup or c.init_mode) "undefined" else "s";
+        if (c.cur_recfn != null and c.cur_recfn.? == idx) {
+            return .{ .code = try c.pr("(try {s}_memo(c, {s}, memo, {s}))", .{ r.name, sarg, k.code }), .ty = r.vt };
+        }
         return .{ .code = try c.pr("(try {s}(c, {s}, {s}{s}))", .{ r.name, sarg, args.items, k.code }), .ty = r.vt };
     }
 
@@ -2064,6 +2082,29 @@ pub const Compiler = struct {
                     .func => |ft| .{ .code = try c.pr("{s}.keys", .{f.code}), .ty = try c.mk(.{ .set = ft.k }) },
                     .seq => .{ .code = try c.pr("(try rt.range(c.a, 1, @intCast({s}.len)))", .{f.code}), .ty = try c.mk(.{ .set = t_int }) },
                     .tuple => |ts| .{ .code = try c.pr("(try rt.range(c.a, 1, {d}))", .{ts.len}), .ty = try c.mk(.{ .set = t_int }) },
+                    .rec => |fs| blk: {
+                        const ty = try c.mk(.{ .set = t_str });
+                        if (!c.final) break :blk .{ .code = "", .ty = ty };
+                        if (!isVariant(fs)) {
+                            var out: std.ArrayList(u8) = .empty;
+                            try out.appendSlice(c.a, "@as([]const rt.Str, &.{ ");
+                            for (fs, 0..) |fld, i| {
+                                if (i > 0) try out.appendSlice(c.a, ", ");
+                                try out.print(c.a, "@enumFromInt({d})", .{fld.id});
+                            }
+                            try out.appendSlice(c.a, " })");
+                            break :blk .{ .code = out.items, .ty = ty };
+                        }
+                        const lbl = try c.fresh("dom");
+                        const rv = try c.fresh("rv");
+                        var out: std.ArrayList(u8) = .empty;
+                        try out.print(c.a, "({s}: {{ const {s} = {s}; const _ks = try c.a.alloc(rt.Str, {d}); var _n: usize = 0; ", .{ lbl, rv, f.code, fs.len });
+                        for (fs, 0..) |fld, i| {
+                            try out.print(c.a, "if ({s}.@\"$has\" & (@as(i64, 1) << {d}) != 0) {{ _ks[_n] = @enumFromInt({d}); _n += 1; }} ", .{ rv, i, fld.id });
+                        }
+                        try out.print(c.a, "break :{s} @as([]const rt.Str, _ks[0.._n]); }})", .{lbl});
+                        break :blk .{ .code = out.items, .ty = ty };
+                    },
                     .unknown => c.unknownEx(n, "DOMAIN"),
                     else => c.fail(n.line, "DOMAIN of a {s}", .{try c.describe(f.ty)}),
                 };
@@ -2185,7 +2226,32 @@ pub const Compiler = struct {
             .mod => return .{ .code = try c.pr("(try rt.modPos(c, {d}, {s}, {s}))", .{ n.line, try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = t_int },
             .pow => return .{ .code = try c.pr("(std.math.powi(i64, {s}, {s}) catch return c.fail({d}, \"integer overflow in ^\"))", .{ try c.intEx(l, env, path), try c.intEx(r, env, path), n.line }), .ty = t_int },
             .leadsto => return c.fail(n.line, "~> in an expression", .{}),
-            .fn_single, .fn_merge => return c.fail(n.line, "the TLC operators :> and @@ are not supported by the compiler", .{}),
+            .fn_single => {
+                const ek: ?T = if (expect) |t| if (t.* == .func) t.func.k else null else null;
+                const ev: ?T = if (expect) |t| if (t.* == .func) t.func.v else null else null;
+                const kx = try c.expr(l, env, path, ek);
+                const vx = try c.expr(r, env, path, ev);
+                const ty = try c.mk(.{ .func = .{ .k = kx.ty, .v = vx.ty } });
+                if (!c.final) return .{ .code = "", .ty = ty };
+                return .{ .code = try c.pr("(try rt.fnSingle({s}, {s}, c.a, {s}, {s}))", .{ try c.zt(kx.ty), try c.zt(vx.ty), kx.code, vx.code }), .ty = ty };
+            },
+            .fn_merge => {
+                var a = try c.expr(l, env, path, expect);
+                var b = try c.expr(r, env, path, try c.joinOpt(n.line, a.ty, expect));
+                if (a.ty.* == .seq) {
+                    const ft = try c.mk(.{ .func = .{ .k = t_int, .v = a.ty.seq } });
+                    a = .{ .code = if (c.final) try c.pr("(try rt.seqFn({s}, c.a, {s}))", .{ try c.zt(a.ty.seq), a.code }) else "", .ty = ft };
+                }
+                if (b.ty.* == .seq) {
+                    const ft = try c.mk(.{ .func = .{ .k = t_int, .v = b.ty.seq } });
+                    b = .{ .code = if (c.final) try c.pr("(try rt.seqFn({s}, c.a, {s}))", .{ try c.zt(b.ty.seq), b.code }) else "", .ty = ft };
+                }
+                const ty = try c.join(n.line, a.ty, b.ty);
+                if (ty.* == .unknown) return c.unknownEx(n, "@@");
+                if (ty.* != .func) return c.fail(n.line, "@@ on {s}", .{try c.describe(ty)});
+                if (!c.final) return .{ .code = "", .ty = ty };
+                return .{ .code = try c.pr("(try rt.fnMerge({s}, {s}, c.a, {s}, {s}))", .{ try c.zt(ty.func.k), try c.zt(ty.func.v), a.code, b.code }), .ty = ty };
+            },
         }
     }
 
@@ -2396,7 +2462,13 @@ pub const Compiler = struct {
                 if (s.ty.* != .set and s.ty.* != .unknown) return c.fail(n.line, "IsFiniteSet of a {s}", .{try c.describe(s.ty)});
                 return .{ .code = "true", .ty = t_bool };
             },
-            .print, .print_t, .assert, .to_string, .tlc_get, .tlc_set, .random_element, .permutations, .sort_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .assert => {
+                const cond = try c.boolEx(args[0], env, path);
+                const msg = try c.expr(args[1], env, path, null);
+                if (!c.final) return .{ .code = "", .ty = t_bool };
+                return .{ .code = try c.pr("(try rt.assertCond(c, {d}, {s}, {s}, {s}, names))", .{ n.line, try c.zt(msg.ty), cond, msg.code }), .ty = t_bool };
+            },
+            .print, .print_t, .to_string, .tlc_get, .tlc_set, .random_element, .permutations, .sort_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
             .concat => {
                 const s1 = try c.seqArg(n, args[0], env, path, expect);
                 const s2 = try c.seqArg(n, args[1], env, path, try c.joinOpt(n.line, s1.ty, expect));
@@ -2785,12 +2857,36 @@ pub const Compiler = struct {
         };
         c.lab_on = false;
         const invs = try c.a.alloc([]const u8, c.cands.items.len);
+        // Check cfg invariants/constraints first (strict), then optional candidates.
         for (c.cands.items, invs, 0..) |cd, *code, i| {
-            if (cd.excluded) continue;
+            if (cd.excluded or !cd.in_cfg) continue;
             c.cur_cand = i;
             const e = try c.expr(cd.node, null, null, t_bool);
             if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(cd.node.line, "invariant {s} is not a Boolean", .{cd.name});
             code.* = e.code;
+        }
+        // Optional (non-cfg) candidates are compiled only after inference stabilizes
+        // so non-boolean helpers never cause O(K^2) restarts or hit the iter cap.
+        if (c.final) {
+            for (c.cands.items, invs, 0..) |*cd, *code, i| {
+                if (cd.excluded or cd.in_cfg) continue;
+                c.cur_cand = i;
+                const saved_restart = c.restart;
+                const e = c.expr(cd.node, null, null, t_bool) catch |err| {
+                    if (err == error.CompileFailed) {
+                        cd.excluded = true;
+                        c.restart = saved_restart;
+                        continue;
+                    }
+                    return err;
+                };
+                if (e.ty.* != .boolean or c.restart) {
+                    cd.excluded = true;
+                    c.restart = saved_restart;
+                    continue;
+                }
+                code.* = e.code;
+            }
         }
         c.cur_cand = null;
         // action constraints: x' is t.x, x is s.x
@@ -2939,6 +3035,9 @@ fn resetGen(c: *Compiler) void {
     c.depth = 0;
     c.inlining.clearRetainingCapacity();
     c.recops.clearRetainingCapacity();
+    c.recfns.clearRetainingCapacity();
+    c.fn_decls.clearRetainingCapacity();
+    c.cur_recfn = null;
     c.enabled_lbl = null;
     c.lab_on = false;
     c.in_fair = 0;
