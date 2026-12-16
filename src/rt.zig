@@ -383,7 +383,7 @@ pub fn DomFn(comptime K: type, comptime dom_ptr: *const []const K, comptime N: u
         inline fn cmpVec(self: @This(), comptime op: CmpOp, v: V) @Vector(N, bool) {
             const Raw = if (@typeInfo(V) == .@"enum") @typeInfo(V).@"enum".tag_type else V;
             const vec: @Vector(N, Raw) = @bitCast(self.vals);
-            const raw_v: Raw = if (@typeInfo(V) == .@"enum") @intFromEnum(v) else v;
+            const raw_v: Raw = if (@typeInfo(V) == .@"enum") @backingInt(v) else v;
             const spl: @Vector(N, Raw) = @splat(raw_v);
             return switch (op) {
                 .eq => vec == spl,
@@ -6016,8 +6016,8 @@ test "DomFn SIMD allCmp and anyCmp" {
     try std.testing.expect(fb.allCmp(.eq, true));
     try std.testing.expect(!fb.anyCmp(.eq, false));
     const FStr = DomFn(i64, &dom_sl, 4, Str);
-    const s1: Str = @enumFromInt(1);
-    const s2: Str = @enumFromInt(2);
+    const s1: Str = @fromBackingInt(@intCast(1));
+    const s2: Str = @fromBackingInt(@intCast(2));
     const fs: FStr = .{ .vals = .{ s1, s1, s1, s1 } };
     try std.testing.expect(fs.allCmp(.eq, s1));
     try std.testing.expect(fs.allCmp(.neq, s2));
@@ -6051,13 +6051,13 @@ test "compact BitSet widths, EnumStr, and packVal/unpackVal" {
     try std.testing.expectError(error.BitSetOverflow, bs.addChecked(99));
 
     // EnumStr 1-byte packing + overflow check + round-trip encoding
-    const sdom_arr = [_]Str{ @enumFromInt(10), @enumFromInt(20), @enumFromInt(30) };
+    const sdom_arr = [_]Str{ @fromBackingInt(@intCast(10)), @fromBackingInt(@intCast(20)), @fromBackingInt(@intCast(30)) };
     const sdom: []const Str = &sdom_arr;
     const ES = EnumStr(&sdom, false);
     try std.testing.expectEqual(@as(usize, 1), @sizeOf(ES));
-    const e1 = try packVal(ES, @as(Str, @enumFromInt(20)));
-    try std.testing.expectEqual(@as(Str, @enumFromInt(20)), unpackVal(Str, e1));
-    try std.testing.expectError(error.BitSetOverflow, packVal(ES, @as(Str, @enumFromInt(99))));
+    const e1 = try packVal(ES, @as(Str, @fromBackingInt(@intCast(20))));
+    try std.testing.expectEqual(@as(Str, @fromBackingInt(@intCast(20))), unpackVal(Str, e1));
+    try std.testing.expectError(error.BitSetOverflow, packVal(ES, @as(Str, @fromBackingInt(@intCast(99)))));
 
     // Narrow int packVal/unpackVal + overflow check + varint encode/decode
     try std.testing.expectEqual(@as(u8, 200), try packVal(u8, @as(i64, 200)));
@@ -6074,11 +6074,11 @@ test "compact BitSet widths, EnumStr, and packVal/unpackVal" {
         pub const fixed_has_mask: u64 = 0b011;
     };
     try std.testing.expectEqual(@as(usize, 2), @sizeOf(PackV));
-    const wv = WideV{ .@"$has" = 0b011, .a = -7, .b = @enumFromInt(30), .c = 0 };
+    const wv = WideV{ .@"$has" = 0b011, .a = -7, .b = @fromBackingInt(@intCast(30)), .c = 0 };
     const pv = try packVal(PackV, wv);
     const uv = unpackVal(WideV, pv);
     try std.testing.expect(eql(WideV, wv, uv));
-    try std.testing.expectError(error.BitSetOverflow, packVal(PackV, WideV{ .@"$has" = 0b111, .a = 0, .b = @enumFromInt(10), .c = 1 }));
+    try std.testing.expectError(error.BitSetOverflow, packVal(PackV, WideV{ .@"$has" = 0b111, .a = 0, .b = @fromBackingInt(@intCast(10)), .c = 1 }));
 
     // Compact state encode/decode round-trip with narrow int, BitSet, EnumStr
     const S = struct { x: i8, y: u16, s: BS4, e: ES };
