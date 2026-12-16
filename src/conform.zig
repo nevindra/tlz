@@ -333,10 +333,10 @@ fn keyMatches(names: []const []const u8, k: Value, s: []const u8) bool {
         },
         // another key (a tuple, say) is written as its TLA+ text, as tlz writes it
         else => blk: {
-            var buf: [256]u8 = undefined;
-            var fw = std.Io.Writer.fixed(&buf);
-            V.format(k, names, &fw) catch break :blk false;
-            break :blk std.mem.eql(u8, fw.buffered(), s);
+            var aw: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+            defer aw.deinit();
+            V.format(k, names, &aw.writer) catch break :blk false;
+            break :blk std.mem.eql(u8, aw.written(), s);
         },
     };
 }
@@ -350,11 +350,14 @@ fn isSeqFunc(f: *const V.Func) bool {
 /// with "..." can match several elements, so one that is placed may have to move.
 fn setMatches(names: []const []const u8, xs: []const Value, ys: []const J) bool {
     if (xs.len != ys.len) return false;
+    var stack_owner: [64]?usize = undefined;
+    var stack_seen: [64]bool = undefined;
+    const heap = xs.len > stack_owner.len;
     const a = std.heap.smp_allocator;
-    const owner = a.alloc(?usize, xs.len) catch @panic("out of memory");
-    defer a.free(owner);
-    const seen = a.alloc(bool, xs.len) catch @panic("out of memory");
-    defer a.free(seen);
+    const owner: []?usize = if (heap) (a.alloc(?usize, xs.len) catch return false) else stack_owner[0..xs.len];
+    defer if (heap) a.free(owner);
+    const seen: []bool = if (heap) (a.alloc(bool, xs.len) catch return false) else stack_seen[0..xs.len];
+    defer if (heap) a.free(seen);
     @memset(owner, null);
     for (0..ys.len) |y| {
         @memset(seen, false);
@@ -451,10 +454,10 @@ pub fn writeKey(names: []const []const u8, w: *std.Io.Writer, k: Value) !void {
         .str, .model => |i| try rt.jsonStr(w, names[i]),
         .int => |x| try w.print("\"{d}\"", .{x}),
         else => {
-            var buf: [256]u8 = undefined;
-            var fw = std.Io.Writer.fixed(&buf);
-            V.format(k, names, &fw) catch {};
-            try rt.jsonStr(w, fw.buffered());
+            var aw: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+            defer aw.deinit();
+            try V.format(k, names, &aw.writer);
+            try rt.jsonStr(w, aw.written());
         },
     }
 }
@@ -684,6 +687,13 @@ fn writeBehavior(e: *Eng, w: *std.Io.Writer, node: u32, json: bool) !void {
                 if (i > 0) try w.writeByte(',');
                 try rt.jsonStr(w, vn);
                 try w.writeByte(':');
+                try writeValueJson(e.names, w, v);
+            }
+            try w.writeAll("},\"stateText\":{");
+            for (n.vals, e.p.m.variables, 0..) |v, vn, i| {
+                if (i > 0) try w.writeByte(',');
+                try rt.jsonStr(w, vn);
+                try w.writeByte(':');
                 try rt.jsonStr(w, formatValue(e, v));
             }
             try w.writeAll("}}");
@@ -714,7 +724,7 @@ fn writeBehavior(e: *Eng, w: *std.Io.Writer, node: u32, json: bool) !void {
 }
 
 /// The observed variables of a state as `a = 1, b = ...` or a JSON object.
-fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Obs, json: bool, as_json_text: bool) !void {
+fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Obs, json: bool) !void {
     if (json) {
         try w.writeByte('{');
         for (obs.state, 0..) |sv, i| {
@@ -726,7 +736,6 @@ fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Ob
         try w.writeByte('}');
         return;
     }
-    _ = as_json_text;
     for (obs.state, 0..) |sv, i| {
         if (i > 0) try w.writeAll(", ");
         try w.print("{s} = ", .{e.p.m.variables[sv.idx]});
@@ -861,7 +870,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
             for (from) |n| {
                 if (texts.items.len >= 3) break;
                 var aw: std.Io.Writer.Allocating = .init(a);
-                try writeObserved(e, &aw.writer, e.nodes.items[n].vals, obs, true, false);
+                try writeObserved(e, &aw.writer, e.nodes.items[n].vals, obs, true);
                 try addText(a, &texts, aw.written());
             }
             try writeJoined(w, texts.items);
@@ -896,7 +905,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
             try e.describe(&aw.writer, st.label, st.args);
             const nm = aw.written();
             try aw.writer.writeByte('\x00');
-            try writeObserved(e, &aw.writer, st.vals, obs, true, false);
+            try writeObserved(e, &aw.writer, st.vals, obs, true);
             const key = aw.written();
             const dup = for (seen2.items) |x| {
                 if (std.mem.eql(u8, x, key)) break true;
@@ -908,7 +917,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
             try w.writeAll("{\"action\":");
             try rt.jsonStr(w, nm);
             try w.writeAll(",\"produces\":");
-            try writeObserved(e, w, st.vals, obs, true, false);
+            try writeObserved(e, w, st.vals, obs, true);
             try w.print(",\"matchesState\":{s}}}", .{if (diffsOf(e, st.vals, obs).len == 0) "true" else "false"});
         }
         try w.writeByte(']');
@@ -920,7 +929,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
             }
             try w.writeByte(']');
         }
-        try w.writeAll("}\n");
+        try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
         return;
     }
 
@@ -931,7 +940,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
     } else try w.writeAll("  last matched: none\n");
     if (!first and obs.state.len > 0 and from.len > 0) {
         try w.writeAll("  before this step: ");
-        try writeObserved(e, w, e.nodes.items[from[0]].vals, obs, false, false);
+        try writeObserved(e, w, e.nodes.items[from[0]].vals, obs, false);
         if (from.len > 1) try w.print(" (one of {d} candidates)", .{from.len});
         try w.writeByte('\n');
     }
@@ -979,7 +988,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
             try e.describe(ww, st.label, st.args);
             if (obs.state.len > 0) {
                 try ww.writeAll("  ");
-                try writeObserved(e, ww, st.vals, obs, false, false);
+                try writeObserved(e, ww, st.vals, obs, false);
             }
             const line = aw.written();
             const dup = for (seen_txt.items) |x| {
@@ -1000,7 +1009,7 @@ fn traceErrorOut(r: Report, te: TraceError, ignored: usize) !void {
         try r.w.writeAll(",\"message\":");
         try rt.jsonStr(r.w, te.msg);
         if (te.line) |l| try r.w.print(",\"line\":{d}", .{l});
-        try r.w.print(",\"observations\":0,\"ignored\":{d},\"matched\":0,\"candidates\":0,\"lastMatched\":null}}\n", .{ignored});
+        try r.w.print(",\"observations\":0,\"ignored\":{d},\"matched\":0,\"candidates\":0,\"lastMatched\":null,\"version\":\"{s}\",\"schema\":{d}}}\n", .{ ignored, rt.version, rt.schema });
     } else if (te.line) |l| {
         try r.w.print("Error: trace line {d}: {s}\n", .{ l, te.msg });
     } else try r.w.print("Error: {s}\n", .{te.msg});
@@ -1019,7 +1028,7 @@ fn limitOut(r: Report, k: usize, obs: *const Obs, matched_line: ?usize, prev: us
         if (matched_line) |ml| try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k, ml, prev }) else try w.writeAll(",\"lastMatched\":null");
         try w.writeAll(",\"hints\":[");
         try rt.jsonStr(w, hint);
-        try w.writeAll("]}\n");
+        try w.print("],\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
         return;
     }
     try w.print("Error: {s}\n", .{msg});
@@ -1079,7 +1088,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *const E.Program, o: Options) !u
             if (o.json) {
                 try w.writeAll("{\"status\":\"error\",\"message\":");
                 try rt.jsonStr(w, msg);
-                try w.writeAll("}\n");
+                try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
             } else try w.print("Error: line {d}: {s}\n", .{ e.err_line, msg });
             break :blk @as(u8, 255);
         }
@@ -1174,7 +1183,7 @@ fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {
                     try r.tail(k + 1, frontier.items.len);
                     try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k + 1, ob.line, frontier.items.len });
                     try writeBehavior(e, w, first_bad, true);
-                    try w.writeAll("}\n");
+                    try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
                 } else {
                     try w.print("Error: {s}\nThe trace is a behaviour of the spec, so the spec itself allows this state and model checking finds it too: fix the model (or the invariant) first.\n\nThe behaviour up to this point is:\n", .{msg});
                     try writeBehavior(e, w, first_bad, false);
@@ -1200,7 +1209,7 @@ fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {
             try w.writeByte(']');
         }
         if (o.behavior) try writeBehavior(e, w, frontier.items[0], true);
-        try w.writeAll("}\n");
+        try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
         return 0;
     }
     try w.print("Trace conforms: {d} observation{s} matched; the recorded run is a behaviour of {s}.\n", .{ obs.len, if (obs.len == 1) "" else "s", e.p.m.name });

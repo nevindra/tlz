@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const ast = @import("ast.zig");
 const parser = @import("parser.zig");
 const cfgp = @import("cfg.zig");
@@ -15,7 +16,6 @@ const hint = @import("hint.zig");
 const evalcmd = @import("evalcmd.zig");
 const sim = @import("sim.zig");
 const mcp = @import("mcp.zig");
-const update = @import("update.zig");
 
 const usage =
     \\tlz: explicit-state model checker for a TLA+ subset (TLC-compatible command line)
@@ -55,7 +55,6 @@ const usage =
     \\Other modes:
     \\  tlz conform [options] -trace FILE SPEC   check a JSON Lines log against the spec
     \\                                 (see `tlz conform -help`)
-    \\  tlz update [-check]            replace this tlz with the latest release (github.com/nevindra/tlz)
     \\  tlz mcp                        a Model Context Protocol server (stdio) with the tools
     \\                                 tlz_check, tlz_eval, tlz_simulate and tlz_conform
     \\  tlz eval [options] SPEC 'EXPR' evaluate an expression, an invariant in a state, or an
@@ -67,7 +66,7 @@ const usage =
     \\
     \\cfg: SPECIFICATION/INIT/NEXT, CONSTANT(S), INVARIANT(S), PROPERTY, CHECK_DEADLOCK, CONSTRAINT(S),
     \\ACTION_CONSTRAINT(S) (TLC semantics: a successor outside the model is counted as generated and
-    \\checked against the invariants, but not stored, so never expanded; not with PROPERTY).
+    \\checked against the invariants, but not stored, so never expanded; also supported with PROPERTY).
     \\ASSUME statements are evaluated once the constants are bound. TLC module: :> @@ Print PrintT
     \\Assert ToString TLCGet("level") Permutations SortSeq (interpreter; the compiler refuses them).
     \\
@@ -340,20 +339,7 @@ fn isWordChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
-/// Words of TLA+ that tlz does not parse yet (a parse error near one is "unsupported").
-const unsupported_words = [_][]const u8{};
-
-fn parseUnsupported(near: []const u8) bool {
-    for (unsupported_words) |w| if (std.mem.eql(u8, near, w)) return true;
-    return false;
-}
-
-fn unsupportedHint(_: []const u8) []const u8 {
-    return "this TLA+ construct is not supported by tlz yet (see the README's What's supported)";
-}
-
 fn parseHint(near: []const u8) ?[]const u8 {
-    if (parseUnsupported(near)) return unsupportedHint(near);
     if (std.mem.eql(u8, near, "==")) return "a definition must start at the beginning of a line or follow a complete expression";
     return null;
 }
@@ -508,13 +494,8 @@ fn loadModules(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8, m:
     l.flatten(m) catch |e| switch (e) {
         error.ParseFailed => {
             const path = l.parse_path;
-            const src = l.parse_src;
             const diag = l.parse_diag;
-            const from = if (diag.line > 1) diag.line - 1 else 1;
-            for (unsupported_words) |w| if (findWord(src, w, from)) |pos| if (pos.line <= diag.line) {
-                return rep.failAt("unsupported", 150, .{ .file = path, .line = pos.line, .col = pos.col, .hint = unsupportedHint(w) }, "{s}:{d}:{d}: {s} is not supported yet", .{ path, pos.line, pos.col, w });
-            };
-            return rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = path, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ path, diag.line, diag.col, diag.msg, diag.near });
+            return rep.failAt("parse", 150, .{ .file = path, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ path, diag.line, diag.col, diag.msg, diag.near });
         },
         error.Failed => {
             const f = l.failure;
@@ -573,13 +554,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
     const module = parser.parse(a, src, &diag) catch {
         if (pr.line_base > 0 and diag.line >= pr.line_base)
             return rep.failAt("parse", 150, .{ .file = if (diag.line == pr.line_base) "<state>" else "<expr>", .hint = "check the expression's syntax" }, "in the {s}: {s} (near '{s}')", .{ if (diag.line == pr.line_base) "-state" else "expression", diag.msg, diag.near });
-        // a construct tlz does not support, up to the error, is the likely cause
-        // (on the error's line or the one before: the parser stops right after it)
-        const from = if (diag.line > 1) diag.line - 1 else 1;
-        for (unsupported_words) |w| if (findWord(src, w, from)) |pos| if (pos.line <= diag.line) {
-            return rep.failAt("unsupported", 150, .{ .file = spath, .line = pos.line, .col = pos.col, .hint = unsupportedHint(w) }, "{s}:{d}:{d}: {s} is not supported yet", .{ spath, pos.line, pos.col, w });
-        };
-        return rep.failAt(if (parseUnsupported(diag.near)) "unsupported" else "parse", 150, .{ .file = spath, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
+        return rep.failAt("parse", 150, .{ .file = spath, .line = diag.line, .col = diag.col, .hint = parseHint(diag.near) }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
     };
     var module_m = module;
     {
@@ -1119,7 +1094,7 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
         try fw.interface.flush();
         return code;
     }
-    var fw = std.Io.File.stderr().writer(io, &buf);
+    var fw = std.Io.File.stdout().writer(io, &buf);
     const w = &fw.interface;
     const module = &p.m;
     switch (res.outcome) {
@@ -1203,7 +1178,8 @@ fn runInterp(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, budget
     }
     try w.print("{d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.generated, res.distinct, res.queue_left });
     try w.print("The depth of the complete state graph search is {d}.\n", .{res.depth});
-    try w.print("Finished in {d:.2} s ({d:.1} M states/s).\n", .{ secs, @as(f64, @floatFromInt(res.generated)) / secs / 1e6 });
+    const rate: f64 = if (secs > 0) @as(f64, @floatFromInt(res.generated)) / secs / 1e6 else 0;
+    try w.print("Finished in {d:.2} s ({d:.1} M states/s).\n", .{ secs, rate });
     try w.flush();
     return code;
 }
@@ -1262,7 +1238,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
             try rt.jsonStr(w, fileLine(pr.spath, res.err_line).file);
             if (res.err_line > 0) try w.print(",\"line\":{d}", .{ast.localLine(res.err_line)});
         }
-        try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d},\"aril\":0", .{ res.generated, res.depth, res.traces, res.seed });
+        try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d}", .{ res.generated, res.depth, res.traces, res.seed });
         if (res.outcome == .ok or res.outcome == .timeout)
             try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
         if (pr.prop_nodes.len > 0) {
@@ -1280,7 +1256,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
         try w.flush();
         return code;
     }
-    var fw = std.Io.File.stderr().writer(io, &buf);
+    var fw = std.Io.File.stdout().writer(io, &buf);
     const w = &fw.interface;
     try w.print("Running random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ res.seed, o.sim_num, o.sim_depth });
     if (pr.prop_nodes.len > 0) try w.print("Warning: PROPERTIES are not checked in simulation.\n", .{});
@@ -1316,7 +1292,7 @@ fn randomSuffix(io: std.Io, buf: *[8]u8) void {
 fn childCode(term: std.process.Child.Term) u8 {
     return switch (term) {
         .exited => |c| c,
-        .signal => |s| @intCast(128 + @as(u32, @intFromEnum(s)) % 128),
+        .signal => |s| @intCast(128 + @as(u32, @backingInt(s)) % 128),
         else => 255,
     };
 }
@@ -1356,11 +1332,11 @@ fn runBinary(a: std.mem.Allocator, io: std.Io, o: *const Opts, bin: []const u8, 
             var buf: [1024]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &buf);
             const w = &fw.interface;
-            try w.print("\n{{\"status\":\"error\",\"message\":\"the compiled checker was killed by signal {d}\",\"hint\":\"often out of memory: add a CONSTRAINT, use -maxstates, or fewer -workers\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\"", .{@intFromEnum(term.signal)});
+            try w.print("\n{{\"status\":\"error\",\"message\":\"the compiled checker was killed by signal {d}\",\"hint\":\"often out of memory: add a CONSTRAINT, use -maxstates, or fewer -workers\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\"", .{@backingInt(term.signal)});
             try jsonTail(w);
             try w.writeAll("}\n");
             try w.flush();
-        } else std.debug.print("Error: the compiled checker was killed by signal {d} (often out of memory)\n", .{@intFromEnum(term.signal)});
+        } else std.debug.print("Error: the compiled checker was killed by signal {d} (often out of memory)\n", .{@backingInt(term.signal)});
         return code;
     }
     return childCode(term);
@@ -1372,13 +1348,11 @@ const Watchdog = struct {
     pid: std.process.Child.Id,
     deadline_ns: ?i96,
     done: std.atomic.Value(bool) = .init(false),
-    killed: bool = false,
 
     fn run(d: *Watchdog) void {
         while (!d.done.load(.acquire)) {
             if (std.Io.Timestamp.now(d.io, .awake).nanoseconds >= d.deadline_ns.?) {
                 std.posix.kill(d.pid, .KILL) catch {};
-                d.killed = true;
                 return;
             }
             d.io.sleep(.fromMilliseconds(50), .awake) catch return;
@@ -1399,11 +1373,11 @@ fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []cons
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/rt.zig", .{tmp}), .data = @embedFile("rt.zig") });
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/graph.zig", .{tmp}), .data = @embedFile("graph.zig") });
     var child = std.process.spawn(io, .{
-        .argv = &.{ "zig", "build-exe", "-OReleaseFast", "spec.zig" },
+        .argv = &.{ "zig", "build-exe", "-OReleaseFast", "-fstrip", "spec.zig" },
         .cwd = .{ .path = tmp },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .inherit,
+        .stderr = .ignore,
     }) catch {
         cwd.deleteTree(io, tmp) catch {};
         return null;
@@ -1466,30 +1440,51 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     if (em == null) {
         if (o.mode == .compiled) return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ epr.spath, why });
         note(o, "path=interp (not compiled: {s})", .{why[0..@min(why.len, 120)]});
-        return runInterp(a, io, o, epr, o.budget, null, null);
+        // Specs the compiler does not support run in the interpreter without budget.
+        return runInterp(a, io, o, epr, null, null, null);
     }
     const e = em.?;
 
-    // the cache
+    // the cache (never fall back to a shared world-writable /tmp/tlz-cache)
     const env = init.environ_map;
     var cache: []const u8 = undefined;
     if (env.get("TLZ_CACHE")) |c| {
         cache = c;
+    } else if (env.get("XDG_CACHE_HOME")) |x| {
+        cache = try std.fmt.allocPrint(a, "{s}/tlz", .{x});
     } else if (env.get("HOME")) |h| {
         cache = try std.fmt.allocPrint(a, "{s}/.cache/tlz", .{h});
-    } else cache = "/tmp/tlz-cache";
+    } else if (env.get("USER")) |u| {
+        cache = try std.fmt.allocPrint(a, "/tmp/tlz-cache-{s}", .{u});
+    } else if (builtin.os.tag == .linux) {
+        cache = try std.fmt.allocPrint(a, "/tmp/tlz-cache-{d}", .{std.os.linux.getuid()});
+    } else {
+        var rs: [8]u8 = undefined;
+        randomSuffix(io, &rs);
+        cache = try std.fmt.allocPrint(a, "/tmp/tlz-cache-{s}", .{rs});
+    }
     if (!std.fs.path.isAbsolute(cache)) {
         const cwd_path = try std.process.currentPathAlloc(io, a);
         cache = try std.fs.path.join(a, &.{ cwd_path, cache });
     }
     var dg: [32]u8 = undefined;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    sha.update(rt.version);
+    sha.update("\x00");
+    sha.update(builtin.zig_version_string);
+    sha.update("\x00");
+    sha.update(@tagName(builtin.os.tag));
+    sha.update("-");
+    sha.update(@tagName(builtin.cpu.arch));
+    sha.update("\x00");
     sha.update(e.code);
+    sha.update("\x00");
     sha.update(@embedFile("rt.zig"));
+    sha.update("\x00");
     sha.update(@embedFile("graph.zig"));
     sha.final(&dg);
-    var hh: [16]u8 = undefined;
-    hex(&hh, dg[0..8]);
+    var hh: [32]u8 = undefined;
+    hex(&hh, dg[0..16]);
     const hash: []const u8 = &hh;
     const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache, hash });
     const cwd = std.Io.Dir.cwd();
@@ -1530,6 +1525,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             return timedOutBuilding(rep, o, secsSince(io, t_run));
         }
         if (bin == null) {
+            if (o.mode == .compiled) return rep.fail("semantic", 150, "zig build-exe failed for {s}", .{epr.spath});
             note(o, "zig build failed: using the interpreter", .{});
             var arena3 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena3.deinit();
@@ -1568,7 +1564,7 @@ pub fn main(init: std.process.Init) !u8 {
         // with -json, even an internal error ends in one JSON object
         const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
         const json = for (args) |x| {
-            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream")) break true;
+            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream") or std.mem.eql(u8, x, "--json=stream")) break true;
         } else false;
         if (!json) return e;
         const rep = Rep{ .a = init.arena.allocator(), .io = init.io, .json = true };
@@ -1594,18 +1590,22 @@ fn realMain(init: std.process.Init) !u8 {
     // setup problems found while reading the options
     var bad: ?[]const u8 = null;
     var bad_hint: ?[]const u8 = null;
-    if (i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
-    if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "update")) return update.run(init, args[2..]);
-    if (i < args.len and std.mem.eql(u8, args[i], "version")) {
+    if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
+    if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "version")) {
         var vb: [64]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &vb);
         try fw.interface.print("tlz {s}\n", .{rt.version});
         try fw.interface.flush();
         return 0;
     }
+    var end_opts = false;
     args: while (i < args.len) : (i += 1) {
         const x = args[i];
-        const looks_option = x.len >= 2 and x[0] == '-' and blk: {
+        if (!end_opts and std.mem.eql(u8, x, "--")) {
+            end_opts = true;
+            continue;
+        }
+        const looks_option = !end_opts and x.len >= 2 and x[0] == '-' and blk: {
             // in tlz eval, an operand like -1 is the expression, not an option
             if (!o.eval_mode or o.spec == null or o.eval_expr != null) break :blk true;
             const nm = if (std.mem.startsWith(u8, x, "--")) x[2..] else x[1..];
@@ -1648,10 +1648,15 @@ fn realMain(init: std.process.Init) !u8 {
                 bad = "-budget needs seconds";
                 break;
             }
-            o.budget = std.fmt.parseFloat(f64, args[i]) catch {
+            const bval = std.fmt.parseFloat(f64, args[i]) catch {
                 bad = "-budget needs a number of seconds";
                 break;
             };
+            if (!std.math.isFinite(bval) or bval < 0 or bval >= 1e9) {
+                bad = "-budget must be a non-negative finite number of seconds";
+                break;
+            }
+            o.budget = bval;
         } else if (eq(u8, name, "maxstates") or eq(u8, name, "maxdepth") or eq(u8, name, "timeout")) {
             i += 1;
             if (i >= args.len) {
@@ -1659,10 +1664,15 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             if (eq(u8, name, "timeout")) {
-                o.timeout = std.fmt.parseFloat(f64, args[i]) catch {
+                const tval = std.fmt.parseFloat(f64, args[i]) catch {
                     bad = "-timeout needs a number of seconds";
                     break;
                 };
+                if (!std.math.isFinite(tval) or tval < 0 or tval >= 1e9) {
+                    bad = "-timeout must be a non-negative finite number of seconds";
+                    break;
+                }
+                o.timeout = tval;
             } else {
                 const n = std.fmt.parseInt(u64, args[i], 10) catch {
                     bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
@@ -1690,18 +1700,27 @@ fn realMain(init: std.process.Init) !u8 {
                     };
                 };
             }
-        } else if (eq(u8, name, "depth") or eq(u8, name, "seed")) {
+        } else if (eq(u8, name, "depth")) {
             i += 1;
             if (i >= args.len) {
-                bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
+                bad = "-depth needs a number";
+                break;
+            }
+            o.sim_depth = std.fmt.parseInt(u64, args[i], 10) catch {
+                bad = "-depth needs a non-negative number";
+                break;
+            };
+        } else if (eq(u8, name, "seed")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-seed needs a number";
                 break;
             }
             // TLC allows a negative seed
-            const n: u64 = std.fmt.parseInt(u64, args[i], 10) catch @bitCast(std.fmt.parseInt(i64, args[i], 10) catch {
-                bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
+            o.seed = std.fmt.parseInt(u64, args[i], 10) catch @bitCast(std.fmt.parseInt(i64, args[i], 10) catch {
+                bad = "-seed needs a number";
                 break;
             });
-            if (eq(u8, name, "depth")) o.sim_depth = n else o.seed = n;
         } else if (eq(u8, name, "progress")) {
             o.progress = true;
         } else if (eq(u8, name, "json=stream")) {
@@ -1762,7 +1781,10 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "v") or eq(u8, name, "verbose")) {
             o.verbose = true;
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
-            std.debug.print("{s}", .{if (o.conform) conform_usage else if (o.eval_mode) eval_usage else usage});
+            var hb: [4096]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &hb);
+            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else usage);
+            try fw.interface.flush();
             return 0;
         } else {
             for (ignored_with_value) |n| if (eq(u8, name, n)) {
@@ -1817,10 +1839,17 @@ fn realMain(init: std.process.Init) !u8 {
     if (o.parse_only) {
         var failed: u8 = 0;
         for (paths.items) |path| {
-            const src = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26));
+            const src = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch {
+                std.debug.print("FAIL {s}: file not found\n", .{path});
+                failed = 150;
+                continue;
+            };
             var diag: parser.Diag = .{};
             if (parser.parse(a, src, &diag)) |m| {
-                std.debug.print("ok   {s}: {d} definitions\n", .{ path, m.defs.len });
+                var pb: [512]u8 = undefined;
+                var fw = std.Io.File.stdout().writer(io, &pb);
+                try fw.interface.print("ok   {s}: {d} definitions\n", .{ path, m.defs.len });
+                try fw.interface.flush();
             } else |_| {
                 std.debug.print("FAIL {s}:{d}:{d}: {s} (near '{s}')\n", .{ path, diag.line, diag.col, diag.msg, diag.near });
                 failed = 150;
@@ -1828,6 +1857,7 @@ fn realMain(init: std.process.Init) !u8 {
         }
         return failed;
     }
+    if (paths.items.len > 1) return rep.failAt("config", 151, .{ .hint = "pass one SPEC file (or use --parse for several)" }, "unexpected extra spec argument '{s}'", .{paths.items[1]});
 
     if (o.emit_dir) |dir| {
         const pr = try a.create(Prep);

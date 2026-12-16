@@ -1064,7 +1064,7 @@ const Worker = struct {
             // keyed: past the index of an error found, nothing smaller can come
             if (start > Key.index(sh.fail_key.load(.monotonic))) break;
             if (sh.opts.max_states != null or sh.opts.deadline_ns != null) if (w.overBound()) |b| {
-                _ = sh.bound_hit.cmpxchgStrong(0, @intFromEnum(b), .monotonic, .monotonic);
+                _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                 sh.stop.store(true, .release);
                 return;
             };
@@ -1337,16 +1337,16 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         if (opts.stats) {
             const t_end = nowNs(opts.io);
             std.debug.print("level {d:>3}: frontier {d:>10} ({d:>6} MiB, {d:>4} B/state)  generated {d:>11}  expand {d:>7.2} s  resize {d:>6.2} s  visited {d:>10}/{d} slots ({d} MiB)\n", .{
-                res.depth,                                          frontier.items.len,
-                fbytes >> 20,                                       if (frontier.items.len > 0) fbytes / frontier.items.len else 0,
-                res.generated - gen_before,                         @as(f64, @floatFromInt(t_end - t_res1)) / 1e9,
-                @as(f64, @floatFromInt(t_res1 - t_res0)) / 1e9,     visited.count.load(.monotonic),
-                visited.slots.len,                                  (visited.slots.len * 16) >> 20,
+                res.depth,                                      frontier.items.len,
+                fbytes >> 20,                                   if (frontier.items.len > 0) fbytes / frontier.items.len else 0,
+                res.generated - gen_before,                     @as(f64, @floatFromInt(t_end - t_res1)) / 1e9,
+                @as(f64, @floatFromInt(t_res1 - t_res0)) / 1e9, visited.count.load(.monotonic),
+                visited.slots.len,                              (visited.slots.len * 16) >> 20,
             });
         }
         if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
             res.outcome = .bound;
-            res.bound = @enumFromInt(sh.bound_hit.load(.monotonic));
+            res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
             // what is left: the unexpanded part of this level and the next level so far
             var done: u64 = 0;
             for (workers) |*w| done += w.expanded;

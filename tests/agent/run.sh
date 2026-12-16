@@ -83,7 +83,7 @@ done
 cmp_workers Det DetCov interp -coverage
 jcheck "trace actions and changed" 'r["trace"][1]["action"] == "Inc" and r["trace"][1]["changed"] == ["x"] and r["trace"][1]["state"]["x"] == 1' "$T" -json -interp Viol.tla
 jcheck "eval error has a line and a trace" 'r["status"] == "error" and r["line"] == 6 and len(r["trace"]) == 3 and code == 255' "$T" -json -interp EvalErr.tla
-jcheck "values: sets, seqs, records, functions, model values" 'r["trace"][1]["state"] == {"s":[1,2],"q":["u","v"],"r":{"name":"a\\\"b\\\\c","n":1},"f":[10,20],"g":{"3":True,"5":True},"m":"M2","t":{"<<1, 2>>":"x"},"b":True}' "$T" -json -interp Vals.tla
+jcheck "values: sets, seqs, records, functions, model values" 'r["trace"][1]["state"] == {"s":[1,2],"q":["u","v"],"r":{"name":"a\"b\\c","n":1},"f":[10,20],"g":{"3":True,"5":True},"m":"M2","t":{"<<1, 2>>":"x"},"b":True}' "$T" -json -interp Vals.tla
 
 # --- a trace is a conform log
 roundtrip() { # spec want_exit

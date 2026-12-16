@@ -312,10 +312,11 @@ pub const Parser = struct {
 
     fn userInfixBp(op: []const u8) u8 {
         const tbl = [_]struct { []const u8, u8 }{
-            .{ "^^", 14 }, .{ "**", 13 }, .{ "&", 13 },
-            .{ "\\o", 13 },     .{ "\\circ", 13 },   .{ "\\cdot", 13 },  .{ "\\star", 13 },
-            .{ "\\bullet", 13 }, .{ "\\bigcirc", 13 }, .{ "\\otimes", 13 }, .{ "\\odot", 13 },
-            .{ "\\oslash", 13 }, .{ "\\uplus", 9 },     .{ "\\sqcap", 9 },   .{ "\\sqcup", 9 },
+            .{ "^^", 14 },       .{ "**", 13 },       .{ "&", 13 },
+            .{ "\\o", 13 },      .{ "\\circ", 13 },   .{ "\\cdot", 13 },
+            .{ "\\star", 13 },   .{ "\\bullet", 13 }, .{ "\\bigcirc", 13 },
+            .{ "\\otimes", 13 }, .{ "\\odot", 13 },   .{ "\\oslash", 13 },
+            .{ "\\uplus", 9 },   .{ "\\sqcap", 9 },   .{ "\\sqcup", 9 },
             .{ "\\oplus", 10 },  .{ "\\ominus", 11 },
         };
         for (tbl) |e| if (std.mem.eql(u8, e[0], op)) return e[1];

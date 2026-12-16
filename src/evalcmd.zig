@@ -61,6 +61,26 @@ pub fn statePredicate(a: std.mem.Allocator, arg: []const u8) ![]const u8 {
     return out.items;
 }
 
+fn isIdentKey(s: []const u8) bool {
+    if (s.len == 0) return false;
+    if (!std.ascii.isAlphabetic(s[0]) and s[0] != '_') return false;
+    for (s[1..]) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    return true;
+}
+
+fn writeTlaQuoted(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    try out.append(a, '"');
+    for (s) |ch| switch (ch) {
+        '"' => try out.appendSlice(a, "\\\""),
+        '\\' => try out.appendSlice(a, "\\\\"),
+        '\n' => try out.appendSlice(a, "\\n"),
+        '\t' => try out.appendSlice(a, "\\t"),
+        '\r' => try out.appendSlice(a, "\\r"),
+        else => try out.append(a, ch),
+    };
+    try out.append(a, '"');
+}
+
 fn jsonToTla(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !void {
     switch (v) {
         .null => return error.BadState,
@@ -68,7 +88,7 @@ fn jsonToTla(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !
         .integer => |x| try out.print(a, "{d}", .{x}),
         .float => return error.BadState,
         .number_string => |s| try out.appendSlice(a, s),
-        .string => |s| try out.print(a, "\"{s}\"", .{s}),
+        .string => |s| try writeTlaQuoted(a, out, s),
         .array => |arr| {
             try out.appendSlice(a, "<<");
             for (arr.items, 0..) |x, i| {
@@ -79,15 +99,40 @@ fn jsonToTla(a: std.mem.Allocator, out: *std.ArrayList(u8), v: std.json.Value) !
         },
         .object => |o| {
             if (o.count() == 0) return out.appendSlice(a, "<<>>");
-            try out.append(a, '[');
+            var all_ident = true;
+            var check_it = o.iterator();
+            while (check_it.next()) |kv| if (!isIdentKey(kv.key_ptr.*)) {
+                all_ident = false;
+                break;
+            };
             var it = o.iterator();
             var i: usize = 0;
-            while (it.next()) |kv| : (i += 1) {
-                if (i > 0) try out.appendSlice(a, ", ");
-                try out.print(a, "{s} |-> ", .{kv.key_ptr.*});
-                try jsonToTla(a, out, kv.value_ptr.*);
+            if (all_ident) {
+                try out.append(a, '[');
+                while (it.next()) |kv| : (i += 1) {
+                    if (i > 0) try out.appendSlice(a, ", ");
+                    try out.print(a, "{s} |-> ", .{kv.key_ptr.*});
+                    try jsonToTla(a, out, kv.value_ptr.*);
+                }
+                try out.append(a, ']');
+            } else {
+                // Function with integer, tuple, or arbitrary keys: (k1 :> v1 @@ k2 :> v2)
+                try out.append(a, '(');
+                while (it.next()) |kv| : (i += 1) {
+                    if (i > 0) try out.appendSlice(a, " @@ ");
+                    const k = kv.key_ptr.*;
+                    if (std.fmt.parseInt(i64, k, 10)) |_| {
+                        try out.appendSlice(a, k);
+                    } else |_| if (k.len > 0 and (k[0] == '<' or k[0] == '{' or k[0] == '[' or k[0] == '(')) {
+                        try out.appendSlice(a, k);
+                    } else {
+                        try writeTlaQuoted(a, out, k);
+                    }
+                    try out.appendSlice(a, " :> ");
+                    try jsonToTla(a, out, kv.value_ptr.*);
+                }
+                try out.append(a, ')');
             }
-            try out.append(a, ']');
         },
     }
 }
@@ -192,7 +237,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
     const nvars = p.m.variables.len;
     var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
     const is_action = !compile.statePred(ed.body, &seen, a);
-    const reads = E.readsState(ed.body);
+    const reads = E.readsStateVar(ed.body);
 
     // the states to evaluate in
     var states: std.ArrayList([]const V.Value) = .empty;
@@ -214,9 +259,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
         return fail(io, o, .{ .msg = "the expression reads state variables", .hint = "pass -state 'x = 1 /\\ y = 2' (or a trace step's \"stateText\" as JSON)" }, 0);
     }
 
-    var buf: [8192]u8 = undefined;
-    var fw = if (o.json) std.Io.File.stdout().writer(io, &buf) else std.Io.File.stderr().writer(io, &buf);
-    const w = &fw.interface;
+    // Buffer all output before writing so an error mid-loop never leaves partial JSON on stdout.
+    var out_buf: std.Io.Writer.Allocating = .init(a);
+    const w = &out_buf.writer;
 
     if (!o.has_state) {
         var c = E.Ctx{ .p = p, .a = a, .next = &.{} };
@@ -232,7 +277,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
             try V.format(v, p.intern.names.items, w);
             try w.writeByte('\n');
         }
-        try w.flush();
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        try fw.interface.writeAll(out_buf.written());
+        try fw.interface.flush();
         return 0;
     }
 
@@ -320,6 +368,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
         if (o.json) try w.print("],\"enabled\":{s}}}", .{if (col.states.items.len > 0) "true" else "false"});
     }
     if (o.json) try w.print("],\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
-    try w.flush();
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    try fw.interface.writeAll(out_buf.written());
+    try fw.interface.flush();
     return 0;
 }

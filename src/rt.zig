@@ -20,11 +20,11 @@ pub const Str = enum(u32) { _ };
 pub const model_bit: u32 = 1 << 31;
 
 pub inline fn isModel(s: Str) bool {
-    return (@intFromEnum(s) & model_bit) != 0;
+    return (@backingInt(s) & model_bit) != 0;
 }
 
 pub inline fn strId(s: Str) u32 {
-    return @intFromEnum(s) & ~model_bit;
+    return @backingInt(s) & ~model_bit;
 }
 
 /// Packs `(id, is_model)` with the model bit in LSB so small IDs encode in 1 byte.
@@ -72,7 +72,7 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
     switch (@typeInfo(T)) {
         .bool => return std.math.order(@intFromBool(a), @intFromBool(b)),
         .int => return std.math.order(a, b),
-        .@"enum" => return std.math.order(@intFromEnum(a), @intFromEnum(b)),
+        .@"enum" => return std.math.order(@backingInt(a), @backingInt(b)),
         .pointer => |p| {
             if (a.len != b.len) return std.math.order(a.len, b.len);
             if (a.ptr == b.ptr) return .eq;
@@ -126,7 +126,7 @@ pub fn zero(comptime T: type) T {
     switch (@typeInfo(T)) {
         .bool => return false,
         .int => return 0,
-        .@"enum" => return @enumFromInt(0),
+        .@"enum" => return @fromBackingInt(@intCast(0)),
         .pointer => return &.{},
         .@"struct" => |s| {
             var v: T = undefined;
@@ -163,7 +163,7 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
     switch (@typeInfo(T)) {
         .bool => return mix(h, @intFromBool(v)),
         .int => return mix(h, @bitCast(@as(i64, v))),
-        .@"enum" => return mix(h, @intFromEnum(v)),
+        .@"enum" => return mix(h, @backingInt(v)),
         .pointer => |p| {
             var x = mix(h, v.len);
             for (v) |e| x = hash(p.child, x, e);
@@ -204,7 +204,7 @@ pub fn encodedLen(comptime T: type, v: T) usize {
     switch (@typeInfo(T)) {
         .bool => return 1,
         .int => return varLen(zig(v)),
-        .@"enum" => return varLen(encodeAtom(@intFromEnum(v))),
+        .@"enum" => return varLen(encodeAtom(@backingInt(v))),
         .pointer => |p| {
             var n = varLen(v.len);
             for (v) |e| n += encodedLen(p.child, e);
@@ -223,7 +223,7 @@ pub fn write(comptime T: type, out: *std.ArrayList(u8), v: T) void {
     switch (@typeInfo(T)) {
         .bool => out.appendAssumeCapacity(@intFromBool(v)),
         .int => putVar(out, zig(v)),
-        .@"enum" => putVar(out, encodeAtom(@intFromEnum(v))),
+        .@"enum" => putVar(out, encodeAtom(@backingInt(v))),
         .pointer => |p| {
             putVar(out, v.len);
             for (v) |e| write(p.child, out, e);
@@ -261,7 +261,7 @@ pub const Reader = struct {
                 const z = r.getVar();
                 return @bitCast((z >> 1) ^ (0 -% (z & 1)));
             },
-            .@"enum" => return @enumFromInt(decodeAtom(r.getVar())),
+            .@"enum" => return @fromBackingInt(@intCast(decodeAtom(r.getVar()))),
             .pointer => |p| {
                 const n = r.getVar();
                 const xs = try a.alloc(p.child, n);
@@ -643,7 +643,7 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
         .@"enum" => {
             if (!isModel(v)) return v;
             const m = strId(v);
-            return @enumFromInt((if (m < p.len) p[m] else m) | model_bit);
+            return @fromBackingInt(@intCast((if (m < p.len) p[m] else m) | model_bit));
         },
         .pointer => |pt| {
             const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -841,10 +841,10 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                         .int => try w.print("\"{d}\"", .{k}),
                         .@"enum" => try jsonStr(w, names[strId(k)]),
                         else => {
-                            var buf: [256]u8 = undefined;
-                            var fw = std.Io.Writer.fixed(&buf);
-                            print(KT, k, names, &fw) catch {};
-                            try jsonStr(w, fw.buffered());
+                            var aw: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+                            defer aw.deinit();
+                            try print(KT, k, names, &aw.writer);
+                            try jsonStr(w, aw.written());
                         },
                     }
                     try w.writeByte(':');
@@ -1774,7 +1774,7 @@ pub fn Search(comptime S: type) type {
                         else
                             .none;
                         if (b != .none) {
-                            _ = sh.bound_hit.cmpxchgStrong(0, @intFromEnum(b), .monotonic, .monotonic);
+                            _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                             sh.stop.store(true, .release);
                             return;
                         }
@@ -2077,7 +2077,7 @@ pub fn Search(comptime S: type) type {
                 }
                 if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
                     res.outcome = .bound;
-                    res.bound = @enumFromInt(sh.bound_hit.load(.monotonic));
+                    res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
                     var done: u64 = 0;
                     for (workers) |*w| done += w.expanded;
                     res.queue_left = frontier.items.len - done;
@@ -2242,7 +2242,7 @@ pub fn jsonSetupError(io: std.Io, kind: []const u8, msg: []const u8) void {
     jsonStr(w, kind) catch return;
     w.writeAll(",\"message\":") catch return;
     jsonStr(w, msg) catch return;
-    w.writeAll("}\n") catch return;
+    w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ version, schema }) catch return;
     w.flush() catch return;
 }
 
@@ -2252,7 +2252,7 @@ pub fn main(comptime S: type, init: std.process.Init) !u8 {
         // with -json, even an internal error ends in one JSON object
         const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
         const json = for (args) |x| {
-            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json")) break true;
+            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream") or std.mem.eql(u8, x, "--json=stream")) break true;
         } else false;
         if (!json) return e;
         var buf: [512]u8 = undefined;
@@ -2308,7 +2308,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-timeout")) {
             i += 1;
             const t = try std.fmt.parseFloat(f64, args[i]);
-            ro.deadline_ns = nowNs(io) + @as(i96, @intFromFloat(t * 1e9));
+            if (std.math.isFinite(t) and t >= 0 and t < 1e9)
+                ro.deadline_ns = nowNs(io) + @as(i96, @intFromFloat(t * 1e9));
         }
     }
     const t0 = std.Io.Timestamp.now(io, .awake);
@@ -2351,7 +2352,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     S.sym_maps = maps;
     const fields = @typeInfo(S.State).@"struct";
     var obuf: [4096]u8 = undefined;
-    var ofw = if (json) std.Io.File.stdout().writer(io, &obuf) else std.Io.File.stderr().writer(io, &obuf);
+    var ofw = std.Io.File.stdout().writer(io, &obuf);
     const w = &ofw.interface;
     {
         var c = Ctx{ .a = a };
@@ -2526,7 +2527,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     }
     try w.print("{d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.generated, res.distinct, res.queue_left });
     try w.print("The depth of the complete state graph search is {d}.\n", .{res.depth});
-    try w.print("Finished in {d:.2} s ({d:.1} M states/s).\n", .{ secs, @as(f64, @floatFromInt(res.generated)) / secs / 1e6 });
+    const rate: f64 = if (secs > 0) @as(f64, @floatFromInt(res.generated)) / secs / 1e6 else 0;
+    try w.print("Finished in {d:.2} s ({d:.1} M states/s).\n", .{ secs, rate });
     try w.flush();
     return code;
 }

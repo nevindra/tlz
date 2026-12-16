@@ -2043,7 +2043,7 @@ pub const Compiler = struct {
                             try writes.print(c.a, "{d} => {s}.@\"{d}\" = v_{s}, ", .{ i + 1, r, i, ev });
                         }
                         return .{ .code = try c.pr("({s}: {{ var {s}: {s} = {s}; const {s}: i64 = {s}; const {s}: {s} = switch ({s}) {{ {s}else => break :{s} {s}, }}; rt.touch({s}); const v_{s}: {s} = {s}; switch ({s}) {{ {s}else => unreachable, }} break :{s} {s}; }})", .{
-                            lbl, r,  try c.zt(base.ty), base.code, kn, k, ev, try c.zt(et), kn, reads.items, lbl, r,
+                            lbl, r,  try c.zt(base.ty), base.code,  kn, k,            ev,  try c.zt(et), kn, reads.items, lbl, r,
                             ev,  ev, try c.zt(et),      inner.code, kn, writes.items, lbl, r,
                         }), .ty = base.ty };
                     },
@@ -2468,7 +2468,8 @@ pub const Compiler = struct {
         for (path.nx, 0..) |nx, i| {
             const code = nx orelse if (c.in_fair > 0)
                 return c.fail(c.in_fair, "a fairness action that leaves '{s}' unassigned is not supported by the compiler yet", .{c.p.var_names[i]})
-            else return c.pr("if (c.on) return c.fail(0, \"successor state does not assign variable '{s}'\"); ", .{c.p.var_names[i]});
+            else
+                return c.pr("if (c.on) return c.fail(0, \"successor state does not assign variable '{s}'\"); ", .{c.p.var_names[i]});
             try s.print(c.a, ".@\"{s}\" = {s}, ", .{ c.p.var_names[i], code });
         }
         var mask_buf: std.ArrayList(u8) = .empty;
@@ -2515,7 +2516,6 @@ pub const Compiler = struct {
         const body = try c.cont(rest, path);
         return c.pr("if ({s}) {{ {s}}} ", .{ cond, body });
     }
-
 
     fn act(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
         if (c.lab_on and !c.lab_fixed and !E.passesName(n)) {

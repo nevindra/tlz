@@ -344,55 +344,65 @@ fn walk(comptime T: type, x: T) void {
 }
 
 pub fn readsState(n: *const Node) bool {
+    return readsStateImpl(n, true);
+}
+
+/// TRUE when n genuinely depends on a state variable (ignores impure builtins
+/// like RandomElement / TLCGet that are valid in constant expressions).
+pub fn readsStateVar(n: *const Node) bool {
+    return readsStateImpl(n, false);
+}
+
+fn readsStateImpl(n: *const Node, comptime impure: bool) bool {
     return switch (n.data) {
         .num, .str, .boolean, .boolean_set, .at => false,
-        .ident => |x| refReadsState(x.ref),
+        .ident => |x| refReadsState(x.ref, impure),
         .app => |x| blk: {
-            if (refReadsState(x.ref)) break :blk true;
-            for (x.args) |e| if (readsState(e)) break :blk true;
+            if (refReadsState(x.ref, impure)) break :blk true;
+            for (x.args) |e| if (readsStateImpl(e, impure)) break :blk true;
             break :blk false;
         },
         .prime => true,
-        .unop => |x| x.op == .unchanged or readsState(x.e),
-        .binop => |x| readsState(x.l) or readsState(x.r),
+        .unop => |x| x.op == .unchanged or readsStateImpl(x.e, impure),
+        .binop => |x| readsStateImpl(x.l, impure) or readsStateImpl(x.r, impure),
         .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
-            if (readsState(e)) break true;
+            if (readsStateImpl(e, impure)) break true;
         } else false,
-        .if_ => |x| readsState(x.c) or readsState(x.t) or readsState(x.e),
+        .if_ => |x| readsStateImpl(x.c, impure) or readsStateImpl(x.t, impure) or readsStateImpl(x.e, impure),
         .case_ => |x| blk: {
-            for (x.arms) |arm| if (readsState(arm.cond) or readsState(arm.val)) break :blk true;
-            break :blk if (x.other) |o| readsState(o) else false;
+            for (x.arms) |arm| if (readsStateImpl(arm.cond, impure) or readsStateImpl(arm.val, impure)) break :blk true;
+            break :blk if (x.other) |o| readsStateImpl(o, impure) else false;
         },
         .let => |x| blk: {
             for (x.defs) |d| {
-                if (d.fn_binds) |bs| if (bindsRead(bs)) break :blk true;
-                if (readsState(d.body)) break :blk true;
+                if (d.fn_binds) |bs| if (bindsRead(bs, impure)) break :blk true;
+                if (readsStateImpl(d.body, impure)) break :blk true;
             }
-            break :blk readsState(x.body);
+            break :blk readsStateImpl(x.body, impure);
         },
-        .exists, .forall => |x| bindsRead(x.binds) or readsState(x.body),
-        .choose => |x| readsState(x.set) or readsState(x.body),
-        .set_filter => |x| readsState(x.set) or readsState(x.pred),
-        .set_map => |x| bindsRead(x.binds) or readsState(x.e),
-        .func => |x| bindsRead(x.binds) or readsState(x.body),
+        .exists, .forall => |x| bindsRead(x.binds, impure) or readsStateImpl(x.body, impure),
+        .choose => |x| readsStateImpl(x.set, impure) or readsStateImpl(x.body, impure),
+        .set_filter => |x| readsStateImpl(x.set, impure) or readsStateImpl(x.pred, impure),
+        .set_map => |x| bindsRead(x.binds, impure) or readsStateImpl(x.e, impure),
+        .func => |x| bindsRead(x.binds, impure) or readsStateImpl(x.body, impure),
         .record, .record_set => |fs| for (fs) |f| {
-            if (readsState(f.e)) break true;
+            if (readsStateImpl(f.e, impure)) break true;
         } else false,
-        .func_set => |x| readsState(x.dom) or readsState(x.rng),
-        .apply => |x| readsState(x.f) or for (x.args) |e| {
-            if (readsState(e)) break true;
+        .func_set => |x| readsStateImpl(x.dom, impure) or readsStateImpl(x.rng, impure),
+        .apply => |x| readsStateImpl(x.f, impure) or for (x.args) |e| {
+            if (readsStateImpl(e, impure)) break true;
         } else false,
-        .dot => |x| readsState(x.e),
+        .dot => |x| readsStateImpl(x.e, impure),
         .except => |x| blk: {
-            if (readsState(x.f)) break :blk true;
+            if (readsStateImpl(x.f, impure)) break :blk true;
             for (x.updates) |u| {
-                if (readsState(u.val)) break :blk true;
-                for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (readsState(e)) break :blk true;
+                if (readsStateImpl(u.val, impure)) break :blk true;
+                for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (readsStateImpl(e, impure)) break :blk true;
             }
             break :blk false;
         },
         .action_sq, .action_angle, .fairness => true,
-        .lambda => |d| readsState(d.body),
+        .lambda => |d| readsStateImpl(d.body, impure),
     };
 }
 
@@ -804,17 +814,17 @@ fn forChildren(p: *Program, n: *Node) void {
     }
 }
 
-fn bindsRead(bs: []ast.Bind) bool {
-    for (bs) |b| if (readsState(b.set)) return true;
+fn bindsRead(bs: []ast.Bind, comptime impure: bool) bool {
+    for (bs) |b| if (readsStateImpl(b.set, impure)) return true;
     return false;
 }
 
-fn refReadsState(r: ast.Ref) bool {
+fn refReadsState(r: ast.Ref, comptime impure: bool) bool {
     return switch (r) {
         .variable => true,
-        .op => |d| defReadsState(d),
+        .op => |d| defReadsState(d, impure),
         // output and the level depend on when/where they are evaluated: never fold them
-        .builtin => |b| switch (b) {
+        .builtin => |b| impure and switch (b) {
             .print, .print_t, .assert, .tlc_get, .tlc_set, .random_element => true,
             else => false,
         },
@@ -822,15 +832,17 @@ fn refReadsState(r: ast.Ref) bool {
     };
 }
 
-fn defReadsState(d: *ast.Def) bool {
-    if (d.analysed) return !d.constant_level;
+fn defReadsState(d: *ast.Def, comptime impure: bool) bool {
+    if (impure and d.analysed) return !d.constant_level;
     if (d.analysing) return false; // recursion: decided by the rest of the body
     d.analysing = true;
-    var reads = readsState(d.body);
-    if (d.fn_binds) |bs| reads = reads or bindsRead(bs);
+    var reads = readsStateImpl(d.body, impure);
+    if (d.fn_binds) |bs| reads = reads or bindsRead(bs, impure);
     d.analysing = false;
-    d.analysed = true;
-    d.constant_level = !reads;
+    if (impure) {
+        d.analysed = true;
+        d.constant_level = !reads;
+    }
     return reads;
 }
 

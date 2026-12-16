@@ -9,10 +9,10 @@ const protocol_version = "2025-06-18";
 
 const tools_json =
     \\[
-    \\{"name":"tlz_check","description":"Model check a TLA+ spec (every reachable state) with tlz. Returns tlz's JSON result: status ok | invariant | invariant-init | deadlock | liveness | error | incomplete | setup-error; a counterexample `trace` (each step: action, changed, state as JSON, stateText as TLA+); setup errors with file, line, col and hint. Bounded by `timeout` (default 120 s).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tla file"},"config":{"type":"string","description":"path of the .cfg file (default: the spec's name with .cfg)"},"timeout":{"type":"number","description":"seconds before stopping with status incomplete (default 120)"},"maxStates":{"type":"integer","description":"stop after about this many distinct states"},"maxDepth":{"type":"integer","description":"do not expand states deeper than this"},"mode":{"type":"string","enum":["auto","interp","compiled"],"description":"auto (default): interpreter first, compiled when the state space is big"},"workers":{"type":"integer"},"coverage":{"type":"boolean","description":"report states per action and actions never enabled (interpreter)"},"noDeadlock":{"type":"boolean","description":"do not check for deadlock"}},"required":["spec"]}},
+    \\{"name":"tlz_check","description":"Model check a TLA+ spec (every reachable state) with tlz. Returns tlz's JSON result: status ok | invariant | invariant-init | deadlock | liveness | error | incomplete | setup-error; a counterexample `trace` (each step: action, changed, state as JSON, stateText as TLA+); setup errors with file, line, col and hint. Bounded by `timeout` (default 120 s).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tla file"},"config":{"type":"string","description":"path of the .cfg file (default: the spec's name with .cfg)"},"timeout":{"type":"number","description":"seconds before stopping with status incomplete (default 120)"},"maxStates":{"type":"integer","description":"stop after about this many distinct states"},"maxDepth":{"type":"integer","description":"do not expand states deeper than this"},"mode":{"type":"string","enum":["auto","interp","compiled"],"description":"auto (default): interpreter first, compiled when the state space is big"},"workers":{"type":"integer"},"budget":{"type":"number","description":"interpreter seconds before compiling in auto mode (default 2)"},"seed":{"type":"integer","description":"PRNG seed for RandomElement"},"coverage":{"type":"boolean","description":"report states per action and actions never enabled (interpreter)"},"noDeadlock":{"type":"boolean","description":"do not check for deadlock"}},"required":["spec"]}},
     \\{"name":"tlz_eval","description":"Evaluate a TLA+ expression of a spec with the cfg's constants. Without `state`: a constant expression's value. With `state`: a state expression's value in that state (e.g. an invariant), or for an action (Next, Send(\"a\")) the successors of the state, each with its action, params and changed variables.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"expr":{"type":"string","description":"a TLA+ expression"},"state":{"type":"string","description":"a predicate (x = 1 /\\ y = <<>>) or a JSON object of variable values, e.g. a trace step"},"config":{"type":"string"}},"required":["spec","expr"]}},
-    \\{"name":"tlz_simulate","description":"Random simulation of a TLA+ spec: follow random behaviours and check invariants and deadlock on them. Finds bugs in huge state spaces fast; finding none proves nothing. PROPERTIES are not checked.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"config":{"type":"string"},"num":{"type":"integer","description":"behaviours (default 1000)"},"depth":{"type":"integer","description":"steps per behaviour (default 100)"},"seed":{"type":"integer"},"timeout":{"type":"number","description":"seconds (default 120)"}},"required":["spec"]}},
-    \\{"name":"tlz_conform","description":"Check that a recorded run of the real system (JSON Lines, one observation per line: {\"action\":..., \"params\":..., \"state\":{...}}) is a behaviour of the spec. A tlz_check trace converted to that form conforms.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"trace":{"type":"string","description":"path of the JSON Lines log"},"config":{"type":"string"},"hidden":{"type":"integer","description":"unlogged steps allowed before each observation"},"stutter":{"type":"boolean"}},"required":["spec","trace"]}}
+    \\{"name":"tlz_simulate","description":"Random simulation of a TLA+ spec: follow random behaviours and check invariants and deadlock on them. Finds bugs in huge state spaces fast; finding none proves nothing. PROPERTIES are not checked.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"config":{"type":"string"},"num":{"type":"integer","description":"behaviours (default 1000)"},"depth":{"type":"integer","description":"steps per behaviour (default 100)"},"seed":{"type":"integer"},"noDeadlock":{"type":"boolean","description":"do not check for deadlock"},"timeout":{"type":"number","description":"seconds (default 120)"}},"required":["spec"]}},
+    \\{"name":"tlz_conform","description":"Check that a recorded run of the real system (JSON Lines, one observation per line: {\"action\":..., \"params\":..., \"state\":{...}}) is a behaviour of the spec. A tlz_check trace converted to that form conforms.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"trace":{"type":"string","description":"path of the JSON Lines log"},"config":{"type":"string"},"hidden":{"type":"integer","description":"unlogged steps allowed before each observation"},"stutter":{"type":"boolean"},"behavior":{"type":"boolean","description":"include one full-state matching behaviour"},"limit":{"type":"integer","description":"stop when more than N candidate states match (default 100000)"},"noConstraints":{"type":"boolean","description":"ignore CONSTRAINT and ACTION_CONSTRAINT"}},"required":["spec","trace"]}}
     \\]
 ;
 
@@ -27,7 +27,11 @@ fn int(args: std.json.ObjectMap, k: []const u8) ?i64 {
     const v = args.get(k) orelse return null;
     return switch (v) {
         .integer => |x| x,
-        .float => |f| @intFromFloat(f),
+        .float => |f| blk: {
+            if (!std.math.isFinite(f)) break :blk null;
+            if (f < -9.223372036854775e18 or f > 9.223372036854775e18) break :blk null;
+            break :blk @intFromFloat(f);
+        },
         else => null,
     };
 }
@@ -36,7 +40,7 @@ fn num(args: std.json.ObjectMap, k: []const u8) ?f64 {
     const v = args.get(k) orelse return null;
     return switch (v) {
         .integer => |x| @floatFromInt(x),
-        .float => |f| f,
+        .float => |f| if (std.math.isFinite(f)) f else null,
         else => null,
     };
 }
@@ -59,6 +63,8 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
         if (int(args, "maxStates")) |n| try v.appendSlice(a, &.{ "-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (int(args, "maxDepth")) |n| try v.appendSlice(a, &.{ "-maxdepth", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (int(args, "workers")) |n| try v.appendSlice(a, &.{ "-workers", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (num(args, "budget")) |b| try v.appendSlice(a, &.{ "-budget", try std.fmt.allocPrint(a, "{d}", .{b}) });
+        if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (flag(args, "coverage")) try v.append(a, "-coverage");
         if (flag(args, "noDeadlock")) try v.append(a, "-deadlock");
     } else if (std.mem.eql(u8, tool, "tlz_eval")) {
@@ -69,12 +75,18 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
         try v.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d}", .{num(args, "timeout") orelse 120}) });
         if (int(args, "depth")) |n| try v.appendSlice(a, &.{ "-depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (flag(args, "noDeadlock")) try v.append(a, "-deadlock");
     } else if (std.mem.eql(u8, tool, "tlz_conform")) {
         try v.appendSlice(a, &.{ "conform", "-json", "-trace", str(args, "trace") orelse return error.MissingTrace });
         if (int(args, "hidden")) |n| try v.appendSlice(a, &.{ "-hidden", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (flag(args, "stutter")) try v.append(a, "-stutter");
+        if (flag(args, "behavior")) try v.append(a, "-behavior");
+        if (int(args, "limit")) |n| try v.appendSlice(a, &.{ "-limit", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (flag(args, "noConstraints")) try v.append(a, "-noconstraints");
     } else return error.UnknownTool;
     if (str(args, "config")) |c| try v.appendSlice(a, &.{ "-config", c });
+    // End of options: prevent user-supplied spec/expr starting with '-' from acting as flags.
+    try v.append(a, "--");
     try v.append(a, spec);
     if (std.mem.eql(u8, tool, "tlz_eval")) try v.append(a, str(args, "expr") orelse return error.MissingExpr);
     return v.items;
@@ -99,16 +111,20 @@ fn writeError(w: *std.Io.Writer, id: J, code: i32, msg: []const u8) !void {
 }
 
 /// A tools/call result: the tool's JSON as text and as structuredContent.
-fn toolResult(a: std.mem.Allocator, text: []const u8, is_error: bool) ![]const u8 {
+fn toolResult(a: std.mem.Allocator, text: []const u8, force_error: ?bool) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     try w.writeAll("{\"content\":[{\"type\":\"text\",\"text\":");
     try rt.jsonStr(w, text);
     try w.writeAll("}]");
+    var is_error = force_error orelse false;
     if (std.json.parseFromSlice(J, a, text, .{})) |parsed| {
         if (parsed.value == .object) {
             try w.writeAll(",\"structuredContent\":");
             try w.writeAll(text);
+            if (force_error == null) if (str(parsed.value.object, "status")) |st| {
+                is_error = std.mem.eql(u8, st, "setup-error") or std.mem.eql(u8, st, "trace-error");
+            };
         }
     } else |_| {}
     try w.print(",\"isError\":{s}}}", .{if (is_error) "true" else "false"});
@@ -132,8 +148,7 @@ fn callTool(a: std.mem.Allocator, io: std.Io, self: []const u8, name: []const u8
         last = line;
     };
     if (last.len == 0) return toolResult(a, try std.fmt.allocPrint(a, "tlz printed no result; stderr: {s}", .{r.stderr[0..@min(r.stderr.len, 2000)]}), true);
-    const is_error = std.mem.indexOf(u8, last, "\"status\":\"setup-error\"") != null;
-    return toolResult(a, last, is_error);
+    return toolResult(a, last, null);
 }
 
 pub fn run(io: std.Io) !u8 {
@@ -146,7 +161,12 @@ pub fn run(io: std.Io) !u8 {
     const w = &out.interface;
     while (true) {
         const line = in.interface.takeDelimiter('\n') catch |e| switch (e) {
-            error.StreamTooLong => continue,
+            error.StreamTooLong => {
+                // Drain the oversized line up to '\n' so the next message stays framed.
+                _ = in.interface.discardDelimiterInclusive('\n') catch return 0;
+                try writeError(w, .null, -32600, "request too large");
+                continue;
+            },
             else => return 0,
         } orelse return 0;
         if (std.mem.trim(u8, line, " \r\t").len == 0) continue;

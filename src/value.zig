@@ -134,7 +134,7 @@ pub fn fieldIndex(f: *const Func, k: Value) ?usize {
 }
 
 fn tagRank(v: Value) u8 {
-    return @intFromEnum(std.meta.activeTag(v));
+    return @backingInt(std.meta.activeTag(v));
 }
 
 pub fn cmp(a: Value, b: Value) std.math.Order {
@@ -314,7 +314,7 @@ pub inline fn mix(h: u64, x: u64) u64 {
 }
 
 pub fn hash(h0: u64, v: Value) u64 {
-    const tag: u64 = @intFromEnum(std.meta.activeTag(v));
+    const tag: u64 = @backingInt(std.meta.activeTag(v));
     var h = mix(h0, tag + 0x51);
     switch (v) {
         .boolean => |b| h = mix(h, @intFromBool(b)),
@@ -373,7 +373,7 @@ fn writeAssume(out: *std.ArrayList(u8), v: Value) void {
         for (v.func.vals) |x| writeAssume(out, x);
         return;
     }
-    out.appendAssumeCapacity(@intFromEnum(std.meta.activeTag(v)));
+    out.appendAssumeCapacity(@backingInt(std.meta.activeTag(v)));
     switch (v) {
         .boolean => |b| out.appendAssumeCapacity(@intFromBool(b)),
         .int => |x| out.appendSliceAssumeCapacity(std.mem.asBytes(&x)),
@@ -415,7 +415,7 @@ pub const Reader = struct {
             f.* = .{ .keys = ks, .vals = vs, .shape = id };
             return .{ .func = f };
         }
-        const tag: std.meta.Tag(Value) = @enumFromInt(r.b[r.i]);
+        const tag: std.meta.Tag(Value) = @fromBackingInt(@intCast(r.b[r.i]));
         r.i += 1;
         switch (tag) {
             .boolean => {

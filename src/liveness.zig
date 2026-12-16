@@ -657,7 +657,8 @@ fn children(a: std.mem.Allocator, n: *Node, out: *std.ArrayList(*Node)) !void {
         .fairness => |x| {
             try out.append(a, x.a);
             try out.append(a, x.sub);
-        },        .lambda => |d| try out.append(a, d.body),
+        },
+        .lambda => |d| try out.append(a, d.body),
     }
 }
 
