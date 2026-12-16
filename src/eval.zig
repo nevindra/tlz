@@ -688,8 +688,8 @@ fn noActionNode(n: *Node) bool {
 
 /// TRUE when act would only test g (see plainGuard), or g calls a definition
 /// that assigns nothing (defNoAction) with arguments that are not primed.
-fn testableGuard(g: *const Node, env: Env) bool {
-    if (plainGuard(g, env)) return true;
+fn testableGuard(g: *const Node, env: Env, init_mode: bool) bool {
+    if (plainGuard(g, env, init_mode)) return true;
     const ref, const args: []*Node = switch (g.data) {
         .ident => |x| .{ x.ref, &.{} },
         .app => |x| .{ x.ref, x.args },
@@ -1766,12 +1766,20 @@ pub const Ctx = struct {
                 return .{ .set = V.normalize(out) };
             },
             .union_ => {
-                var acc: []const Value = &.{};
-                for (try c.evalSet(e, env)) |s| {
+                const outer = try c.evalSet(e, env);
+                var total: usize = 0;
+                for (outer) |s| {
                     if (s != .set) return c.fail(n, "UNION of a non-set", .{});
-                    acc = try V.setUnion(c.a, acc, s.set);
+                    total += s.set.len;
                 }
-                return .{ .set = acc };
+                if (total == 0) return Value.empty_set;
+                const all = try c.a.alloc(Value, total);
+                var k: usize = 0;
+                for (outer) |s| {
+                    @memcpy(all[k .. k + s.set.len], s.set);
+                    k += s.set.len;
+                }
+                return .{ .set = V.normalize(all) };
             },
             .unchanged => {
                 const before = try c.eval(e, env);
@@ -1866,19 +1874,23 @@ pub const Ctx = struct {
             .fn_merge => {
                 const f = try c.eval(l, env);
                 const g = try c.eval(r, env);
+                const fkeys = switch (f) {
+                    .func, .seq => try c.keysOf(f),
+                    else => return c.fail(n, "@@ applied to a non-function", .{}),
+                };
                 var ks: std.ArrayList(Value) = .empty;
                 var vs: std.ArrayList(Value) = .empty;
                 inline for (.{ f, g }, 0..) |side, which| {
                     switch (side) {
                         .func => |fp| for (fp.keys, fp.vals) |k, v| {
-                            if (which == 0 or V.indexOf(try c.keysOf(f), k) == null) {
+                            if (which == 0 or V.indexOf(fkeys, k) == null) {
                                 try ks.append(c.a, k);
                                 try vs.append(c.a, v);
                             }
                         },
                         .seq => |xs| for (xs, 0..) |v, i| {
                             const k: Value = .{ .int = @intCast(i + 1) };
-                            if (which == 0 or V.indexOf(try c.keysOf(f), k) == null) {
+                            if (which == 0 or V.indexOf(fkeys, k) == null) {
                                 try ks.append(c.a, k);
                                 try vs.append(c.a, v);
                             }
@@ -2333,7 +2345,7 @@ pub const Ctx = struct {
             env = e;
         }
         for (h.guards, h.levels) |g, l| {
-            if (!testableGuard(g, env)) return null;
+            if (!testableGuard(g, env, c.init_mode)) return null;
             if (l >= from and !try c.evalBool(g, env)) return l;
         }
         return null;
@@ -2366,7 +2378,7 @@ pub const Ctx = struct {
                 // Leading plain guards are checked before any continuation is
                 // built: most actions are disabled by their first conjunct.
                 var first: usize = 0;
-                while (first + 1 < xs.len and plainGuard(xs[first], env)) : (first += 1) {
+                while (first + 1 < xs.len and plainGuard(xs[first], env, c.init_mode)) : (first += 1) {
                     if (!try c.evalBool(xs[first], env)) return;
                 }
                 var r = rest;
@@ -2638,15 +2650,15 @@ fn unchangedVarsEnv(a: std.mem.Allocator, e: *Node, env: Env, out: *std.ArrayLis
 
 /// TRUE when act would only evaluate n as a Boolean guard: no branching, no
 /// assignment, no operator expansion.
-fn plainGuard(n: *const Node, env: Env) bool {
+fn plainGuard(n: *const Node, env: Env, init_mode: bool) bool {
     return switch (n.data) {
         // `/\ up /\ step < Max` on one line: one conjunct made of guards
         .conj => |xs| for (xs) |x| {
-            if (!plainGuard(x, env)) break false;
+            if (!plainGuard(x, env, init_mode)) break false;
         } else true,
         .disj, .exists, .if_, .case_, .let, .action_sq, .action_angle => false,
         .binop => |x| if (x.op == .eq or x.op == .in) (x.l.data != .prime and !(x.l.data == .ident and switch (x.l.data.ident.ref) {
-            .variable => true,
+            .variable => init_mode,
             // a parameter bound to x' by name: an assignment
             .local => |i| lookup(env, i).b == .expr,
             else => false,

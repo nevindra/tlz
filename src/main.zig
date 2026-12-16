@@ -293,7 +293,17 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
         io.random(&b);
         break :blk std.mem.readInt(u64, &b, .little) >> 11;
     };
-    const res = try sim.run(p, .{ .num = o.sim_num, .depth = o.sim_depth, .seed = seed, .check_deadlock = pr.check_deadlock, .io = io, .deadline_ns = o.deadline_ns }, a);
+    var pp = format.ProgressPrinter{ .io = io, .json = o.json, .t0 = t0 };
+    const res = try sim.run(p, .{
+        .num = o.sim_num,
+        .depth = o.sim_depth,
+        .seed = seed,
+        .check_deadlock = pr.check_deadlock,
+        .io = io,
+        .deadline_ns = o.deadline_ns,
+        .workers = o.workers,
+        .progress = if (o.progress) pp.hook() else null,
+    }, a);
     const secs = format.secsSince(io, t0);
     const code: u8 = switch (res.outcome) {
         .ok => 0,

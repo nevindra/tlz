@@ -1,12 +1,13 @@
 //! Random simulation (`-simulate`): instead of every state, follow random
 //! behaviours from random initial states, each up to `depth` steps, checking the
-//! invariants and deadlock on the way. It finds bugs in state spaces too big to
-//! search, but a run without errors proves nothing about the states it missed.
+//! invariants and deadlock on the way. Supports multi-worker parallel sampling
+//! (`workers > 1`) with deterministic per-worker seeding and progress callbacks.
 //! Interpreter only; PROPERTIES are not checked.
 
 const std = @import("std");
 const V = @import("value.zig");
 const E = @import("eval.zig");
+const check = @import("check.zig");
 const Value = V.Value;
 
 pub const Opts = struct {
@@ -18,6 +19,8 @@ pub const Opts = struct {
     check_deadlock: bool,
     io: std.Io,
     deadline_ns: ?i96 = null,
+    workers: usize = 1,
+    progress: ?check.Progress = null,
 };
 
 pub const Outcome = enum { ok, invariant, deadlock, eval_error, timeout };
@@ -63,11 +66,159 @@ fn copyState(a: std.mem.Allocator, st: []const Value) ![]const Value {
     return out;
 }
 
+const SimWorker = struct {
+    p: *const E.Program,
+    o: Opts,
+    starts: []const []const Value,
+    root: ?*@import("ast.zig").Def,
+    quota: u64,
+    seed: u64,
+    stop: *std.atomic.Value(bool),
+    total_gen: *std.atomic.Value(u64),
+    res: Result = .{},
+    arena: std.heap.ArenaAllocator = undefined,
+    err: ?anyerror = null,
+
+    fn run(w: *SimWorker) void {
+        w.exec() catch |e| {
+            w.err = e;
+            w.stop.store(true, .release);
+        };
+    }
+
+    fn exec(w: *SimWorker) !void {
+        const pa = std.heap.smp_allocator;
+        const keep = w.arena.allocator();
+        const nvars = w.p.m.variables.len;
+        const trail = try pa.alloc(u32, nvars + 1);
+        defer pa.free(trail);
+        const same = try pa.alloc(bool, nvars);
+        defer pa.free(same);
+        var step_arena = std.heap.ArenaAllocator.init(pa);
+        defer step_arena.deinit();
+        var trace_arena = std.heap.ArenaAllocator.init(pa);
+        defer trace_arena.deinit();
+
+        var prng = std.Random.DefaultPrng.init(w.seed);
+        const rnd = prng.random();
+        var trace: std.ArrayList([]const Value) = .empty;
+        var labels: std.ArrayList(u32) = .empty;
+
+        while (w.res.traces < w.quota) {
+            if (w.stop.load(.acquire)) return;
+            if (w.o.deadline_ns) |dl| if (std.Io.Timestamp.now(w.o.io, .awake).nanoseconds >= dl) {
+                w.res.outcome = .timeout;
+                w.stop.store(true, .release);
+                return;
+            };
+            _ = trace_arena.reset(.retain_capacity);
+            const ta = trace_arena.allocator();
+            trace = .empty;
+            labels = .empty;
+            const first = w.starts[rnd.uintLessThan(usize, w.starts.len)];
+            try trace.append(ta, try copyState(ta, first));
+            try labels.append(ta, 0);
+            w.res.traces += 1;
+
+            var d: u64 = 0;
+            while (d < w.o.depth) : (d += 1) {
+                if (d & 255 == 255) {
+                    if (w.stop.load(.acquire)) {
+                        w.res.depth = @max(w.res.depth, trace.items.len);
+                        return;
+                    }
+                    if (w.o.deadline_ns) |dl| if (std.Io.Timestamp.now(w.o.io, .awake).nanoseconds >= dl) {
+                        w.res.outcome = .timeout;
+                        w.res.depth = @max(w.res.depth, trace.items.len);
+                        w.stop.store(true, .release);
+                        return;
+                    };
+                }
+                _ = step_arena.reset(.retain_capacity);
+                const sa = step_arena.allocator();
+                const cur = trace.items[trace.items.len - 1];
+                const level: u32 = @intCast(trace.items.len);
+                var col = Collect{ .a = sa };
+                const next = try sa.alloc(?Value, nvars);
+                @memset(next, null);
+                var c = E.Ctx{ .p = w.p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .level = level, .cov_on = true, .cov_root = w.root };
+                c.act(w.p.next, null, null, .{ .ctx = &col, .emit = Collect.emit }) catch |e| {
+                    if (e != error.EvalFailed) return e;
+                    w.res.outcome = .eval_error;
+                    w.res.err_msg = try keep.dupe(u8, c.err_msg);
+                    w.res.err_line = c.err_line;
+                    w.res = try finish(&w.res, keep, trace.items, labels.items);
+                    w.stop.store(true, .release);
+                    return;
+                };
+                if (col.states.items.len == 0) {
+                    if (w.o.check_deadlock) {
+                        w.res.outcome = .deadlock;
+                        w.res = try finish(&w.res, keep, trace.items, labels.items);
+                        w.stop.store(true, .release);
+                        return;
+                    }
+                    break;
+                }
+                var choices: std.ArrayList(usize) = .empty;
+                for (col.states.items, 0..) |st, k| {
+                    var ic = E.Ctx{ .p = w.p, .a = sa, .cur = st, .next = &.{}, .level = level + 1 };
+                    const inside = (try inModel(w.p, &ic, cur, st, &w.res, keep)) orelse {
+                        w.res = try finish(&w.res, keep, trace.items, labels.items);
+                        w.stop.store(true, .release);
+                        return;
+                    };
+                    if (inside) {
+                        try choices.append(sa, k);
+                        continue;
+                    }
+                    w.res.generated += 1;
+                    if (try failingInvariant(w.p, &ic, &w.res, keep)) |name| {
+                        w.res.outcome = .invariant;
+                        w.res.name = name;
+                        try trace.append(ta, try copyState(ta, st));
+                        try labels.append(ta, col.labels.items[k]);
+                        w.res = try finish(&w.res, keep, trace.items, labels.items);
+                        w.stop.store(true, .release);
+                        return;
+                    } else if (w.res.outcome == .eval_error) {
+                        w.res = try finish(&w.res, keep, trace.items, labels.items);
+                        w.stop.store(true, .release);
+                        return;
+                    }
+                }
+                if (choices.items.len == 0) break;
+                const pick = choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                const st = col.states.items[pick];
+                w.res.generated += 1;
+                try trace.append(ta, try copyState(ta, st));
+                try labels.append(ta, col.labels.items[pick]);
+                w.res.depth = @max(w.res.depth, trace.items.len);
+                var ic = E.Ctx{ .p = w.p, .a = sa, .cur = st, .next = &.{}, .level = level + 1 };
+                if (try failingInvariant(w.p, &ic, &w.res, keep)) |name| {
+                    w.res.outcome = .invariant;
+                    w.res.name = name;
+                    w.res = try finish(&w.res, keep, trace.items, labels.items);
+                    w.stop.store(true, .release);
+                    return;
+                } else if (w.res.outcome == .eval_error) {
+                    w.res = try finish(&w.res, keep, trace.items, labels.items);
+                    w.stop.store(true, .release);
+                    return;
+                }
+            }
+            w.res.depth = @max(w.res.depth, trace.items.len);
+            if (w.o.progress) |pr| if (w.res.traces & 15 == 0) {
+                const g = w.total_gen.fetchAdd(0, .monotonic) + w.res.generated;
+                pr.f(pr.ctx, .{ .depth = w.res.depth, .generated = g, .distinct = 0, .queue = 0 });
+            };
+        }
+    }
+};
+
 pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
     var res = Result{ .seed = o.seed };
-    var prng = std.Random.DefaultPrng.init(o.seed);
-    const rnd = prng.random();
-    const pa = std.heap.page_allocator;
+    const pa = std.heap.smp_allocator;
     const nvars = p.m.variables.len;
     const trail = try pa.alloc(u32, nvars + 1);
     defer pa.free(trail);
@@ -93,7 +244,7 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
     }
     res.generated = inits.states.items.len;
     if (inits.states.items.len == 0) return res;
-    // invariants of the initial states, then the ones inside the model (CONSTRAINT)
+
     var starts: std.ArrayList([]const Value) = .empty;
     for (inits.states.items) |st| {
         var ic = E.Ctx{ .p = p, .a = init_arena.allocator(), .cur = st, .next = &.{}, .level = 1 };
@@ -120,92 +271,66 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
         return res;
     }
 
-    var step_arena = std.heap.ArenaAllocator.init(pa);
-    defer step_arena.deinit();
-    var trace_arena = std.heap.ArenaAllocator.init(pa);
-    defer trace_arena.deinit();
-    var trace: std.ArrayList([]const Value) = .empty;
-    var labels: std.ArrayList(u32) = .empty;
+    const nthreads: usize = @max(1, @min(o.workers, @as(usize, @intCast(@min(o.num, 64)))));
+    var stop = std.atomic.Value(bool).init(false);
+    var total_gen = std.atomic.Value(u64).init(res.generated);
 
-    while (res.traces < o.num) {
-        if (o.deadline_ns) |d| if (std.Io.Timestamp.now(o.io, .awake).nanoseconds >= d) {
-            res.outcome = .timeout;
-            return res;
+    const ws = try pa.alloc(SimWorker, nthreads);
+    defer pa.free(ws);
+    for (ws, 0..) |*w, i| {
+        const base = o.num / nthreads;
+        const extra: u64 = if (i < o.num % nthreads) 1 else 0;
+        var wo = o;
+        if (i != 0) wo.progress = null;
+        w.* = .{
+            .p = p,
+            .o = wo,
+            .starts = starts.items,
+            .root = root,
+            .quota = base + extra,
+            .seed = if (nthreads == 1) o.seed else V.mix(o.seed, @as(u64, @intCast(i + 1))),
+            .stop = &stop,
+            .total_gen = &total_gen,
+            .arena = std.heap.ArenaAllocator.init(pa),
         };
-        _ = trace_arena.reset(.retain_capacity);
-        const ta = trace_arena.allocator();
-        trace = .empty;
-        labels = .empty;
-        const first = starts.items[rnd.uintLessThan(usize, starts.items.len)];
-        try trace.append(ta, try copyState(ta, first));
-        try labels.append(ta, 0);
-        res.traces += 1;
+    }
+    defer for (ws) |*w| w.arena.deinit();
 
-        var d: u64 = 0;
-        while (d < o.depth) : (d += 1) {
-            if (d & 255 == 255) if (o.deadline_ns) |dl| if (std.Io.Timestamp.now(o.io, .awake).nanoseconds >= dl) {
-                res.outcome = .timeout;
-                res.depth = @max(res.depth, trace.items.len);
-                return res;
-            };
-            _ = step_arena.reset(.retain_capacity);
-            const sa = step_arena.allocator();
-            const cur = trace.items[trace.items.len - 1];
-            const level: u32 = @intCast(trace.items.len);
-            var col = Collect{ .a = sa };
-            const next = try sa.alloc(?Value, nvars);
-            @memset(next, null);
-            var c = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .level = level, .cov_on = true, .cov_root = root };
-            c.act(p.next, null, null, .{ .ctx = &col, .emit = Collect.emit }) catch |e| {
-                if (e != error.EvalFailed) return e;
-                res.outcome = .eval_error;
-                res.err_msg = try keep.dupe(u8, c.err_msg);
-                res.err_line = c.err_line;
-                return finish(&res, keep, trace.items, labels.items);
-            };
-            if (col.states.items.len == 0) {
-                if (o.check_deadlock) {
-                    res.outcome = .deadlock;
-                    return finish(&res, keep, trace.items, labels.items);
-                }
-                break;
-            }
-            // Only steps inside the model (CONSTRAINT, ACTION_CONSTRAINT) can be
-            // taken. As in the full search, the successors outside it are still
-            // counted and checked against the invariants.
-            var choices: std.ArrayList(usize) = .empty;
-            for (col.states.items, 0..) |st, k| {
-                var ic = E.Ctx{ .p = p, .a = sa, .cur = st, .next = &.{}, .level = level + 1 };
-                const inside = (try inModel(p, &ic, cur, st, &res, keep)) orelse
-                    return finish(&res, keep, trace.items, labels.items);
-                if (inside) {
-                    try choices.append(sa, k);
-                    continue;
-                }
-                res.generated += 1;
-                if (try failingInvariant(p, &ic, &res, keep)) |name| {
-                    res.outcome = .invariant;
-                    res.name = name;
-                    try trace.append(ta, try copyState(ta, st));
-                    try labels.append(ta, col.labels.items[k]);
-                    return finish(&res, keep, trace.items, labels.items);
-                } else if (res.outcome == .eval_error) return finish(&res, keep, trace.items, labels.items);
-            }
-            if (choices.items.len == 0) break;
-            const pick = choices.items[rnd.uintLessThan(usize, choices.items.len)];
-            const st = col.states.items[pick];
-            res.generated += 1;
-            try trace.append(ta, try copyState(ta, st));
-            try labels.append(ta, col.labels.items[pick]);
-            res.depth = @max(res.depth, trace.items.len);
-            var ic = E.Ctx{ .p = p, .a = sa, .cur = st, .next = &.{}, .level = level + 1 };
-            if (try failingInvariant(p, &ic, &res, keep)) |name| {
-                res.outcome = .invariant;
-                res.name = name;
-                return finish(&res, keep, trace.items, labels.items);
-            } else if (res.outcome == .eval_error) return finish(&res, keep, trace.items, labels.items);
+    if (nthreads == 1) {
+        ws[0].run();
+    } else {
+        const ts = try pa.alloc(std.Thread, nthreads - 1);
+        defer pa.free(ts);
+        for (ts, ws[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, SimWorker.run, .{w});
+        ws[0].run();
+        for (ts) |t| t.join();
+    }
+
+    for (ws) |*w| {
+        if (w.err) |e| return e;
+        res.generated += w.res.generated;
+        res.traces += w.res.traces;
+        res.depth = @max(res.depth, w.res.depth);
+    }
+    // Prefer concrete violations over timeout, breaking ties by lowest worker index.
+    var winner: ?*const SimWorker = null;
+    for (ws) |*w| {
+        if (w.res.outcome == .ok) continue;
+        if (winner == null or (winner.?.res.outcome == .timeout and w.res.outcome != .timeout)) {
+            winner = w;
         }
-        res.depth = @max(res.depth, trace.items.len);
+    }
+    if (winner) |w| {
+        res.outcome = w.res.outcome;
+        res.name = w.res.name;
+        res.err_msg = if (w.res.err_msg.len > 0) try keep.dupe(u8, w.res.err_msg) else "";
+        res.err_line = w.res.err_line;
+        if (w.res.trace) |tr| {
+            const out = try keep.alloc([]const Value, tr.len);
+            for (out, tr) |*d, s| d.* = try copyState(keep, s);
+            res.trace = out;
+        }
+        if (w.res.labels) |ls| res.labels = try keep.dupe(u32, ls);
     }
     return res;
 }

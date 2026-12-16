@@ -53,7 +53,9 @@ pub const SimOpts = struct {
     traces: u64 = 1000,
     max_depth: u64 = 100,
     seed: ?u64 = null,
+    workers: usize = 1,
     deadline_ns: ?i96 = null,
+    progress: ?check.Progress = null,
 };
 
 pub const LoadError = error{
@@ -165,6 +167,8 @@ pub const Spec = struct {
             .check_deadlock = pr.check_deadlock,
             .io = io,
             .deadline_ns = opts.deadline_ns,
+            .workers = opts.workers,
+            .progress = opts.progress,
         }, s.arena.allocator());
     }
 
