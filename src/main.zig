@@ -54,6 +54,7 @@ const usage =
     \\  -seed N                  PRNG seed for -simulate and RandomElement
     \\  -interp                  interpreter only (do not compile)
     \\  -compiled                compiled only (build or use cache)
+    \\  -fast                    non-deterministic parallel BFS (faster on many cores)
     \\  -budget SECS             interpreter time before compiling (default: 2)
     \\  -v                       show the path taken (interp / compiled)
     \\  --parse SPEC...          parse only
@@ -128,6 +129,7 @@ const Opts = struct {
     json: bool = false,
     no_deadlock: bool = false,
     mode: Mode = .auto,
+    fast: bool = false,
     verbose: bool = false,
     coverage: bool = false,
     conform: bool = false,
@@ -483,13 +485,14 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .workers = o.workers,
         .json = o.json,
         .progress = o.progress,
+        .fast = o.fast,
         .max_states = o.max_states,
         .max_depth = o.max_depth,
         .deadline_ns = o.deadline_ns,
     }, bin.?, cpath, epr.spath, epr.p.src_files);
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
+const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "difftrace", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -734,6 +737,8 @@ fn realMain(init: std.process.Init) !u8 {
             o.mode = .interp;
         } else if (eq(u8, name, "compiled")) {
             o.mode = .compiled;
+        } else if (eq(u8, name, "fast")) {
+            o.fast = true;
         } else if (eq(u8, name, "v") or eq(u8, name, "verbose")) {
             o.verbose = true;
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {

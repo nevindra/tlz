@@ -277,6 +277,19 @@ inline fn zig(x: i64) u64 {
     return @bitCast((x << 1) ^ (x >> 63));
 }
 
+/// TRUE when T has no slices/pointers and can be stored directly as flat struct
+/// bytes in the BFS frontier (zero varint encoding/decoding overhead).
+pub fn isFixedState(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => true,
+        .array => |a| isFixedState(a.child),
+        .@"struct" => |s| inline for (s.field_types) |FT| {
+            if (!isFixedState(FT)) break false;
+        } else true,
+        else => false,
+    };
+}
+
 pub fn encodedLen(comptime T: type, v: T) usize {
     return encodedLenImpl(T, v, false);
 }
@@ -1144,6 +1157,8 @@ pub const RunOpts = struct {
     /// NDJSON progress lines on stdout (json) or text on stderr, at most once a second
     progress: bool = false,
     json: bool = false,
+    /// Non-deterministic lock-free parallel BFS (skips keyed sort/merge/fixLevel)
+    fast: bool = false,
     t0: std.Io.Timestamp = undefined,
 };
 
@@ -1654,34 +1669,40 @@ pub fn Search(comptime S: type) type {
                 return Key.of(w.cur_idx, w.successors -| 1);
             }
 
+            inline fn acquireInsert(w: *Worker) void {
+                const sh = w.sh;
+                while (true) {
+                    w.in_insert.store(true, .seq_cst);
+                    if (!sh.growing.load(.seq_cst)) return;
+                    w.in_insert.store(false, .seq_cst);
+                    while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
+                }
+            }
+
             /// TRUE if the state is to be kept: it is new, or (see out_keys)
             /// found with a smaller key than the one with its fingerprint.
             /// Grows `visited` safely if it is half full (including during Init).
             fn insertFp(w: *Worker, fp: u64) !bool {
                 const sh = w.sh;
-                if (!sh.keyed) {
+                if (sh.threads <= 1) {
                     const v = sh.visited;
                     if (v.count.load(.monotonic) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
                     return v.insert(fp, w.cur_fp);
                 }
                 while (true) {
-                    w.in_insert.store(true, .seq_cst);
-                    if (sh.growing.load(.seq_cst)) {
-                        w.in_insert.store(false, .seq_cst);
-                        while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
-                        continue;
-                    }
                     const v = sh.visited;
-                    if (v.count.load(.monotonic) * 2 < v.slots.len) {
-                        defer w.in_insert.store(false, .release);
+                    if (!sh.growing.load(.monotonic) and v.count.load(.monotonic) * 2 < v.slots.len) {
+                        if (!sh.keyed) return v.insert(fp, w.cur_fp);
                         return switch (v.insertKeyed(fp, w.emitKey())) {
                             .old => false,
                             .new => true,
                             .lowered => reduced(),
                         };
                     }
+                    // Yield insert guard while table grows, then re-acquire.
                     w.in_insert.store(false, .seq_cst);
                     try w.grow();
+                    w.acquireInsert();
                 }
             }
 
@@ -1701,11 +1722,15 @@ pub fn Search(comptime S: type) type {
 
             /// Appends a stored state to `out`.
             fn keep(w: *Worker, st: *const S.State, fp: u64) !void {
-                var n: usize = 0;
-                inline for (fields.field_names, fields.field_types) |f, FT| n += stateLen(FT, @field(st.*, f));
                 try w.offsets.append(pa, w.out.items.len);
-                try w.out.ensureUnusedCapacity(pa, n);
-                inline for (fields.field_names, fields.field_types) |f, FT| writeState(FT, &w.out, @field(st.*, f));
+                if (comptime isFixedState(S.State)) {
+                    try w.out.appendSlice(pa, std.mem.asBytes(st));
+                } else {
+                    var n: usize = 0;
+                    inline for (fields.field_names, fields.field_types) |f, FT| n += stateLen(FT, @field(st.*, f));
+                    try w.out.ensureUnusedCapacity(pa, n);
+                    inline for (fields.field_names, fields.field_types) |f, FT| writeState(FT, &w.out, @field(st.*, f));
+                }
                 if (w.sh.keyed) {
                     try w.out_fps.append(pa, normFp(fp));
                     if (reduced()) try w.out_keys.append(pa, w.emitKey());
@@ -1845,6 +1870,11 @@ pub fn Search(comptime S: type) type {
             fn replayEmit(w: *Worker, st: S.State, comptime same: comptime_int, label: u32) !void {
                 if (w.replay_found != null) return;
                 if (normFp(try w.fpOf(&st, same)) != w.replay_target) return;
+                if (comptime isFixedState(S.State)) {
+                    w.replay_found = st;
+                    w.replay_label = label;
+                    return;
+                }
                 var buf: std.ArrayList(u8) = .empty;
                 defer buf.deinit(pa);
                 var n: usize = 0;
@@ -1859,15 +1889,16 @@ pub fn Search(comptime S: type) type {
             /// An error with key `key`; `stored`: the fingerprint of the stored
             /// state it is about (its key may still go down), or 0.
             fn fail(w: *Worker, what: Outcome, st: S.State, name: []const u8, fp: u64, outside: bool, key: u64, stored: u64) void {
-                // copy the state out of the scratch arena
-                var buf: std.ArrayList(u8) = .empty;
-                defer buf.deinit(pa);
-                var n: usize = 0;
-                inline for (fields.field_names, fields.field_types) |f, FT| n += encodedLen(FT, @field(st, f));
-                buf.ensureUnusedCapacity(pa, n) catch {};
-                if (buf.capacity >= n) inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &buf, @field(st, f));
-                var rd = Reader{ .b = buf.items };
-                const copy: ?S.State = if (buf.items.len == n) rd.read(S.State, pa) catch null else null;
+                const copy: ?S.State = if (comptime isFixedState(S.State)) st else blk: {
+                    var buf: std.ArrayList(u8) = .empty;
+                    defer buf.deinit(pa);
+                    var n: usize = 0;
+                    inline for (fields.field_names, fields.field_types) |f, FT| n += encodedLen(FT, @field(st, f));
+                    buf.ensureUnusedCapacity(pa, n) catch {};
+                    if (buf.capacity >= n) inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &buf, @field(st, f));
+                    var rd = Reader{ .b = buf.items };
+                    break :blk if (buf.items.len == n) rd.read(S.State, pa) catch null else null;
+                };
                 w.addFail(.{ .key = key, .stored = stored, .outcome = what, .name = name, .bad_fp = normFp(fp), .bad_parent = w.cur_fp, .outside = outside, .state = copy });
             }
 
@@ -1905,8 +1936,13 @@ pub fn Search(comptime S: type) type {
                 };
                 _ = w.arena.reset(.retain_capacity);
                 const a = w.arena.allocator();
-                var rd = Reader{ .b = bytes };
-                const s = try rd.readState(S.State, a);
+                var s: S.State = undefined;
+                if (comptime isFixedState(S.State)) {
+                    @memcpy(std.mem.asBytes(&s), bytes);
+                } else {
+                    var rd = Reader{ .b = bytes };
+                    s = try rd.readState(S.State, a);
+                }
                 w.cur = &s;
                 var c = Ctx{ .a = a };
                 w.ctx = &c;
@@ -2007,11 +2043,15 @@ pub fn Search(comptime S: type) type {
             fn expandAll(w: *Worker) void {
                 const sh = w.sh;
                 const chunk: usize = @max(1, @min(256, sh.frontier.len / (sh.threads * 8) + 1));
+                // Hold the insert guard across chunks (releasing only on table grow or return)
+                // instead of issuing two .seq_cst fences per generated successor.
+                if (sh.threads > 1) w.acquireInsert();
+                defer if (sh.threads > 1) w.in_insert.store(false, .release);
                 while (!sh.stop.load(.acquire)) {
                     const start = sh.cursor.fetchAdd(chunk, .monotonic);
                     if (start >= sh.frontier.len) break;
                     // keyed: past the index of an error found, nothing smaller can come
-                    if (start > Key.index(sh.fail_key.load(.monotonic))) break;
+                    if (sh.keyed and start > Key.index(sh.fail_key.load(.monotonic))) break;
                     if (sh.opts.max_states != null or sh.opts.deadline_ns != null) {
                         const b: Bound = if (sh.opts.max_states != null and sh.visited.count.load(.monotonic) >= sh.opts.max_states.?)
                             .maxstates
@@ -2027,7 +2067,13 @@ pub fn Search(comptime S: type) type {
                     }
                     const end = @min(start + chunk, sh.frontier.len);
                     for (sh.frontier[start..end], start..) |st, idx| {
-                        if (idx > Key.index(sh.fail_key.load(.monotonic))) return;
+                        if (idx + 2 < end) @prefetch(sh.frontier[idx + 2].ptr, .{ .locality = 1 });
+                        if (sh.keyed and idx > Key.index(sh.fail_key.load(.monotonic))) return;
+                        if (sh.threads > 1 and sh.growing.load(.monotonic)) {
+                            w.in_insert.store(false, .seq_cst);
+                            while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
+                            w.acquireInsert();
+                        }
                         w.cur_idx = idx;
                         w.expand(st) catch |e| {
                             // an evaluation error is among the fails; keyed, a
@@ -2210,7 +2256,7 @@ pub fn Search(comptime S: type) type {
                 res.generated += w.generated;
                 w.generated = 0;
             }
-            if (threads > 1) try visited.keyed();
+            if (threads > 1 and !opts.fast) try visited.keyed();
 
             var frontier: std.ArrayList([]const u8) = .empty;
             var prev: std.ArrayList(std.ArrayList(u8)) = .empty;
@@ -2240,10 +2286,13 @@ pub fn Search(comptime S: type) type {
                     frontier.shrinkRetainingCapacity(sh.next_len.load(.monotonic));
                 } else {
                     frontier.clearRetainingCapacity();
+                    var total_n: usize = 0;
+                    for (workers) |*w| total_n += w.offsets.items.len;
+                    try frontier.ensureTotalCapacity(pa, total_n);
                     for (workers) |*w| {
                         for (w.offsets.items, 0..) |off, i| {
                             const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
-                            try frontier.append(pa, w.out.items[off..end]);
+                            frontier.appendAssumeCapacity(w.out.items[off..end]);
                         }
                     }
                 }
@@ -2286,7 +2335,7 @@ pub fn Search(comptime S: type) type {
                 sh.cursor.store(0, .monotonic);
                 sh.fail_key.store(Key.none, .monotonic);
                 sh.next_len.store(0, .monotonic);
-                sh.keyed = threads > 1;
+                sh.keyed = threads > 1 and !opts.fast;
                 if (sh.keyed) {
                     pa.free(sh.level_fps);
                     pa.free(sh.gen_at);
@@ -2574,6 +2623,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             }
         } else if (std.mem.eql(u8, x, "-progress")) {
             ro.progress = true;
+        } else if (std.mem.eql(u8, x, "-fast") or std.mem.eql(u8, x, "--fast")) {
+            ro.fast = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-maxstates")) {
             i += 1;
             ro.max_states = try std.fmt.parseInt(u64, args[i], 10);
