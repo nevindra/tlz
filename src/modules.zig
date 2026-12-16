@@ -62,12 +62,21 @@ pub const Loader = struct {
         var assumes: std.ArrayList(ast.Assume) = .empty;
         // extended modules first (TLC orders the variables so); one copy of a
         // module reached twice (the cache gives the same definitions)
+        const here = if (l.files.items.len > 0) l.files.items[l.files.items.len - 1].path else m.name;
         for (m.extends) |name| {
-            const x = (try l.load(name)) orelse continue;
+            const x = (try l.load(name)) orelse {
+                if (indexOf(&builtin_modules, name) != null) continue;
+                return l.fail(.{ .kind = "semantic", .file = here, .msg = try std.fmt.allocPrint(l.a, "EXTENDS {s}: there is no {s}.tla next to the spec", .{ name, name }) });
+            };
             for (x.constants) |c| if (indexOf(consts.items, c) == null) try consts.append(l.a, c);
             for (x.variables) |v| if (indexOf(vars.items, v) == null) try vars.append(l.a, v);
             for (x.defs) |d| if (std.mem.indexOfScalar(*ast.Def, defs.items, d) == null) try defs.append(l.a, d);
-            try assumes.appendSlice(l.a, x.assumes);
+            for (x.assumes) |as| {
+                const dup = for (assumes.items) |ex| {
+                    if (ex.l1 == as.l1 and ex.c1 == as.c1) break true;
+                } else false;
+                if (!dup) try assumes.append(l.a, as);
+            }
         }
         for (m.constants) |c| if (indexOf(consts.items, c) == null) try consts.append(l.a, c);
         for (m.variables) |v| if (indexOf(vars.items, v) == null) try vars.append(l.a, v);
@@ -114,15 +123,20 @@ pub const Loader = struct {
             else => |x| return x,
         };
         try l.flatten(&mod);
+        try mangleLocals(l.a, &mod);
         try l.cache.put(l.a, name, mod);
         return mod;
     }
 
     fn instantiate(l: *Loader, m: *const ast.Module, inst: ast.Instance, out: *std.ArrayList(*ast.Def)) Error!void {
-        const here = if (ast.fileOf(inst.line)) |f| f.path else if (l.files.items.len > 0) l.files.items[0].path else "";
+        const fi = inst.line / ast.line_stride;
+        const here = if (fi < l.files.items.len) l.files.items[fi].path else if (l.files.items.len > 0) l.files.items[0].path else "";
         const iline = ast.localLine(inst.line);
         const mod = (try l.load(inst.module)) orelse {
-            if (indexOf(&builtin_modules, inst.module) != null) return; // INSTANCE Naturals: as EXTENDS
+            if (indexOf(&builtin_modules, inst.module) != null) {
+                if (inst.name) |iname| try emitBuiltinInstance(l.a, inst.module, iname, inst.line, inst.local, out);
+                return;
+            }
             return l.fail(.{ .kind = "semantic", .file = here, .line = iline, .col = inst.col, .msg = try std.fmt.allocPrint(l.a, "INSTANCE {s}: there is no {s}.tla next to the spec", .{ inst.module, inst.module }) });
         };
         _ = m;
@@ -142,14 +156,171 @@ pub const Loader = struct {
         const prefix = if (inst.name) |n| try std.fmt.allocPrint(l.a, "{s}!", .{n}) else "";
         var names: std.StringHashMapUnmanaged(void) = .empty;
         for (mod.defs) |d| try names.put(l.a, d.name, {});
-        var c = Cloner{ .a = l.a, .params = params.items, .with = with, .names = &names, .prefix = prefix };
+        var subst_free: std.StringHashMapUnmanaged(void) = .empty;
+        for (with) |w| try collectFree(l.a, w, &subst_free);
+        var c = Cloner{ .a = l.a, .params = params.items, .with = with, .names = &names, .prefix = prefix, .subst_free = &subst_free };
         for (mod.defs) |d| {
             const nd = try c.def(d);
             nd.name = if (prefix.len > 0) try std.fmt.allocPrint(l.a, "{s}{s}", .{ prefix, d.name }) else d.name;
+            nd.local = inst.local or d.local;
             try out.append(l.a, nd);
         }
     }
 };
+
+fn emitBuiltinInstance(a: std.mem.Allocator, mod: []const u8, iname: []const u8, line: u32, is_local: bool, out: *std.ArrayList(*ast.Def)) error{OutOfMemory}!void {
+    const Op = struct { name: []const u8, arity: u8 };
+    const ops: []const Op = if (std.mem.eql(u8, mod, "Sequences"))
+        &.{ .{ .name = "Len", .arity = 1 }, .{ .name = "Head", .arity = 1 }, .{ .name = "Tail", .arity = 1 }, .{ .name = "Append", .arity = 2 }, .{ .name = "SubSeq", .arity = 3 }, .{ .name = "Seq", .arity = 1 }, .{ .name = "SelectSeq", .arity = 2 } }
+    else if (std.mem.eql(u8, mod, "FiniteSets"))
+        &.{ .{ .name = "Cardinality", .arity = 1 }, .{ .name = "IsFiniteSet", .arity = 1 } }
+    else if (std.mem.eql(u8, mod, "Naturals"))
+        &.{.{ .name = "Nat", .arity = 0 }}
+    else if (std.mem.eql(u8, mod, "Integers"))
+        &.{ .{ .name = "Nat", .arity = 0 }, .{ .name = "Int", .arity = 0 } }
+    else if (std.mem.eql(u8, mod, "TLC"))
+        &.{ .{ .name = "Print", .arity = 2 }, .{ .name = "PrintT", .arity = 1 }, .{ .name = "Assert", .arity = 2 }, .{ .name = "ToString", .arity = 1 }, .{ .name = "TLCGet", .arity = 1 }, .{ .name = "TLCSet", .arity = 2 }, .{ .name = "RandomElement", .arity = 1 }, .{ .name = "Permutations", .arity = 1 }, .{ .name = "SortSeq", .arity = 2 } }
+    else
+        return;
+    for (ops) |op| {
+        const ps = try a.alloc([]const u8, op.arity);
+        const args = try a.alloc(*Node, op.arity);
+        for (0..op.arity) |i| {
+            ps[i] = try std.fmt.allocPrint(a, "p{d}", .{i});
+            args[i] = try a.create(Node);
+            args[i].* = .{ .line = line, .data = .{ .ident = .{ .name = ps[i] } } };
+        }
+        const body = try a.create(Node);
+        body.* = if (op.arity == 0)
+            .{ .line = line, .data = .{ .ident = .{ .name = op.name } } }
+        else
+            .{ .line = line, .data = .{ .app = .{ .name = op.name, .args = args } } };
+        const d = try a.create(ast.Def);
+        d.* = .{
+            .name = try std.fmt.allocPrint(a, "{s}!{s}", .{ iname, op.name }),
+            .params = ps,
+            .body = body,
+            .line = line,
+            .local = is_local,
+        };
+        try out.append(a, d);
+    }
+}
+
+/// Renames `LOCAL` definitions of a loaded secondary module to private names so
+/// they cannot be called by importers or collide across modules.
+fn mangleLocals(a: std.mem.Allocator, m: *ast.Module) error{OutOfMemory}!void {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    var any = false;
+    for (m.defs) |d| if (d.local) {
+        try names.put(a, d.name, {});
+        any = true;
+    };
+    if (!any) return;
+    const prefix = try std.fmt.allocPrint(a, "{s}$local!", .{m.name});
+    const empty_free: std.StringHashMapUnmanaged(void) = .empty;
+    var c = Cloner{ .a = a, .params = &.{}, .with = &.{}, .names = &names, .prefix = prefix, .subst_free = &empty_free };
+    const new_defs = try a.alloc(*ast.Def, m.defs.len);
+    for (m.defs, new_defs) |d, *o| {
+        const nd = try c.def(d);
+        if (d.local) nd.name = try std.fmt.allocPrint(a, "{s}{s}", .{ prefix, d.name });
+        o.* = nd;
+    }
+    m.defs = new_defs;
+    if (m.assumes.len > 0) {
+        const new_assumes = try a.alloc(ast.Assume, m.assumes.len);
+        for (m.assumes, new_assumes) |as, *o| {
+            o.* = as;
+            o.node = try c.node(as.node);
+        }
+        m.assumes = new_assumes;
+    }
+}
+
+/// Collects every identifier name appearing in `n` (conservative superset of free names,
+/// used to trigger capture-avoiding alpha-renaming during INSTANCE WITH).
+fn collectFree(a: std.mem.Allocator, n: *const Node, out: *std.StringHashMapUnmanaged(void)) error{OutOfMemory}!void {
+    switch (n.data) {
+        .ident => |x| try out.put(a, x.name, {}),
+        .app => |x| {
+            try out.put(a, x.name, {});
+            for (x.args) |e| try collectFree(a, e, out);
+        },
+        .prime => |e| try collectFree(a, e, out),
+        .unop => |x| try collectFree(a, x.e, out),
+        .binop => |x| {
+            try collectFree(a, x.l, out);
+            try collectFree(a, x.r, out);
+        },
+        .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| try collectFree(a, e, out),
+        .if_ => |x| {
+            try collectFree(a, x.c, out);
+            try collectFree(a, x.t, out);
+            try collectFree(a, x.e, out);
+        },
+        .case_ => |x| {
+            for (x.arms) |arm| {
+                try collectFree(a, arm.cond, out);
+                try collectFree(a, arm.val, out);
+            }
+            if (x.other) |o| try collectFree(a, o, out);
+        },
+        .let => |x| {
+            for (x.defs) |d| {
+                if (d.fn_binds) |bs| for (bs) |b| try collectFree(a, b.set, out);
+                try collectFree(a, d.body, out);
+            }
+            try collectFree(a, x.body, out);
+        },
+        .exists, .forall => |x| {
+            for (x.binds) |b| try collectFree(a, b.set, out);
+            try collectFree(a, x.body, out);
+        },
+        .choose => |x| {
+            try collectFree(a, x.set, out);
+            try collectFree(a, x.body, out);
+        },
+        .set_filter => |x| {
+            try collectFree(a, x.set, out);
+            try collectFree(a, x.pred, out);
+        },
+        .set_map => |x| {
+            for (x.binds) |b| try collectFree(a, b.set, out);
+            try collectFree(a, x.e, out);
+        },
+        .func => |x| {
+            for (x.binds) |b| try collectFree(a, b.set, out);
+            try collectFree(a, x.body, out);
+        },
+        .record, .record_set => |fs| for (fs) |f| try collectFree(a, f.e, out),
+        .func_set => |x| {
+            try collectFree(a, x.dom, out);
+            try collectFree(a, x.rng, out);
+        },
+        .apply => |x| {
+            try collectFree(a, x.f, out);
+            for (x.args) |e| try collectFree(a, e, out);
+        },
+        .dot => |x| try collectFree(a, x.e, out),
+        .except => |x| {
+            try collectFree(a, x.f, out);
+            for (x.updates) |u| {
+                try collectFree(a, u.val, out);
+                for (u.path) |pe| if (pe == .index) for (pe.index) |e| try collectFree(a, e, out);
+            }
+        },
+        .action_sq, .action_angle => |x| {
+            try collectFree(a, x.a, out);
+            try collectFree(a, x.sub, out);
+        },
+        .fairness => |x| {
+            try collectFree(a, x.sub, out);
+            try collectFree(a, x.a, out);
+        },
+        .lambda => |d| try collectFree(a, d.body, out),
+        .num, .str, .boolean, .boolean_set, .at => {},
+    }
+}
 
 fn indexOf(xs: []const []const u8, name: []const u8) ?usize {
     for (xs, 0..) |x, i| if (std.mem.eql(u8, x, name)) return i;
@@ -165,7 +336,11 @@ const Cloner = struct {
     with: []const *Node,
     names: *const std.StringHashMapUnmanaged(void),
     prefix: []const u8,
+    subst_free: *const std.StringHashMapUnmanaged(void),
     scope: std.ArrayList([]const u8) = .empty,
+    /// alpha-renamings for binders that would otherwise capture names in `with`
+    alpha: std.ArrayList(struct { from: []const u8, to: []const u8 }) = .empty,
+    alpha_seq: u32 = 0,
     /// copying a substitute (an expression of the instantiating module): no renaming
     raw: bool = false,
 
@@ -175,29 +350,61 @@ const Cloner = struct {
         return indexOf(c.scope.items, name) != null;
     }
 
-    fn push(c: *Cloner, names: []const []const u8) Err!usize {
-        try c.scope.appendSlice(c.a, names);
-        return names.len;
+    fn alphaOf(c: *const Cloner, name: []const u8) ?[]const u8 {
+        var i = c.alpha.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, c.alpha.items[i].from, name)) return c.alpha.items[i].to;
+        }
+        return null;
     }
 
-    fn pushBinds(c: *Cloner, bs: []const ast.Bind) Err!usize {
-        var k: usize = 0;
-        for (bs) |b| k += try c.push(b.names);
-        return k;
+    /// Binds `name` in scope, alpha-renaming it if it could capture a free name of `with`.
+    fn bindOne(c: *Cloner, name: []const u8) Err![]const u8 {
+        try c.scope.append(c.a, name);
+        if (!c.raw and c.subst_free.contains(name)) {
+            c.alpha_seq += 1;
+            const fresh = try std.fmt.allocPrint(c.a, "{s}$a{d}", .{ name, c.alpha_seq });
+            try c.alpha.append(c.a, .{ .from = name, .to = fresh });
+            return fresh;
+        }
+        return name;
+    }
+
+    fn bindSlice(c: *Cloner, names: []const []const u8) Err![]const []const u8 {
+        const out = try c.a.alloc([]const u8, names.len);
+        for (names, out) |nm, *o| o.* = try c.bindOne(nm);
+        return out;
+    }
+
+    /// Clones a bind list: domain sets are cloned under the OUTER scope first,
+    /// then the bound names are pushed (and alpha-renamed if needed).
+    fn cloneBinds(c: *Cloner, bs: []const ast.Bind) Err![]ast.Bind {
+        const out = try c.a.alloc(ast.Bind, bs.len);
+        for (bs, out) |b, *o| {
+            o.* = b;
+            o.set = try c.node(b.set);
+        }
+        for (out) |*o| o.names = try c.bindSlice(o.names);
+        return out;
     }
 
     fn def(c: *Cloner, d: *const ast.Def) Err!*ast.Def {
         const out = try c.a.create(ast.Def);
         out.* = d.*;
-        var k = try c.push(d.params);
-        if (d.fn_binds) |bs| k += try c.pushBinds(bs);
-        defer c.scope.items.len -= k;
-        out.fn_binds = if (d.fn_binds) |bs| try c.copy([]ast.Bind, bs) else null;
+        const s0 = c.scope.items.len;
+        const a0 = c.alpha.items.len;
+        defer {
+            c.scope.items.len = s0;
+            c.alpha.items.len = a0;
+        }
+        out.params = try c.bindSlice(d.params);
+        out.fn_binds = if (d.fn_binds) |bs| try c.cloneBinds(bs) else null;
         out.body = try c.node(d.body);
         return out;
     }
 
-    /// The name a free reference to `name` has in the copy (null: a parameter).
+    /// The name a free reference to `name` has in the copy.
     fn rename(c: *Cloner, name: []const u8) Err![]const u8 {
         if (c.names.contains(name) and c.prefix.len > 0) return std.fmt.allocPrint(c.a, "{s}{s}", .{ c.prefix, name });
         return name;
@@ -215,29 +422,66 @@ const Cloner = struct {
             },
             else => {},
         };
-        var k: usize = 0;
-        switch (n.data) {
-            .exists, .forall => |q| k = try c.pushBinds(q.binds),
-            .set_map => |x| k = try c.pushBinds(x.binds),
-            .func => |x| k = try c.pushBinds(x.binds),
-            .choose => |x| k = try c.push(&.{x.name}),
-            .set_filter => |x| k = try c.push(&.{x.name}),
-            .let => |x| for (x.defs) |d| {
-                k += try c.push(&.{d.name});
-            },
-            else => {},
-        }
-        defer c.scope.items.len -= k;
         const out = try c.a.create(Node);
         out.* = n.*;
-        out.data = switch (n.data) {
-            inline else => |payload, tag| @unionInit(Node.Data, @tagName(tag), try c.copy(@TypeOf(payload), payload)),
-        };
+        const s0 = c.scope.items.len;
+        const a0 = c.alpha.items.len;
+        defer {
+            c.scope.items.len = s0;
+            c.alpha.items.len = a0;
+        }
+        switch (n.data) {
+            .exists => |q| {
+                const bs = try c.cloneBinds(q.binds);
+                out.data = .{ .exists = .{ .binds = bs, .body = try c.node(q.body) } };
+            },
+            .forall => |q| {
+                const bs = try c.cloneBinds(q.binds);
+                out.data = .{ .forall = .{ .binds = bs, .body = try c.node(q.body) } };
+            },
+            .set_map => |x| {
+                const bs = try c.cloneBinds(x.binds);
+                out.data = .{ .set_map = .{ .binds = bs, .e = try c.node(x.e) } };
+            },
+            .func => |x| {
+                const bs = try c.cloneBinds(x.binds);
+                out.data = .{ .func = .{ .binds = bs, .body = try c.node(x.body) } };
+            },
+            .choose => |x| {
+                const set = try c.node(x.set);
+                const nm = try c.bindOne(x.name);
+                out.data = .{ .choose = .{ .name = nm, .set = set, .body = try c.node(x.body) } };
+            },
+            .set_filter => |x| {
+                const set = try c.node(x.set);
+                const nm = try c.bindOne(x.name);
+                out.data = .{ .set_filter = .{ .name = nm, .set = set, .pred = try c.node(x.pred) } };
+            },
+            .let => |x| {
+                const ds = try c.a.alloc(*ast.Def, x.defs.len);
+                for (x.defs, ds) |d, *o| {
+                    const nm = try c.bindOne(d.name);
+                    const nd = try c.def(d);
+                    nd.name = nm;
+                    o.* = nd;
+                }
+                out.data = .{ .let = .{ .defs = ds, .body = try c.node(x.body) } };
+            },
+            else => {
+                out.data = switch (n.data) {
+                    inline else => |payload, tag| @unionInit(Node.Data, @tagName(tag), try c.copy(@TypeOf(payload), payload)),
+                };
+            },
+        }
         if (!c.raw) switch (out.data) {
-            .ident => |*x| if (!c.bound(x.name)) {
+            .ident => |*x| if (c.bound(x.name)) {
+                if (c.alphaOf(x.name)) |to| x.name = to;
+            } else {
                 x.name = try c.rename(x.name);
             },
-            .app => |*x| if (!c.bound(x.name)) {
+            .app => |*x| if (c.bound(x.name)) {
+                if (c.alphaOf(x.name)) |to| x.name = to;
+            } else {
                 if (indexOf(c.params, x.name)) |i| {
                     // an operator parameter replaced by an operator's name
                     if (c.with[i].data == .ident) x.name = c.with[i].data.ident.name;

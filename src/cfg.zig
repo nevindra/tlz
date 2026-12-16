@@ -27,9 +27,6 @@ pub const Config = struct {
     symmetry: ?Named = null,
     view: ?Named = null,
     alias: ?Named = null,
-    unsupported: ?[]const u8 = null,
-    unsupported_line: u32 = 0,
-    unsupported_col: u32 = 0,
 };
 
 pub const Named = struct { name: []const u8, line: u32, col: u32 };
@@ -43,7 +40,19 @@ pub const Diag = struct { msg: []const u8 = "", line: u32 = 0, col: u32 = 0 };
 /// The keywords a cfg may use, for messages.
 pub const keywords = "SPECIFICATION, INIT, NEXT, CONSTANT(S), INVARIANT(S), PROPERTY/PROPERTIES, CONSTRAINT(S), ACTION_CONSTRAINT(S), CHECK_DEADLOCK, SYMMETRY, VIEW, ALIAS";
 
-const Section = enum { none, constants, invariants, properties, constraints, action_constraints, other };
+const Section = enum { none, constants, invariants, properties, constraints, action_constraints };
+
+/// Reads an identifier or qualified name (`M!Op`, `M!N!Op`).
+fn readName(a: std.mem.Allocator, ts: []const lx.Token, i: *usize) !?[]const u8 {
+    if (ts[i.*].tag != .ident) return null;
+    var name = ts[i.*].text;
+    i.* += 1;
+    while (ts[i.*].tag == .bang and (ts[i.* + 1].tag == .ident or ts[i.* + 1].tag == .number)) {
+        name = try std.fmt.allocPrint(a, "{s}!{s}", .{ name, ts[i.* + 1].text });
+        i.* += 2;
+    }
+    return name;
+}
 
 pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
     var l = lx.Lexer{ .src = src };
@@ -55,6 +64,7 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
         const t = l.next() catch {
             err.* = l.err_msg;
             d.line = l.err_line;
+            d.col = l.err_col;
             return error.CfgError;
         };
         try toks.append(a, t);
@@ -73,19 +83,15 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
             continue;
         }
         if (t.tag == .ident) {
-            if (eq(word, "SPECIFICATION")) {
-                c.specification = ts[i + 1].text;
-                i += 2;
-                sec = .none;
-                continue;
-            } else if (eq(word, "INIT")) {
-                c.init = ts[i + 1].text;
-                i += 2;
-                sec = .none;
-                continue;
-            } else if (eq(word, "NEXT")) {
-                c.next = ts[i + 1].text;
-                i += 2;
+            if (eq(word, "SPECIFICATION") or eq(word, "INIT") or eq(word, "NEXT")) {
+                i += 1;
+                const nm = (try readName(a, ts, &i)) orelse {
+                    err.* = std.fmt.allocPrint(a, "expected a definition's name after {s}", .{word}) catch "expected a name";
+                    d.line = t.line;
+                    d.col = t.col;
+                    return error.CfgError;
+                };
+                if (eq(word, "SPECIFICATION")) c.specification = nm else if (eq(word, "INIT")) c.init = nm else c.next = nm;
                 sec = .none;
                 continue;
             } else if (eq(word, "INVARIANT") or eq(word, "INVARIANTS")) {
@@ -97,7 +103,14 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                 i += 1;
                 continue;
             } else if (eq(word, "CHECK_DEADLOCK")) {
-                c.check_deadlock = ts[i + 1].tag == .kw_true;
+                const nt = ts[i + 1];
+                if (nt.tag != .kw_true and nt.tag != .kw_false) {
+                    err.* = "expected TRUE or FALSE after CHECK_DEADLOCK";
+                    d.line = t.line;
+                    d.col = t.col;
+                    return error.CfgError;
+                }
+                c.check_deadlock = nt.tag == .kw_true;
                 i += 2;
                 sec = .none;
                 continue;
@@ -111,15 +124,15 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                 continue;
             } else if (eq(word, "SYMMETRY") or eq(word, "VIEW") or eq(word, "ALIAS")) {
                 const nt = ts[i + 1];
-                if (nt.tag != .ident) {
+                i += 1;
+                const nm = (try readName(a, ts, &i)) orelse {
                     err.* = std.fmt.allocPrint(a, "expected a definition's name after {s}", .{word}) catch "expected a name";
                     d.line = t.line;
                     d.col = t.col;
                     return error.CfgError;
-                }
-                const named: Named = .{ .name = nt.text, .line = nt.line, .col = nt.col };
+                };
+                const named: Named = .{ .name = nm, .line = nt.line, .col = nt.col };
                 if (eq(word, "SYMMETRY")) c.symmetry = named else if (eq(word, "VIEW")) c.view = named else c.alias = named;
-                i += 2;
                 sec = .none;
                 continue;
             }
@@ -130,25 +143,21 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
             .constants => {
                 // N <- Def (the lexer reads <- as < -)
                 if (t.tag == .ident and ts[i + 1].tag == .lt and ts[i + 2].tag == .minus and ts[i + 2].line == ts[i + 1].line and ts[i + 2].col == ts[i + 1].col + 1) {
-                    var dn = ts[i + 3];
+                    i += 3;
                     var smod: ?[]const u8 = null;
-                    if (dn.tag == .lbrack) {
-                        // N <- [M] Def: N of module M; tlz has merged the modules, so
-                        // it is the same N (unless two modules declare one each)
-                        if (ts[i + 4].tag != .ident or ts[i + 5].tag != .rbrack) {
+                    if (ts[i].tag == .lbrack) {
+                        if (ts[i + 1].tag != .ident or ts[i + 2].tag != .rbrack) {
                             err.* = "expected N <- [Module] Def";
                             return error.CfgError;
                         }
-                        smod = ts[i + 4].text;
+                        smod = ts[i + 1].text;
                         i += 3;
-                        dn = ts[i + 3];
                     }
-                    if (dn.tag != .ident) {
+                    const def_name = (try readName(a, ts, &i)) orelse {
                         err.* = "expected a definition's name after <-";
                         return error.CfgError;
-                    }
-                    try c.substs.append(a, .{ .name = word, .def = dn.text, .line = t.line, .col = t.col, .module = smod });
-                    i += 4;
+                    };
+                    try c.substs.append(a, .{ .name = word, .def = def_name, .line = t.line, .col = t.col, .module = smod });
                     continue;
                 }
                 if (t.tag != .ident or ts[i + 1].tag != .eq) {
@@ -165,24 +174,19 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, d: *Diag) !Config {
                 const v = try value(a, ts, &i, err);
                 try c.constants.append(a, .{ .name = word, .val = v, .module = vmod });
             },
-            .invariants => {
-                try c.invariants.append(a, word);
-                i += 1;
+            .invariants, .properties, .constraints, .action_constraints => {
+                const nm = (try readName(a, ts, &i)) orelse {
+                    err.* = std.fmt.allocPrint(a, "expected a definition's name in cfg, got '{s}'", .{word}) catch "expected a name in cfg";
+                    return error.CfgError;
+                };
+                switch (sec) {
+                    .invariants => try c.invariants.append(a, nm),
+                    .properties => try c.properties.append(a, nm),
+                    .constraints => try c.constraints.append(a, nm),
+                    .action_constraints => try c.action_constraints.append(a, nm),
+                    else => unreachable,
+                }
             },
-            .properties => {
-                try c.properties.append(a, word);
-                i += 1;
-            },
-            .constraints => {
-                try c.constraints.append(a, word);
-                i += 1;
-            },
-            .action_constraints => {
-                try c.action_constraints.append(a, word);
-                i += 1;
-            },
-            // the operands of an unsupported section (SYMMETRY S): reported by the caller
-            .other => i += 1,
             .none => {
                 err.* = if (t.tag == .ident)
                     std.fmt.allocPrint(a, "unexpected '{s}' in cfg: not a cfg keyword (" ++ keywords ++ ")", .{word}) catch "unexpected token in cfg"
@@ -201,17 +205,40 @@ fn eq(a: []const u8, b: []const u8) bool {
 
 fn value(a: std.mem.Allocator, ts: []const lx.Token, i: *usize, err: *[]const u8) !CValue {
     const t = ts[i.*];
+    if (t.tag == .eof) {
+        err.* = "unexpected end of cfg where a constant value was expected";
+        return error.CfgError;
+    }
     i.* += 1;
     switch (t.tag) {
-        .number => return .{ .int = try std.fmt.parseInt(i64, t.text, 10) },
+        .number => {
+            const v = std.fmt.parseInt(i64, t.text, 10) catch {
+                err.* = "invalid integer in cfg";
+                return error.CfgError;
+            };
+            return .{ .int = v };
+        },
         .minus => {
             const n = ts[i.*];
+            if (n.tag != .number) {
+                err.* = "expected integer after '-' in cfg";
+                return error.CfgError;
+            }
             i.* += 1;
-            return .{ .int = -(try std.fmt.parseInt(i64, n.text, 10)) };
+            const mag = std.fmt.parseInt(i128, n.text, 10) catch {
+                err.* = "invalid integer in cfg";
+                return error.CfgError;
+            };
+            const neg = -mag;
+            if (neg < std.math.minInt(i64) or neg > std.math.maxInt(i64)) {
+                err.* = "integer out of range in cfg";
+                return error.CfgError;
+            }
+            return .{ .int = @intCast(neg) };
         },
         .kw_true => return .{ .boolean = true },
         .kw_false => return .{ .boolean = false },
-        .string => return .{ .str = t.text[1 .. t.text.len - 1] },
+        .string => return .{ .str = try lx.unescapeString(a, t.text) },
         .ident => return .{ .model = t.text },
         .lbrace => {
             var items: std.ArrayList(CValue) = .empty;

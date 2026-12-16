@@ -115,7 +115,23 @@ pub const Parser = struct {
                     try p.assume(&assumes);
                 },
                 .ident => if (std.mem.eql(u8, t.text, "LOCAL")) {
-                    _ = p.advance(); // LOCAL D == ..., LOCAL INSTANCE M: visible here all the same
+                    _ = p.advance();
+                    const nt = p.raw();
+                    if (nt.tag == .ident and std.mem.eql(u8, nt.text, "INSTANCE")) {
+                        var inst = try p.parseInstance(null);
+                        inst.local = true;
+                        try instances.append(p.a, inst);
+                    } else if (nt.tag == .ident and p.rawAt(1).tag == .def_eq and p.rawAt(2).tag == .ident and std.mem.eql(u8, p.rawAt(2).text, "INSTANCE")) {
+                        const iname = p.advance().text;
+                        _ = p.advance();
+                        var inst = try p.parseInstance(iname);
+                        inst.local = true;
+                        try instances.append(p.a, inst);
+                    } else {
+                        const d = try p.parseDef();
+                        d.local = true;
+                        try defs.append(p.a, d);
+                    }
                 } else if (std.mem.eql(u8, t.text, "INSTANCE")) {
                     try instances.append(p.a, try p.parseInstance(null));
                 } else if (p.rawAt(1).tag == .def_eq and p.rawAt(2).tag == .ident and std.mem.eql(u8, p.rawAt(2).text, "INSTANCE")) {
@@ -213,7 +229,7 @@ pub const Parser = struct {
             const t = p.toks[stop];
             if (t.col == 1 or t.tag == .eof) break;
             if (t.tag == .ident and isProofWord(t.text)) break;
-            if (t.tag == .langle and p.toks[stop - 1].line != t.line) break; // <1>1. a step
+            if (t.tag == .lt and p.toks[stop - 1].line != t.line) break; // <1>1. a step
         }
         const saved = p.toks[stop];
         p.toks[stop] = .{ .tag = .eof, .text = "", .line = saved.line, .col = saved.col };
@@ -234,19 +250,20 @@ pub const Parser = struct {
             if (t.tag == .eof) return;
             if (t.col == 1) switch (t.tag) {
                 .sep, .end_module, .kw_extends, .kw_constant, .kw_variable, .kw_assume => return,
-                .ident => if (isProofWord(t.text) or p.startsDef()) return,
+                .ident => if (isProofWord(t.text) or std.mem.eql(u8, t.text, "LOCAL") or std.mem.eql(u8, t.text, "INSTANCE") or std.mem.eql(u8, t.text, "RECURSIVE") or std.mem.eql(u8, t.text, "AXIOM") or std.mem.eql(u8, t.text, "ASSUMPTION") or p.startsDef()) return,
                 else => {},
             };
             _ = p.advance();
         }
     }
 
-    /// The identifier at pos starts a definition: Name ==, Name(..) ==, f[..] ==.
+    /// The identifier at pos starts a definition: Name ==, Name(..) ==, f[..] ==, a \op b ==.
     fn startsDef(p: *Parser) bool {
         var i = p.pos + 1;
         if (i >= p.toks.len) return false;
         const open = p.toks[i].tag;
         if (open == .def_eq) return true;
+        if (open == .infix_op and i + 2 < p.toks.len and p.toks[i + 1].tag == .ident and p.toks[i + 2].tag == .def_eq) return true;
         if (open != .lparen and open != .lbrack) return false;
         const close: Tag = if (open == .lparen) .rparen else .rbrack;
         var depth: u32 = 0;
@@ -378,7 +395,7 @@ pub const Parser = struct {
             .star => .{ .bp = 13, .op = .{ .bin = .times } },
             .div => .{ .bp = 13, .op = .{ .bin = .div } },
             .percent => .{ .bp = 13, .op = .{ .bin = .mod } },
-            .caret => .{ .bp = 14, .op = .{ .bin = .pow } },
+            .caret => .{ .bp = 14, .right = true, .op = .{ .bin = .pow } },
             else => null,
         };
     }
@@ -396,6 +413,9 @@ pub const Parser = struct {
                 .lbrack => {
                     // function application binds tightest
                     _ = p.advance();
+                    const saved = p.limit;
+                    p.limit = 0;
+                    defer p.limit = saved;
                     var args: std.ArrayList(*Node) = .empty;
                     while (true) {
                         try args.append(p.a, try p.parseExpr(0));
@@ -415,14 +435,15 @@ pub const Parser = struct {
             }
             if (t.tag == .infix_op) {
                 // a \op b: an application of the (user-defined or standard) operator \op
-                const bp = userInfixBp(t.text);
+                const cname = canonOp(t.text);
+                const bp = userInfixBp(cname);
                 if (bp < min_bp) break;
                 _ = p.advance();
                 const rhs = try p.parseExpr(bp + 1);
                 const args = try p.a.alloc(*Node, 2);
                 args[0] = lhs;
                 args[1] = rhs;
-                lhs = try p.node(t.line, .{ .app = .{ .name = canonOp(t.text), .args = args } });
+                lhs = try p.node(t.line, .{ .app = .{ .name = cname, .args = args } });
                 continue;
             }
             const inf = infixOf(t.tag) orelse break;
@@ -497,7 +518,7 @@ pub const Parser = struct {
                 break;
             }
             _ = try p.expect(.in, "expected \\in");
-            const set = try p.parseExpr(6); // stop before , and :
+            const set = try p.parseExpr(0);
             try binds.append(p.a, .{ .names = try names.toOwnedSlice(p.a), .set = set, .pattern = pattern });
             if (!p.accept(.comma)) break;
         }
@@ -534,6 +555,9 @@ pub const Parser = struct {
     fn parseArgs(p: *Parser) Error![]*Node {
         var args: std.ArrayList(*Node) = .empty;
         _ = try p.expect(.lparen, "expected (");
+        const saved = p.limit;
+        p.limit = 0;
+        defer p.limit = saved;
         if (!p.accept(.rparen)) {
             while (true) {
                 try args.append(p.a, try p.parseExpr(0));
@@ -555,7 +579,7 @@ pub const Parser = struct {
             },
             .string => {
                 _ = p.advance();
-                return p.node(t.line, .{ .str = .{ .text = t.text[1 .. t.text.len - 1] } });
+                return p.node(t.line, .{ .str = .{ .text = try lx.unescapeString(p.a, t.text) } });
             },
             .kw_true, .kw_false => {
                 _ = p.advance();
@@ -584,6 +608,29 @@ pub const Parser = struct {
                     d.* = .{ .name = "LAMBDA", .params = try ps.toOwnedSlice(p.a), .body = body, .line = t.line };
                     return p.node(t.line, .{ .lambda = d });
                 }
+                const is_wf = std.mem.startsWith(u8, t.text, "WF_");
+                const is_sf = std.mem.startsWith(u8, t.text, "SF_");
+                if (is_wf or is_sf) {
+                    // WF_vars(A), WF_M!vars(A), WF_r.x(A), or WF_<<x, y>>(A)
+                    var sub: *Node = undefined;
+                    if (t.text.len == 3) {
+                        sub = try p.parseExpr(16);
+                    } else {
+                        var sname = t.text[3..];
+                        while (p.peekTag() == .bang and (p.rawAt(1).tag == .ident or p.rawAt(1).tag == .number)) {
+                            _ = p.advance();
+                            sname = try std.fmt.allocPrint(p.a, "{s}!{s}", .{ sname, p.advance().text });
+                        }
+                        sub = try p.node(t.line, .{ .ident = .{ .name = sname } });
+                        while (p.accept(.dot)) {
+                            const f = try p.expect(.ident, "expected field name");
+                            sub = try p.node(t.line, .{ .dot = .{ .e = sub, .field = f.text } });
+                        }
+                    }
+                    const args = try p.parseArgs();
+                    if (args.len != 1) return p.fail("WF_/SF_ takes one action");
+                    return p.node(t.line, .{ .fairness = .{ .strong = is_sf, .sub = sub, .a = args[0] } });
+                }
                 // N!Op (an operator of the instance N): one name
                 var name = t.text;
                 while (p.peekTag() == .bang) {
@@ -605,16 +652,6 @@ pub const Parser = struct {
                         return p.node(t.line, .{ .app = .{ .name = name, .args = args } });
                     }
                     return p.node(t.line, .{ .ident = .{ .name = name } });
-                }
-                const is_wf = std.mem.startsWith(u8, t.text, "WF_");
-                const is_sf = std.mem.startsWith(u8, t.text, "SF_");
-                if (is_wf or is_sf) {
-                    // WF_vars(A): the subscript is the rest of the identifier;
-                    // WF_<<x, y>>(A): a tuple follows
-                    const sub = if (t.text.len == 3) try p.parseExpr(16) else try p.node(t.line, .{ .ident = .{ .name = t.text[3..] } });
-                    const args = try p.parseArgs();
-                    if (args.len != 1) return p.fail("WF_/SF_ takes one action");
-                    return p.node(t.line, .{ .fairness = .{ .strong = is_sf, .sub = sub, .a = args[0] } });
                 }
                 if (p.peekTag() == .colon_colon) {
                     // a label (P0:: e) names a subexpression for proofs: e itself
@@ -667,22 +704,25 @@ pub const Parser = struct {
             },
             .kw_subset => {
                 _ = p.advance();
-                return p.node(t.line, .{ .unop = .{ .op = .subset, .e = try p.parseExpr(8) } });
+                return p.node(t.line, .{ .unop = .{ .op = .subset, .e = try p.parseExpr(9) } });
             },
             .kw_union => {
                 _ = p.advance();
-                return p.node(t.line, .{ .unop = .{ .op = .union_, .e = try p.parseExpr(8) } });
+                return p.node(t.line, .{ .unop = .{ .op = .union_, .e = try p.parseExpr(9) } });
             },
             .kw_domain => {
                 _ = p.advance();
-                return p.node(t.line, .{ .unop = .{ .op = .domain, .e = try p.parseExpr(9) } });
+                return p.node(t.line, .{ .unop = .{ .op = .domain, .e = try p.parseExpr(10) } });
             },
             .kw_if => {
                 _ = p.advance();
+                const saved = p.limit;
+                p.limit = 0;
                 const c = try p.parseExpr(0);
                 _ = try p.expect(.kw_then, "expected THEN");
                 const th = try p.parseExpr(0);
                 _ = try p.expect(.kw_else, "expected ELSE");
+                p.limit = saved;
                 const el = try p.parseExpr(0);
                 return p.node(t.line, .{ .if_ = .{ .c = c, .t = th, .e = el } });
             },
@@ -706,6 +746,8 @@ pub const Parser = struct {
             },
             .kw_let => {
                 _ = p.advance();
+                const saved = p.limit;
+                p.limit = 0;
                 var defs: std.ArrayList(*ast.Def) = .empty;
                 while (p.peekTag() == .ident) {
                     if (std.mem.eql(u8, p.peek().text, "RECURSIVE")) {
@@ -715,6 +757,7 @@ pub const Parser = struct {
                     try defs.append(p.a, try p.parseDef());
                 }
                 _ = try p.expect(.kw_in, "expected IN");
+                p.limit = saved;
                 const body = try p.parseExpr(0);
                 return p.node(t.line, .{ .let = .{ .defs = try defs.toOwnedSlice(p.a), .body = body } });
             },
@@ -733,7 +776,7 @@ pub const Parser = struct {
                     return p.fail("unbounded CHOOSE is supported only as CHOOSE x : x \\notin S");
                 }
                 _ = try p.expect(.in, "expected \\in (unbounded CHOOSE is not supported)");
-                const set = try p.parseExpr(6);
+                const set = try p.parseExpr(0);
                 _ = try p.expect(.colon, "expected :");
                 const body = try p.parseExpr(0);
                 return p.node(t.line, .{ .choose = .{ .name = name, .set = set, .body = body } });
@@ -749,6 +792,8 @@ pub const Parser = struct {
             .lbrack => return p.parseBracket(),
             .langle => {
                 _ = p.advance();
+                const saved = p.limit;
+                p.limit = 0;
                 var items: std.ArrayList(*Node) = .empty;
                 if (p.peekTag() != .rangle) {
                     while (true) {
@@ -757,6 +802,7 @@ pub const Parser = struct {
                     }
                 }
                 _ = try p.expect(.rangle, "expected >>");
+                p.limit = saved;
                 const tup = try p.node(t.line, .{ .tuple = try items.toOwnedSlice(p.a) });
                 if (p.peekTag() == .underscore) {
                     _ = p.advance();
@@ -779,14 +825,14 @@ pub const Parser = struct {
         const first = try p.parseExpr(0);
         if (p.accept(.colon)) {
             // {x \in S : P} or {e : x \in S}
-            if (first.data == .binop and first.data.binop.op == .in and first.data.binop.l.data == .ident) {
+            if (!first.paren and first.data == .binop and first.data.binop.op == .in and first.data.binop.l.data == .ident) {
                 // Could still be a map whose element is a membership test; the
                 // filter reading is what TLA+ specs mean in practice.
                 const pred = try p.parseExpr(0);
                 _ = try p.expect(.rbrace, "expected }");
                 return p.node(t.line, .{ .set_filter = .{ .name = first.data.binop.l.data.ident.name, .set = first.data.binop.r, .pred = pred } });
             }
-            if (first.data == .binop and first.data.binop.op == .in and first.data.binop.l.data == .tuple and first.data.binop.l.data.tuple.len > 0) {
+            if (!first.paren and first.data == .binop and first.data.binop.op == .in and first.data.binop.l.data == .tuple and first.data.binop.l.data.tuple.len > 0) {
                 // {<<x, y>> \in S : P}
                 const tup = first.data.binop.l.data.tuple;
                 const parts = try p.a.alloc([]const u8, tup.len);
@@ -865,6 +911,7 @@ pub const Parser = struct {
                         try path.append(p.a, .{ .index = try args.toOwnedSlice(p.a) });
                     } else break;
                 }
+                if (path.items.len == 0) return p.fail("expected field or index after ! in EXCEPT");
                 _ = try p.expect(.eq, "expected = in EXCEPT");
                 const val = try p.parseExpr(0);
                 try ups.append(p.a, .{ .path = try path.toOwnedSlice(p.a), .val = val });
@@ -898,9 +945,10 @@ pub fn parse(a: std.mem.Allocator, src: []const u8, diag: *Diag) Error!ast.Modul
 pub fn parseAt(a: std.mem.Allocator, src: []const u8, base: u32, diag: *Diag) Error!ast.Module {
     var lex_msg: []const u8 = "";
     var lex_line: u32 = 0;
-    const toks = lx.tokenize(a, src, &lex_msg, &lex_line) catch |e| switch (e) {
+    var lex_col: u32 = 0;
+    const toks = lx.tokenize(a, src, &lex_msg, &lex_line, &lex_col) catch |e| switch (e) {
         error.LexError => {
-            diag.* = .{ .msg = lex_msg, .line = lex_line, .col = 0, .near = "" };
+            diag.* = .{ .msg = lex_msg, .line = lex_line, .col = lex_col, .near = "" };
             return error.ParseError;
         },
         else => |x| return x,

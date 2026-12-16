@@ -113,6 +113,19 @@ const Replay = struct {
     fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
         const r: *Replay = @ptrCast(@alignCast(ctx));
         if (r.found != null) return;
+        // Respect CONSTRAINT / ACTION_CONSTRAINT so replay never picks an out-of-model successor
+        if (c.p.constraints.len > 0 or c.p.action_constraints.len > 0) {
+            const vals = try c.a.alloc(Value, c.next.len);
+            for (vals, c.next) |*v, nv| v.* = nv orelse return error.EvalFailed;
+            if (!c.init_mode) for (c.p.action_constraints) |an| {
+                var ic = E.Ctx{ .p = c.p, .a = c.a, .cur = c.cur, .next = c.next, .level = c.level };
+                if (!try ic.evalBool(an, null)) return;
+            };
+            for (c.p.constraints) |cn| {
+                var ic = E.Ctx{ .p = c.p, .a = c.a, .cur = vals, .next = &.{}, .level = c.level };
+                if (!try ic.evalBool(cn, null)) return;
+            }
+        }
         var fp: u64 = fp_seed;
         for (c.next, 0..) |nv, i| {
             const v = nv orelse return error.EvalFailed;
@@ -155,7 +168,7 @@ pub fn replayL(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, labe
 /// The same at the end: `loop`, the state the cycle returns to, must be the one
 /// the last step leads to, and a state that stutters forever the stored one.
 fn replayLasso(p: *const E.Program, visited: *const Visited, fps: []const u64, loop: ?usize, a: std.mem.Allocator, labels: *[]u32, jumped: *bool) ![]const []const Value {
-    if (p.view == null) return replayFrom(p, fps, a, labels, visited, jumped);
+    if (!reduced(p)) return replayFrom(p, fps, a, labels, visited, jumped);
     const pa = std.heap.page_allocator;
     const last = fps.len - 1;
     if (loop) |l| {
@@ -205,7 +218,7 @@ fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, label
         // an error past the state looked for is not the trace's
         if (k == 0) {
             @memset(next, null);
-            var c = E.Ctx{ .p = p, .a = sa, .next = next, .init_mode = true, .trail = trail, .same = same };
+            var c = E.Ctx{ .p = p, .a = sa, .next = next, .init_mode = true, .trail = trail, .same = same, .level = 1 };
             c.act(p.init, null, null, .{ .ctx = &sink, .emit = Replay.emit }) catch |e| if (sink.found == null) return e;
         } else for (0..2) |attempt| {
             if (attempt == 1) {
@@ -219,7 +232,7 @@ fn replayFrom(p: *const E.Program, fps: []const u64, a: std.mem.Allocator, label
             @memset(next, null);
             const cur = states[k - 1];
             for (cur, cur_h) |v, *h| h.* = V.hash(var_seed, v);
-            var c = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .cov_on = true, .cov_root = root };
+            var c = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = next, .trail = trail, .same = same, .cov_on = true, .cov_root = root, .level = @intCast(k) };
             c.act(p.next, null, null, .{ .ctx = &sink, .emit = Replay.emit }) catch |e| if (sink.found == null) return e;
             if (sink.found != null) break;
         }
@@ -354,19 +367,28 @@ fn reduced(p: *const E.Program) bool {
     return p.view != null or p.sym.len > 0;
 }
 
-/// The fingerprint under VIEW / SYMMETRY: that of the view's value, or of the
-/// state's smallest image under the symmetry group (symmetry.zig).
+/// The fingerprint under VIEW / SYMMETRY: when VIEW is set, evaluate VIEW first
+/// and then canonicalize the view value under SYMMETRY (so variables projected out
+/// by VIEW cannot split symmetric view-orbits).
 fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, level: u32, err: *E.Ctx) !u64 {
-    var s = vals;
-    if (p.sym.len > 0) s = try Sym.canonical(a, vals, p.sym);
     if (p.view) |vn| {
-        err.* = E.Ctx{ .p = p, .a = a, .cur = s, .next = &.{}, .level = level };
-        const k = try err.eval(vn, null);
+        err.* = E.Ctx{ .p = p, .a = a, .cur = vals, .next = &.{}, .level = level };
+        var k = try err.eval(vn, null);
+        if (p.sym.len > 0) k = try Sym.canonicalValue(a, k, p.sym);
         return V.mix(fp_seed, V.hash(var_seed, k));
     }
+    const s = if (p.sym.len > 0) try Sym.canonical(a, vals, p.sym) else vals;
     var fp: u64 = fp_seed;
     for (s) |v| fp = V.mix(fp, V.hash(var_seed, v));
     return fp;
+}
+
+fn sameNextState(c: *const E.Ctx) bool {
+    for (c.cur, c.next, 0..) |cur_v, nv, i| {
+        if (c.same[i]) continue;
+        if (!V.eql(cur_v, nv.?)) return false;
+    }
+    return true;
 }
 
 /// The bits (fair.len + j) of the property actions (atoms) that hold on the
@@ -429,7 +451,7 @@ const FairSink = struct {
         }
         fp = normFp(fp);
         if (fs.f.all_vars) {
-            if (fp == w.cur_fp) return;
+            if (sameNextState(c)) return;
         } else if (try subUnchanged(c, fs.f.sub, fs.f.env)) return;
         fs.enabled.* |= fs.bit;
         // binary search among the sorted Next successors
@@ -656,7 +678,7 @@ const Worker = struct {
     fn checkActs(w: *Worker, c: *E.Ctx, lv: *const L.Live, fp: u64) !void {
         for (lv.acts, 0..) |ap, k| {
             if (ap.all_vars) {
-                if (normFp(fp) == w.cur_fp) continue;
+                if (sameNextState(c)) continue;
             } else if (try subUnchanged(c, ap.sub, ap.env)) continue;
             if (try c.evalBool(ap.a, ap.env)) continue;
             const key = w.emitKey();

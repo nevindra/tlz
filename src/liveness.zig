@@ -218,9 +218,14 @@ pub const Compiler = struct {
         switch (n.data) {
             .conj => |xs| for (xs) |x| try c.fairness(x, env),
             .fairness => |f| {
-                try c.fair.append(c.p.a, .{ .strong = f.strong, .a = f.a, .sub = f.sub, .env = env, .all_vars = c.allVars(f.sub) });
+                const fenv = if (E.closed(f.a, 0) and E.closed(f.sub, 0)) null else env;
+                try c.fair.append(c.p.a, .{ .strong = f.strong, .a = f.a, .sub = f.sub, .env = fenv, .all_vars = c.allVars(f.sub) });
             },
             .ident, .app => {
+                if (n.data == .ident and n.data.ident.ref == .local and env != null) {
+                    const f = E.lookup(env, n.data.ident.ref.local);
+                    if (f.b == .op) return c.fairness(f.b.op.def.body, f.b.op.env);
+                }
                 const r = opRef(n) orelse return;
                 if (!try hasFairness(c.p.a, n)) return;
                 const e2 = try c.callEnv(r.d, r.args, env, n.line);
@@ -233,15 +238,27 @@ pub const Compiler = struct {
                 var it = E.BindIter.init(&cx, q.binds, env) catch return c.fail("cannot expand a quantifier in the fairness condition", .{});
                 while (it.next() catch return c.fail("cannot expand a quantifier in the fairness condition", .{})) |e2| try c.fairness(q.body, e2);
             },
+            .let => |l| {
+                if (!try hasFairness(c.p.a, n)) return;
+                var cx = c.ctx();
+                const e2 = cx.letEnv(l.defs, env) catch return c.fail("cannot expand LET in the fairness condition", .{});
+                try c.fairness(l.body, e2);
+            },
+            .if_ => |x| {
+                if (!try hasFairness(c.p.a, n)) return;
+                var cx = c.ctx();
+                const cond = cx.evalBool(x.c, env) catch return c.fail("IF condition in fairness must be constant", .{});
+                try c.fairness(if (cond) x.t else x.e, env);
+            },
             else => {},
         }
     }
 
-    pub fn finish(c: *Compiler) Live {
+    pub fn finish(c: *Compiler) !Live {
         var invs: std.ArrayList(u32) = .empty;
         var graph = false;
         for (c.props.items, 0..) |pr, i| switch (pr.kind) {
-            .invariant => invs.append(c.p.a, @intCast(i)) catch {},
+            .invariant => try invs.append(c.p.a, @intCast(i)),
             .action_box => {},
             else => graph = true,
         };

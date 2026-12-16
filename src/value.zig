@@ -453,7 +453,18 @@ pub fn format(v: Value, names: []const []const u8, w: *std.Io.Writer) !void {
     switch (v) {
         .boolean => |b| try w.writeAll(if (b) "TRUE" else "FALSE"),
         .int => |x| try w.print("{d}", .{x}),
-        .str => |x| try w.print("\"{s}\"", .{names[x]}),
+        .str => |x| {
+            try w.writeByte('"');
+            for (names[x]) |ch| switch (ch) {
+                '"' => try w.writeAll("\\\""),
+                '\\' => try w.writeAll("\\\\"),
+                '\n' => try w.writeAll("\\n"),
+                '\t' => try w.writeAll("\\t"),
+                '\r' => try w.writeAll("\\r"),
+                else => try w.writeByte(ch),
+            };
+            try w.writeByte('"');
+        },
         .model => |x| try w.writeAll(names[x]),
         .set => |xs| {
             try w.writeAll("{");

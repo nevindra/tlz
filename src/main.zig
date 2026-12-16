@@ -413,27 +413,40 @@ fn flattenConj(a: std.mem.Allocator, n: *ast.Node, out: *std.ArrayList(*ast.Node
 }
 
 fn isTemporalDef(d: *ast.Def) bool {
-    return switch (d.body.data) {
+    return isTemporalNode(d.body, 0);
+}
+
+fn isTemporalNode(n: *ast.Node, depth: usize) bool {
+    if (depth > 32) return false;
+    return switch (n.data) {
         .conj => |xs| for (xs) |x| {
-            if (x.data == .unop and x.data.unop.op == .box) break true;
-            if (x.data == .fairness) break true;
-            if (isFairnessPart(x)) break true;
+            if (isTemporalNode(x, depth + 1)) break true;
         } else false,
         .unop => |u| u.op == .box,
         .fairness => true,
-        else => isFairnessPart(d.body),
+        .ident => |x| x.ref == .op and x.ref.op.params.len == 0 and isTemporalNode(x.ref.op.body, depth + 1),
+        else => isFairnessPart(n),
     };
 }
 
-/// A conjunct of a SPECIFICATION that is only fairness: WF/SF, possibly under \A.
+/// A conjunct of a SPECIFICATION that is only fairness: WF/SF, possibly under \A, LET, or IF.
 fn isFairnessPart(n: *ast.Node) bool {
+    return isFairnessPartDepth(n, 0);
+}
+
+fn isFairnessPartDepth(n: *ast.Node, depth: usize) bool {
+    if (depth > 32) return false;
     return switch (n.data) {
         .fairness => true,
-        .forall => |q| isFairnessPart(q.body),
+        .forall => |q| isFairnessPartDepth(q.body, depth + 1),
+        .let => |l| isFairnessPartDepth(l.body, depth + 1) or for (l.defs) |d| {
+            if (isFairnessPartDepth(d.body, depth + 1)) break true;
+        } else false,
+        .if_ => |x| isFairnessPartDepth(x.t, depth + 1) or isFairnessPartDepth(x.e, depth + 1),
         .conj => |xs| for (xs) |x| {
-            if (!isFairnessPart(x)) break false;
+            if (!isFairnessPartDepth(x, depth + 1)) break false;
         } else true,
-        .ident => |x| x.ref == .op and x.ref.op.params.len == 0 and isFairnessPart(x.ref.op.body),
+        .ident => |x| x.ref == .op and x.ref.op.params.len == 0 and isFairnessPartDepth(x.ref.op.body, depth + 1),
         else => false,
     };
 }
@@ -581,7 +594,6 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
         const unsup = std.mem.indexOf(u8, cdiag.msg, "not supported") != null;
         return rep.failAt(if (unsup) "unsupported" else "config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
     };
-    if (cfg.unsupported) |w| return rep.failAt("unsupported", 151, .{ .file = cpath, .line = cfg.unsupported_line, .col = cfg.unsupported_col, .hint = "remove it from the cfg; tlz checks the full state space without it" }, "{s}: {s} is not supported yet", .{ cpath, w });
     pr.cfg = cfg;
     pr.check_deadlock = cfg.check_deadlock and !o.no_deadlock;
 
@@ -864,7 +876,7 @@ fn prepare(a: std.mem.Allocator, io: std.Io, o: *const Opts, rep: Rep, pr: *Prep
             };
         }
         if (lc.bitsUsed() > 64) return rep.fail("unsupported", 151, "{s}: the properties use more than 64 fairness conditions and actions", .{cpath});
-        pr.live = lc.finish();
+        pr.live = try lc.finish();
     }
     return 0;
 }

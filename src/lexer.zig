@@ -152,8 +152,10 @@ pub const Lexer = struct {
     i: usize = 0,
     line: u32 = 1,
     line_start: usize = 0,
+    prev_tag: Tag = .eof,
     err_msg: []const u8 = "",
     err_line: u32 = 0,
+    err_col: u32 = 0,
 
     fn col(l: *const Lexer, at: usize) u32 {
         return @intCast(at - l.line_start + 1);
@@ -162,6 +164,7 @@ pub const Lexer = struct {
     fn fail(l: *Lexer, msg: []const u8) Error {
         l.err_msg = msg;
         l.err_line = l.line;
+        l.err_col = l.col(l.i);
         return error.LexError;
     }
 
@@ -219,6 +222,7 @@ pub const Lexer = struct {
         const tok = struct {
             fn mk(lx: *Lexer, tag: Tag, len: usize, st: usize, ln: u32, cl: u32) Token {
                 lx.i = st + len;
+                lx.prev_tag = tag;
                 return .{ .tag = tag, .text = lx.src[st .. st + len], .line = ln, .col = cl };
             }
         }.mk;
@@ -233,9 +237,9 @@ pub const Lexer = struct {
             }
             return tok(l, .number, j - l.i, start, line, c0);
         }
-        // _x is an identifier, except right after ] or >> ([A]_vars, <<A>>_v)
+        // _x is an identifier, except after ] or >> ([A]_vars, <<A>>_v)
         const ident_us = c == '_' and l.i + 1 < s.len and isIdentChar(s[l.i + 1]) and
-            !(l.i > 0 and (s[l.i - 1] == ']' or s[l.i - 1] == '>'));
+            l.prev_tag != .rbrack and l.prev_tag != .rangle;
         if (std.ascii.isAlphabetic(c) or ident_us) {
             var j = l.i;
             while (j < s.len and isIdentChar(s[j])) j += 1;
@@ -334,8 +338,41 @@ pub const Lexer = struct {
     }
 };
 
+/// Unescapes a quoted TLA+ string literal (`"a\"b\nc"` -> `a"b<LF>c`).
+pub fn unescapeString(a: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]const u8 {
+    if (raw.len < 2) return raw;
+    const inner = raw[1 .. raw.len - 1];
+    if (std.mem.indexOfScalar(u8, inner, '\\') == null) return inner;
+    var out = try a.alloc(u8, inner.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < inner.len) : (i += 1) {
+        if (inner[i] == '\\' and i + 1 < inner.len) {
+            i += 1;
+            out[n] = switch (inner[i]) {
+                '"' => '"',
+                '\\' => '\\',
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'f' => '\x0c',
+                else => |ch| blk: {
+                    out[n] = '\\';
+                    n += 1;
+                    break :blk ch;
+                },
+            };
+        } else {
+            out[n] = inner[i];
+        }
+        n += 1;
+    }
+    return out[0..n];
+}
+
 /// Lexes the module: tokens from the "---- MODULE" line to "====".
-pub fn tokenize(gpa: std.mem.Allocator, src: []const u8, err_out: *[]const u8, err_line: *u32) Error![]Token {
+pub fn tokenize(gpa: std.mem.Allocator, src0: []const u8, err_out: *[]const u8, err_line: *u32, err_col: *u32) Error![]Token {
+    const src = if (std.mem.startsWith(u8, src0, "\xEF\xBB\xBF")) src0[3..] else src0;
     var l = Lexer{ .src = src };
     // Start at the first line that holds the module header; prose before it
     // need not be lexable.
@@ -343,7 +380,12 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8, err_out: *[]const u8, e
     while (std.mem.indexOfPos(u8, src, search, "MODULE")) |at| {
         var ls = at;
         while (ls > 0 and src[ls - 1] != '\n') ls -= 1;
-        if (std.mem.startsWith(u8, std.mem.trimStart(u8, src[ls..at], " \t"), "----")) {
+        const before_mod = std.mem.trim(u8, src[ls..at], " \t");
+        const is_dashes = before_mod.len >= 4 and for (before_mod) |ch| {
+            if (ch != '-') break false;
+        } else true;
+        const after_ok = at + 6 >= src.len or src[at + 6] == ' ' or src[at + 6] == '\t';
+        if (is_dashes and after_ok) {
             l.i = ls;
             l.line_start = ls;
             l.line = @intCast(std.mem.count(u8, src[0..ls], "\n") + 1);
@@ -357,6 +399,7 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8, err_out: *[]const u8, e
         const t = l.next() catch |e| {
             err_out.* = l.err_msg;
             err_line.* = l.err_line;
+            err_col.* = l.err_col;
             return e;
         };
         try out.append(gpa, t);

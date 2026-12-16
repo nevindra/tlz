@@ -688,6 +688,17 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
     }
 }
 
+/// The smallest image of a single value under `maps` (used for VIEW + SYMMETRY).
+pub fn canonicalVal(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, v: T, maps: []const []const u32) !T {
+    if (comptime !hasIds(T)) return v;
+    var best = v;
+    for (maps) |p| {
+        const cand = try permute(T, sh, a, v, p);
+        if (cmp(T, cand, best) == .lt) best = cand;
+    }
+    return best;
+}
+
 /// The smallest image of a state under the SYMMETRY group (S.sym_maps, the
 /// identity left out), as symmetry.zig's canonical. Any total order gives one
 /// state per orbit; this is rt's.
@@ -1328,13 +1339,12 @@ pub fn Search(comptime S: type) type {
             return S.has_view or S.sym_maps.len > 0;
         }
 
-        /// The fingerprint under VIEW / SYMMETRY (as check.zig's reducedFp):
-        /// that of the view's value, or of the state's smallest image under
-        /// the symmetry group (the view is taken of that image).
+        /// The fingerprint under VIEW / SYMMETRY: when VIEW is set, S.view
+        /// evaluates VIEW first and canonicalizes the view value under SYMMETRY.
         fn reducedFp(c: *Ctx, st: *const S.State) !u64 {
+            if (S.has_view) return mix(fp_seed, try S.view(c, st, var_seed));
             var s = st.*;
             if (S.sym_maps.len > 0) s = try canonical(S, c.a, s);
-            if (S.has_view) return mix(fp_seed, try S.view(c, &s, var_seed));
             var fp: u64 = fp_seed;
             inline for (fields.field_names, fields.field_types) |f, FT| fp = mix(fp, hash(FT, var_seed, @field(s, f)));
             return fp;
@@ -1511,7 +1521,7 @@ pub fn Search(comptime S: type) type {
 
             /// [][A]_v properties: every step must satisfy A or leave v alone.
             fn checkActs(w: *Worker, st: *const S.State, fp: u64) !void {
-                const same = normFp(fp) == w.cur_fp;
+                const same = eql(S.State, w.cur.*, st.*);
                 for (0..S.nacts) |k| {
                     if (try S.actProp(w.ctx, w.cur, st, k, same)) continue;
                     const key = w.emitKey();
@@ -1537,7 +1547,7 @@ pub fn Search(comptime S: type) type {
                 const fp = normFp(try w.fpOf(&st, same));
                 const k = w.fair_k;
                 if (S.fair_all.len > 0 and S.fair_all[k]) {
-                    if (fp == w.cur_fp) return;
+                    if (eql(S.State, w.cur.*, st)) return;
                 } else if (!try S.subChanged(w.ctx, w.cur, &st, k)) return;
                 const bit = @as(u64, 1) << @intCast(k);
                 w.fair_enabled |= bit;
@@ -1836,7 +1846,7 @@ pub fn Search(comptime S: type) type {
         /// The same at the end: `loop`, the state the cycle returns to, must be the one
         /// the last step leads to, and a state that stutters forever the stored one.
         fn replayLasso(visited: *const Visited, fps: []const u64, loop: ?usize, a: std.mem.Allocator, labels: *[]u32, jumped: *bool) ![]S.State {
-            if (!S.has_view) return replayFrom(fps, a, labels, visited, jumped);
+            if (!reduced()) return replayFrom(fps, a, labels, visited, jumped);
             const last = fps.len - 1;
             if (loop) |l| {
                 const closed = try std.mem.concat(pa, u64, &.{ fps, fps[l .. l + 1] });

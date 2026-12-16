@@ -3249,7 +3249,10 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.print(a, "pub const has_view = {};\n", .{parts.view != null});
     try out.appendSlice(a, "pub fn view(c: *rt.Ctx, s: *const State, h: u64) anyerror!u64 {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n");
     if (parts.view) |v| {
-        try out.print(a, "    return rt.hash({s}, h, {s});\n}}\n\n", .{ try c.zt(v.ty), v.code });
+        var vsh: std.ArrayList(u8) = .empty;
+        try c.shape(&vsh, v.ty);
+        const vt = try c.zt(v.ty);
+        try out.print(a, "    const vv = {s};\n    const cv = if (sym_maps.len > 0) try rt.canonicalVal({s}, \"{s}\", c.a, vv, sym_maps) else vv;\n    return rt.hash({s}, h, cv);\n}}\n\n", .{ v.code, vt, vsh.items, vt });
     } else try out.appendSlice(a, "    return h;\n}\n\n");
     try out.appendSlice(a, "pub var sym_maps: []const []const u32 = &.{};\n\n");
     try out.appendSlice(a, c.fn_decls.items);

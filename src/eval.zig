@@ -364,7 +364,10 @@ pub fn readsState(n: *const Node) bool {
             break :blk if (x.other) |o| readsState(o) else false;
         },
         .let => |x| blk: {
-            for (x.defs) |d| if (readsState(d.body)) break :blk true;
+            for (x.defs) |d| {
+                if (d.fn_binds) |bs| if (bindsRead(bs)) break :blk true;
+                if (readsState(d.body)) break :blk true;
+            }
             break :blk readsState(x.body);
         },
         .exists, .forall => |x| bindsRead(x.binds) or readsState(x.body),
@@ -423,11 +426,12 @@ fn closedIn(n: *const Node, inner: u32, k: u32) bool {
         },
         .let => |x| blk: {
             const nd: u32 = @intCast(x.defs.len);
-            for (x.defs) |d| {
-                // a LET definition sees the defs before it, itself, and its params
+            for (x.defs, 0..) |d, i| {
+                // a LET definition sees the defs before it, itself (i + 1 total), and its params
+                const visible: u32 = @intCast(i + 1);
                 const extra: u32 = @intCast(d.params.len + if (d.fn_binds) |bs| countBindNames(bs) else 0);
-                if (!closedIn(d.body, inner + nd + extra, k)) break :blk false;
-                if (d.fn_binds) |bs| for (bs) |b| if (!closedIn(b.set, inner + nd, k)) break :blk false;
+                if (!closedIn(d.body, inner + visible + extra, k)) break :blk false;
+                if (d.fn_binds) |bs| for (bs) |b| if (!closedIn(b.set, inner + visible + @as(u32, @intCast(d.params.len)), k)) break :blk false;
             }
             break :blk closedIn(x.body, inner + nd, k);
         },
@@ -811,7 +815,7 @@ fn refReadsState(r: ast.Ref) bool {
         .op => |d| defReadsState(d),
         // output and the level depend on when/where they are evaluated: never fold them
         .builtin => |b| switch (b) {
-            .print, .print_t, .assert, .tlc_get, .tlc_set => true,
+            .print, .print_t, .assert, .tlc_get, .tlc_set, .random_element => true,
             else => false,
         },
         else => false,
@@ -871,7 +875,7 @@ pub const Frame = struct {
 };
 pub const Env = ?*Frame;
 
-fn lookup(env: Env, i: u32) *Frame {
+pub fn lookup(env: Env, i: u32) *Frame {
     var f = env.?;
     var k = i;
     while (k > 0) : (k -= 1) f = f.next.?;
@@ -1113,7 +1117,7 @@ pub const Ctx = struct {
     /// Op(args) for a top-level Op: kept for this state when every argument
     /// is small and the call read nothing of the next state.
     fn callMemo(c: *Ctx, n: *Node, d: *ast.Def, args: []*Node, env: Env) Error!Value {
-        if (c.primed or d.cached != null or args.len == 0 or args.len > max_memo_args or args.len != d.params.len or d.higherOrder())
+        if (c.primed or @atomicLoad(?*anyopaque, &d.cached, .acquire) != null or args.len == 0 or args.len > max_memo_args or args.len != d.params.len or d.higherOrder())
             return c.callOp(n, d, null, args, env);
         for (args) |arg| switch (arg.data) {
             .lambda => return c.callOp(n, d, null, args, env),
@@ -1140,7 +1144,7 @@ pub const Ctx = struct {
 
     fn callOp(c: *Ctx, n: *Node, d: *ast.Def, closure_env: Env, args: []*Node, env: Env) Error!Value {
         if (d.deferred) return c.lazyConst(d);
-        if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
+        if (@atomicLoad(?*anyopaque, &d.cached, .acquire)) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
         if (args.len != d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
         var e = closure_env;
         for (args, 0..) |arg, i| e = try c.push(e, try c.argBinding(n, d, i, arg, env, false));
@@ -1203,7 +1207,7 @@ pub const Ctx = struct {
                 .variable => |i| return c.readVar(n, i),
                 .constant => |i| return c.p.consts[i],
                 .op => |d| {
-                    if (d.cached != null or d.params.len != 0 or c.primed) return c.callOp(n, d, null, &.{}, env);
+                    if (@atomicLoad(?*anyopaque, &d.cached, .acquire) != null or d.params.len != 0 or c.primed) return c.callOp(n, d, null, &.{}, env);
                     if (c.memo.get(d)) |v| return v;
                     var up = c.parent;
                     while (up) |pc| : (up = pc.parent) if (pc.memo.get(d)) |v| return v;
@@ -1359,10 +1363,13 @@ pub const Ctx = struct {
             .product => |xs| {
                 const sets = try c.a.alloc([]const Value, xs.len);
                 var total: usize = 1;
+                var empty = false;
                 for (xs, sets) |e, *st| {
                     st.* = try c.evalSet(e, env);
-                    total *= st.len;
+                    if (st.len == 0) empty = true else total = total *| st.len;
                 }
+                if (empty) return Value.empty_set;
+                if (c.precompute and total > precompute_max) return c.fail(n, not_precomputed ++ ": cartesian product of {d} elements", .{total});
                 if (total > 10_000_000) return c.fail(n, "cartesian product too large", .{});
                 const out = try c.a.alloc(Value, total);
                 const idx = try c.a.alloc(usize, xs.len);
@@ -1482,9 +1489,12 @@ pub const Ctx = struct {
                         else => null,
                     };
                     if (fd) |r| {
+                        const bs = r.d.fn_binds.?;
+                        const nnames = countNames(bs);
                         var e = r.env;
-                        if (x.args.len == 1 and countNames(r.d.fn_binds.?) == 1) {
-                            const a = try c.eval(x.args[0], env);
+                        if (nnames == 1) {
+                            const a = if (x.args.len == 1) try c.eval(x.args[0], env) else try c.argKey(x.args, env);
+                            if (!try c.isIn(a, bs[0].set, r.env)) return c.fail(n, "argument outside the function's domain", .{});
                             // f[a] kept for this state: a recursive definition
                             // such as f[n] == .. f[n-1] .. f[n-1] .. would
                             // otherwise take exponential time
@@ -1500,7 +1510,23 @@ pub const Ctx = struct {
                             }
                             return v;
                         } else {
-                            for (x.args) |arg| e = try c.push(e, .{ .val = try c.eval(arg, env) });
+                            var vals: []const Value = undefined;
+                            if (x.args.len == nnames) {
+                                const vs = try c.a.alloc(Value, x.args.len);
+                                for (x.args, vs) |arg, *v| v.* = try c.eval(arg, env);
+                                vals = vs;
+                            } else if (x.args.len == 1) {
+                                const tv = try c.eval(x.args[0], env);
+                                const seq = try c.seqOf(n, tv);
+                                if (seq.len != nnames) return c.fail(n, "argument outside the function's domain", .{});
+                                vals = seq;
+                            } else return c.fail(n, "argument outside the function's domain", .{});
+                            var idx: usize = 0;
+                            for (bs) |b| for (b.names) |_| {
+                                if (!try c.isIn(vals[idx], b.set, r.env)) return c.fail(n, "argument outside the function's domain", .{});
+                                e = try c.push(e, .{ .val = vals[idx] });
+                                idx += 1;
+                            };
                         }
                         return c.eval(r.d.body, e);
                     }
@@ -1647,7 +1673,12 @@ pub const Ctx = struct {
     fn unop(c: *Ctx, n: *Node, op: ast.Unop, e: *Node, env: Env) Error!Value {
         switch (op) {
             .lnot => return .{ .boolean = !try c.evalBool(e, env) },
-            .neg => return .{ .int = -(try c.evalInt(e, env)) },
+            .neg => {
+                const v = try c.evalInt(e, env);
+                const r = @subWithOverflow(@as(i64, 0), v);
+                if (r[1] != 0) return c.fail(n, "integer overflow in unary -", .{});
+                return .{ .int = r[0] };
+            },
             .domain => {
                 const f = try c.eval(e, env);
                 return switch (f) {
@@ -1721,23 +1752,45 @@ pub const Ctx = struct {
                 const lo = try c.evalInt(l, env);
                 const hi = try c.evalInt(r, env);
                 if (hi < lo) return Value.empty_set;
-                if (hi - lo > 10_000_000) return c.fail(n, "range too large", .{});
-                const xs = try c.a.alloc(Value, @intCast(hi - lo + 1));
-                for (xs, 0..) |*x, i| x.* = .{ .int = lo + @as(i64, @intCast(i)) };
+                const span: i128 = @as(i128, hi) - @as(i128, lo);
+                if (span > 10_000_000) return c.fail(n, "range too large", .{});
+                const xs = try c.a.alloc(Value, @intCast(span + 1));
+                for (xs, 0..) |*x, i| x.* = .{ .int = @intCast(@as(i128, lo) + @as(i128, i)) };
                 return .{ .set = xs };
             },
-            .plus => return .{ .int = try c.evalInt(l, env) + try c.evalInt(r, env) },
-            .minus => return .{ .int = try c.evalInt(l, env) - try c.evalInt(r, env) },
-            .times => return .{ .int = try c.evalInt(l, env) * try c.evalInt(r, env) },
+            .plus => {
+                const lv = try c.evalInt(l, env);
+                const rv = try c.evalInt(r, env);
+                const res = @addWithOverflow(lv, rv);
+                if (res[1] != 0) return c.fail(n, "integer overflow in +", .{});
+                return .{ .int = res[0] };
+            },
+            .minus => {
+                const lv = try c.evalInt(l, env);
+                const rv = try c.evalInt(r, env);
+                const res = @subWithOverflow(lv, rv);
+                if (res[1] != 0) return c.fail(n, "integer overflow in -", .{});
+                return .{ .int = res[0] };
+            },
+            .times => {
+                const lv = try c.evalInt(l, env);
+                const rv = try c.evalInt(r, env);
+                const res = @mulWithOverflow(lv, rv);
+                if (res[1] != 0) return c.fail(n, "integer overflow in *", .{});
+                return .{ .int = res[0] };
+            },
             .div => {
+                const lv = try c.evalInt(l, env);
                 const d = try c.evalInt(r, env);
                 if (d == 0) return c.fail(n, "division by zero", .{});
-                return .{ .int = @divFloor(try c.evalInt(l, env), d) };
+                if (lv == std.math.minInt(i64) and d == -1) return c.fail(n, "integer overflow in \\div", .{});
+                return .{ .int = @divFloor(lv, d) };
             },
             .mod => {
+                const lv = try c.evalInt(l, env);
                 const d = try c.evalInt(r, env);
                 if (d <= 0) return c.fail(n, "% by a non-positive number", .{});
-                return .{ .int = @mod(try c.evalInt(l, env), d) };
+                return .{ .int = @mod(lv, d) };
             },
             .pow => {
                 const b = try c.evalInt(l, env);
@@ -1809,7 +1862,7 @@ pub const Ctx = struct {
                 },
                 // x \in D for a definition D == {y \in SUBSET S : P}: tested
                 // against D's body, as TLC does, not built
-                .op => |d| if (d.fn_binds == null and d.params.len == 0 and d.cached == null) return c.isIn(x, d.body, null),
+                .op => |d| if (d.fn_binds == null and d.params.len == 0 and @atomicLoad(?*anyopaque, &d.cached, .acquire) == null) return c.isIn(x, d.body, null),
                 else => {},
             },
             .let => |l| return c.isIn(x, l.body, try c.letEnv(l.defs, env)),
@@ -1881,13 +1934,40 @@ pub const Ctx = struct {
         return V.member(try c.evalSet(s, env), x);
     }
 
+    fn isFiniteExpr(c: *Ctx, n: *Node, arg: *Node, env: Env) Error!bool {
+        if (arg.data == .ident) switch (arg.data.ident.ref) {
+            .builtin => |b| switch (b) {
+                .nat, .int => return false,
+                else => {},
+            },
+            .op => |d| if (d.fn_binds == null and d.params.len == 0 and @atomicLoad(?*anyopaque, &d.cached, .acquire) == null) return c.isFiniteExpr(n, d.body, null),
+            else => {},
+        };
+        if (arg.data == .app and arg.data.app.ref == .builtin and arg.data.app.ref.builtin == .seq_set) {
+            if (arg.data.app.args.len != 1) return c.fail(n, "Seq takes 1 argument", .{});
+            // Seq(S) is finite iff S = {}
+            const inner = c.evalSet(arg.data.app.args[0], env) catch |e| switch (e) {
+                error.EvalFailed => return false,
+                else => return e,
+            };
+            return inner.len == 0;
+        }
+        if (arg.data == .unop and arg.data.unop.op == .subset) return c.isFiniteExpr(n, arg.data.unop.e, env);
+        _ = try c.evalSet(arg, env);
+        return true;
+    }
+
     fn builtin(c: *Ctx, n: *Node, b: ast.Builtin, args: []*Node, env: Env) Error!Value {
+        const want: ?usize = switch (b) {
+            .cardinality, .is_finite_set, .len, .head, .tail, .print_t, .to_string, .tlc_get, .random_element, .permutations, .seq_set => 1,
+            .append, .concat, .print, .assert, .tlc_set, .select_seq, .sort_seq => 2,
+            .subseq => 3,
+            .nat, .int, .unbounded, .none_of => null,
+        };
+        if (want) |w| if (args.len != w) return c.fail(n, "built-in '{s}' takes {d} argument(s), got {d}", .{ @tagName(b), w, args.len });
         switch (b) {
             .cardinality => return .{ .int = @intCast((try c.evalSet(args[0], env)).len) },
-            .is_finite_set => {
-                _ = try c.evalSet(args[0], env);
-                return .{ .boolean = true };
-            },
+            .is_finite_set => return .{ .boolean = try c.isFiniteExpr(n, args[0], env) },
             .len => {
                 const s = try c.eval(args[0], env);
                 return switch (s) {
@@ -1915,8 +1995,9 @@ pub const Ctx = struct {
                     intern_lock.lock();
                     defer intern_lock.unlock();
                     const p: *Program = @constCast(c.p);
-                    const txt = try std.mem.concat(p.a, u8, &.{ p.intern.names.items[sv.str], p.intern.names.items[tv.str] });
-                    return .{ .str = try p.intern.id(p.a, txt) };
+                    const txt = try std.mem.concat(c.a, u8, &.{ p.intern.names.items[sv.str], p.intern.names.items[tv.str] });
+                    if (p.intern.map.get(txt)) |id| return .{ .str = id };
+                    return .{ .str = try p.intern.id(p.a, try p.a.dupe(u8, txt)) };
                 }
                 const s = try c.seqOf(n, sv);
                 const t = try c.seqOf(n, tv);
@@ -1969,6 +2050,7 @@ pub const Ctx = struct {
                 intern_lock.lock();
                 defer intern_lock.unlock();
                 const p: *Program = @constCast(c.p);
+                if (p.intern.map.get(s)) |id| return .{ .str = id };
                 return .{ .str = try p.intern.id(p.a, try p.a.dupe(u8, s)) };
             },
             .tlc_get => {
@@ -2003,6 +2085,7 @@ pub const Ctx = struct {
             .random_element => {
                 // TLC picks at random on every evaluation; here from a generator
                 // seeded by -seed (fixed by default, so a run repeats)
+                c.next_reads +%= 1; // side effect: never memoized per state
                 const s = try c.evalSet(args[0], env);
                 if (s.len == 0) return c.fail(n, "RandomElement of the empty set", .{});
                 regs_lock.lock();
@@ -2071,6 +2154,9 @@ pub const Ctx = struct {
                         const before = try c.applyOp(n, op, &.{ xs[j - 1], xs[j] }); // xs[j-1] precedes xs[j]?
                         if (before != .boolean) return c.fail(n, "SortSeq: the operator must give a Boolean", .{});
                         if (before.boolean) break;
+                        const rev = try c.applyOp(n, op, &.{ xs[j], xs[j - 1] });
+                        if (rev != .boolean) return c.fail(n, "SortSeq: the operator must give a Boolean", .{});
+                        if (!rev.boolean) break; // equal under strict <: preserve order
                         std.mem.swap(Value, &xs[j - 1], &xs[j]);
                     }
                 }
@@ -2099,7 +2185,6 @@ pub const Ctx = struct {
         return switch (v) {
             .seq => |xs| xs,
             .func => |f| fnAsSeq(f) orelse c.fail(n, "expected a sequence", .{}),
-            .set => |xs| if (xs.len == 0) &.{} else c.fail(n, "expected a sequence", .{}),
             else => c.fail(n, "expected a sequence", .{}),
         };
     }
@@ -2341,7 +2426,7 @@ pub const Ctx = struct {
                 if (x.op == .unchanged and !c.init_mode) {
                     const vars: []const u32 = if (n.aux) |ap| @as(*const []const u32, @ptrCast(@alignCast(ap))).* else blk: {
                         var l: std.ArrayList(u32) = .empty;
-                        unchangedVars(c.a, x.e, &l) catch |err| switch (err) {
+                        unchangedVarsEnv(c.a, x.e, env, &l) catch |err| switch (err) {
                             // UNCHANGED e for an expression e (not variables): e' = e
                             error.EvalFailed => if (try c.evalBool(n, env)) return c.cont(rest, sink) else return,
                             else => |er| return er,
@@ -2465,11 +2550,24 @@ fn collectActions(n: *const Node, label: u32, branch: bool, root: ?*ast.Def, out
 /// The variables UNCHANGED e covers: e is a variable, a tuple of them, or a
 /// zero-arity definition of one of those.
 pub fn unchangedVars(a: std.mem.Allocator, e: *Node, out: *std.ArrayList(u32)) Error!void {
+    return unchangedVarsEnv(a, e, null, out);
+}
+
+fn unchangedVarsEnv(a: std.mem.Allocator, e: *Node, env: Env, out: *std.ArrayList(u32)) Error!void {
     switch (e.data) {
-        .tuple => |xs| for (xs) |x| try unchangedVars(a, x, out),
+        .tuple => |xs| for (xs) |x| try unchangedVarsEnv(a, x, env, out),
         .ident => |x| switch (x.ref) {
             .variable => |i| try out.append(a, i),
-            .op => |d| if (d.params.len == 0) return unchangedVars(a, d.body, out) else return error.EvalFailed,
+            .op => |d| if (d.params.len == 0) return unchangedVarsEnv(a, d.body, null, out) else return error.EvalFailed,
+            .local => |i| {
+                if (env == null) return error.EvalFailed;
+                const f = lookup(env, i);
+                return switch (f.b) {
+                    .op => |o| if (o.def.params.len == 0) unchangedVarsEnv(a, o.def.body, o.env, out) else error.EvalFailed,
+                    .expr => |ex| unchangedVarsEnv(a, ex.n, ex.env, out),
+                    .val => error.EvalFailed,
+                };
+            },
             else => return error.EvalFailed,
         },
         else => return error.EvalFailed,

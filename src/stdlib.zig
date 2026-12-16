@@ -20,7 +20,6 @@ const modules = [_]struct { []const u8, []const u8 }{
     .{ "UndirectedGraphs", undirected_graphs },
     .{ "Json", json },
     .{ "SVG", svg },
-    .{ "TLC", tlc },
     .{ "TLCExt", tlc_ext },
     .{ "Folds", folds },
 };
@@ -47,7 +46,7 @@ const finite_sets_ext =
 
 const functions =
     \\---- MODULE Functions ----
-    \\Restrict(f, S) == [x \in S |-> f[x]]
+    \\Restrict(f, S) == [x \in S \cap DOMAIN f |-> f[x]]
     \\RestrictValues(f, P(_)) == LET D == {x \in DOMAIN f : P(f[x])} IN [x \in D |-> f[x]]
     \\Range(f) == {f[x] : x \in DOMAIN f}
     \\Inverse(f, S, T) == [t \in T |-> CHOOSE s \in S : t \in Range(f) => f[s] = t]
@@ -56,7 +55,7 @@ const functions =
     \\IsSurjective(f, S, T) == \A t \in T : \E s \in S : f[s] = t
     \\IsBijection(f, S, T) == IsInjective(f) /\ IsSurjective(f, S, T)
     \\ExistsInjection(S, T) == Cardinality(S) <= Cardinality(T)
-    \\ExistsSurjection(S, T) == Cardinality(S) >= Cardinality(T)
+    \\ExistsSurjection(S, T) == IF T = {} THEN S = {} ELSE Cardinality(S) >= Cardinality(T)
     \\ExistsBijection(S, T) == Cardinality(S) = Cardinality(T)
     \\RECURSIVE FoldFunctionOnSet(_, _, _, _)
     \\FoldFunctionOnSet(op(_, _), base, f, indices) ==
@@ -70,7 +69,8 @@ const functions =
 const sequences_ext =
     \\---- MODULE SequencesExt ----
     \\ToSet(s) == {s[i] : i \in DOMAIN s}
-    \\SetToSeq(S) == CHOOSE f \in [1..Cardinality(S) -> S] : \A i, j \in DOMAIN f : f[i] = f[j] => i = j
+    \\RECURSIVE SetToSeq(_)
+    \\SetToSeq(S) == IF S = {} THEN <<>> ELSE LET x == CHOOSE x \in S : TRUE IN <<x>> \o SetToSeq(S \ {x})
     \\Contains(s, e) == \E i \in 1..Len(s) : s[i] = e
     \\Reverse(s) == [i \in 1..Len(s) |-> s[(Len(s) - i) + 1]]
     \\Remove(s, e) == SelectSeq(s, LAMBDA t : t # e)
@@ -94,7 +94,7 @@ const sequences_ext =
     \\FoldSeq(op(_, _), base, s) == FoldRight(op, s, base)
     \\FlattenSeq(ss) == FoldLeft(LAMBDA a, b : a \o b, <<>>, ss)
     \\SumSeq(s) == FoldLeft(LAMBDA a, b : a + b, 0, s)
-    \\Zip(s, t) == [i \in 1..Len(s) |-> <<s[i], t[i]>>]
+    \\Zip(s, t) == [i \in 1..(IF Len(s) < Len(t) THEN Len(s) ELSE Len(t)) |-> <<s[i], t[i]>>]
     \\Indices(s) == 1..Len(s)
     \\BoundedSeq(S, n) == UNION {[1..m -> S] : m \in 0..n}
     \\SeqOf(S, n) == BoundedSeq(S, n)
@@ -133,11 +133,11 @@ const bitwise =
     \\---- MODULE Bitwise ----
     \\RECURSIVE BitAnd(_, _, _, _)
     \\BitAnd(x, y, n, m) == LET exp == 2^n IN
-    \\    IF m = 0 THEN 0 ELSE exp * ((x \div exp) % 2) * ((y \div exp) % 2) + BitAnd(x, y, n + 1, m \div 2)
+    \\    IF m <= 0 THEN 0 ELSE exp * ((x \div exp) % 2) * ((y \div exp) % 2) + BitAnd(x, y, n + 1, m \div 2)
     \\x & y == BitAnd(x, y, 0, x)
     \\RECURSIVE BitXor(_, _, _, _)
     \\BitXor(x, y, n, m) == LET exp == 2^n IN
-    \\    IF m = 0 THEN 0 ELSE exp * (((x \div exp) + (y \div exp)) % 2) + BitXor(x, y, n + 1, m \div 2)
+    \\    IF m <= 0 THEN 0 ELSE exp * (((x \div exp) + (y \div exp)) % 2) + BitXor(x, y, n + 1, m \div 2)
     \\x ^^ y == BitXor(x, y, 0, IF x > y THEN x ELSE y)
     \\shiftR(n, pos) == n \div (2^pos)
     \\====
@@ -192,12 +192,6 @@ const json =
     \\ndJsonSerialize(absoluteFilename, value) == Assert(FALSE, "ndJsonSerialize (writing a file) is not supported by tlz")
     \\JsonDeserialize(absoluteFilename) == Assert(FALSE, "JsonDeserialize (reading a file) is not supported by tlz")
     \\ndJsonDeserialize(absoluteFilename) == Assert(FALSE, "ndJsonDeserialize (reading a file) is not supported by tlz")
-    \\====
-;
-
-// added to the TLC operators tlz has built in
-const tlc =
-    \\---- MODULE TLC ----
     \\====
 ;
 

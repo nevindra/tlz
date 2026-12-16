@@ -54,6 +54,8 @@ pub const Def = struct {
     params: []const []const u8,
     body: *Node,
     line: u32,
+    /// `LOCAL D == ...`: private to the defining module.
+    local: bool = false,
     /// `f[x \in S] == body`: a (possibly recursive) function definition.
     fn_binds: ?[]Bind = null,
     /// Set by the analyser: TRUE when the body reads no variable (so a
@@ -185,6 +187,7 @@ pub const Instance = struct {
     substs: []const InstSubst,
     line: u32,
     col: u32,
+    local: bool = false,
 };
 
 pub const InstSubst = struct { param: []const u8, e: *Node };

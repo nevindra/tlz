@@ -41,9 +41,12 @@ pub fn group(a: std.mem.Allocator, set: Value) Error![]const Map {
 fn groupPerms(a: std.mem.Allocator, set: Value) Error![]const Perm {
     if (set != .set) return error.NotAPermutation;
     var gens: std.ArrayList(Perm) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (set.set) |f| {
         const p = try toPerm(a, f);
-        if (p.len > 0 and indexOf(gens.items, p) == null) try gens.append(a, p);
+        if (p.len == 0) continue;
+        const gop = try seen.getOrPut(a, std.mem.sliceAsBytes(p));
+        if (!gop.found_existing) try gens.append(a, p);
     }
     var all: std.ArrayList(Perm) = .empty;
     try all.appendSlice(a, gens.items);
@@ -52,7 +55,9 @@ fn groupPerms(a: std.mem.Allocator, set: Value) Error![]const Perm {
         const end = all.items.len;
         for (gens.items) |g| for (start..end) |i| {
             const p = try compose(a, g, all.items[i]);
-            if (p.len > 0 and indexOf(all.items, p) == null) {
+            if (p.len == 0) continue;
+            const gop = try seen.getOrPut(a, std.mem.sliceAsBytes(p));
+            if (!gop.found_existing) {
                 try all.append(a, p);
                 if (all.items.len > 1_000_000) return error.TooLarge;
             }
@@ -68,11 +73,19 @@ fn toPerm(a: std.mem.Allocator, f: Value) Error!Perm {
         .seq => |xs| if (xs.len == 0) .{ &.{}, &.{} } else return error.NotAPermutation,
         else => return error.NotAPermutation,
     };
+    const dom = try a.alloc(u32, ks.len);
+    const rng = try a.alloc(u32, vs.len);
     var out: std.ArrayList([2]u32) = .empty;
-    for (ks, vs) |k, v| {
+    for (ks, vs, dom, rng) |k, v, *dk, *rv| {
         if (k != .model or v != .model) return error.NotAPermutation;
+        dk.* = k.model;
+        rv.* = v.model;
         if (k.model != v.model) try out.append(a, .{ k.model, v.model });
     }
+    // Validate bijection: sorted range must equal sorted domain (and domain has unique keys).
+    std.mem.sort(u32, dom, {}, std.sort.asc(u32));
+    std.mem.sort(u32, rng, {}, std.sort.asc(u32));
+    if (!std.mem.eql(u32, dom, rng)) return error.NotAPermutation;
     sortPairs(out.items);
     return out.items;
 }
@@ -177,6 +190,16 @@ fn same(x: Value, y: Value) bool {
         .set => |xs| xs.ptr == y.set.ptr,
         .func => |f| f == y.func,
     };
+}
+
+/// The smallest image of a single value under the group (used for SYMMETRY + VIEW).
+pub fn canonicalValue(a: std.mem.Allocator, val: Value, perms: []const Map) error{OutOfMemory}!Value {
+    var best = val;
+    for (perms) |p| {
+        const cand = try permute(a, val, p);
+        if (V.cmp(cand, best) == .lt) best = cand;
+    }
+    return best;
 }
 
 /// The smallest image of a state (its variables in order) under the group.
