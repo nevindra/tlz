@@ -2896,6 +2896,14 @@ pub const Visited = struct {
 
     /// TRUE if fp was not there before. `parent` is normalised (or 0).
     pub fn insert(v: *Visited, fp0: u64, parent: u64) bool {
+        if (!v.insertNoCount(fp0, parent)) return false;
+        _ = v.count.fetchAdd(1, .monotonic);
+        return true;
+    }
+
+    /// Lock-free insert without touching the shared `count` cache line; caller
+    /// batches count updates once per chunk/batch to avoid multi-core RFO contention.
+    pub fn insertNoCount(v: *Visited, fp0: u64, parent: u64) bool {
         const fp = normFp(fp0);
         const mask = v.slots.len - 1;
         var i: usize = @intCast(fp & mask);
@@ -2907,7 +2915,6 @@ pub const Visited = struct {
                     if (actual == fp) return false;
                 } else {
                     v.parents[i] = parent;
-                    _ = v.count.fetchAdd(1, .monotonic);
                     return true;
                 }
             }
@@ -3058,6 +3065,33 @@ pub const Visited = struct {
     }
 };
 
+/// Dense atomic bitmap visited set for compact state spaces (<= 2^28 states = 32 MiB).
+/// Fits in L2/L3 cache with zero hashing, zero linear probing, and zero table resizes.
+pub const DenseVisited = struct {
+    words: []std.atomic.Value(u64) = &.{},
+    count: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(space: usize) !DenseVisited {
+        const nwords = (space + 63) / 64;
+        const w = try std.heap.page_allocator.alloc(std.atomic.Value(u64), nwords);
+        for (w) |*slot| slot.* = .init(0);
+        return .{ .words = w };
+    }
+
+    pub fn deinit(d: *DenseVisited) void {
+        if (d.words.len > 0) std.heap.page_allocator.free(d.words);
+        d.words = &.{};
+    }
+
+    /// Read-only fast-path check avoids cache-line RFO invalidation on duplicate probes.
+    pub inline fn testAndSet(d: *DenseVisited, key: usize) bool {
+        const wi = key >> 6;
+        const mask: u64 = @as(u64, 1) << @intCast(key & 63);
+        if ((d.words[wi].load(.monotonic) & mask) != 0) return false;
+        return (d.words[wi].fetchOr(mask, .monotonic) & mask) == 0;
+    }
+};
+
 const fp_seed: u64 = 0x5eed_7a1a;
 const var_seed: u64 = 0x7a1a_5eed;
 
@@ -3065,13 +3099,24 @@ pub fn Search(comptime S: type) type {
     const fields = @typeInfo(S.State).@"struct";
     const nvars = fields.field_names.len;
     const pa = std.heap.page_allocator;
+    const has_dense = comptime @hasDecl(S, "dense_space") and S.dense_space > 0 and S.dense_space <= (1 << 28) and !S.has_view and !S.has_live and isFixedState(S.State);
+    const batch_cap: usize = 32;
 
     return struct {
         const Self = @This();
+        const BatchItem = struct { fp: u64, st: S.State, parent_fp: u64, key: u64 };
+        const DenseItem = struct { dk: usize, st: S.State };
 
         const Shared = struct {
             visited: *Visited,
+            dense: ?*DenseVisited = null,
+            use_dense: bool = false,
+            use_fixed_shards: bool = false,
+            can_batch: bool = false,
             frontier: []const []const u8 = &.{},
+            fixed_shards: [][]const S.State = &.{},
+            fixed_ends: []usize = &.{},
+            fixed_total: usize = 0,
             cursor: std.atomic.Value(usize) = .init(0),
             stop: std.atomic.Value(bool) = .init(false),
             result: *Result(S),
@@ -3154,6 +3199,12 @@ pub fn Search(comptime S: type) type {
             cur_fp: u64 = 0, // 0 while generating initial states
             out: std.ArrayList(u8) = .empty,
             offsets: std.ArrayList(usize) = .empty,
+            out_states: std.ArrayList(S.State) = .empty,
+            batch: [batch_cap]BatchItem = undefined,
+            batch_len: usize = 0,
+            dense_batch: [batch_cap]DenseItem = undefined,
+            dense_len: usize = 0,
+            arena_states: usize = 0,
             generated: u64 = 0,
             successors: u64 = 0,
             err: ?anyerror = null,
@@ -3250,11 +3301,18 @@ pub fn Search(comptime S: type) type {
 
             /// How many states this worker stored in the level just done.
             fn nStored(w: *const Worker) usize {
+                if (w.sh.use_fixed_shards) return w.out_states.items.len;
                 return if (w.sh.keyed) w.sorted.items.len else w.offsets.items.len;
             }
 
-            /// Appends a stored state to `out`.
+            /// Appends a stored state to `out` (or `out_states` for zero-copy fixed shards).
             fn keep(w: *Worker, st: *const S.State, fp: u64) !void {
+                if (comptime isFixedState(S.State)) {
+                    if (w.sh.use_fixed_shards) {
+                        try w.out_states.append(pa, st.*);
+                        return;
+                    }
+                }
                 try w.offsets.append(pa, w.out.items.len);
                 if (comptime isFixedState(S.State)) {
                     try w.out.appendSlice(pa, std.mem.asBytes(st));
@@ -3270,20 +3328,105 @@ pub fn Search(comptime S: type) type {
                 }
             }
 
+            fn flushDenseBatch(w: *Worker) !void {
+                if (comptime !has_dense) return;
+                const n = w.dense_len;
+                if (n == 0) return;
+                w.dense_len = 0;
+                const d = w.sh.dense.?;
+                const words = d.words;
+                for (w.dense_batch[0..n]) |item| {
+                    @prefetch(&words[item.dk >> 6], .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+                var c = Ctx{ .a = w.arena.allocator() };
+                const saved_ctx = w.ctx;
+                w.ctx = &c;
+                defer w.ctx = saved_ctx;
+                var added: usize = 0;
+                for (w.dense_batch[0..n]) |*item| {
+                    if (!d.testAndSet(item.dk)) continue;
+                    added += 1;
+                    if (S.invariant(&c, &item.st) catch |e| {
+                        if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
+                        if (e == error.EvalFailed) {
+                            w.failEvalAt(Key.of(w.cur_idx, 0), 0);
+                            return e;
+                        }
+                        return e;
+                    }) |name| {
+                        if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
+                        w.fail(.invariant, item.st, name, 0, false, Key.of(w.cur_idx, 0), 0);
+                        return;
+                    }
+                    try w.out_states.append(pa, item.st);
+                }
+                if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
+            }
+
+            fn flushBatch(w: *Worker) !void {
+                const n = w.batch_len;
+                if (n == 0) return;
+                w.batch_len = 0;
+                const sh = w.sh;
+                if (sh.threads <= 1) {
+                    const v = sh.visited;
+                    if ((v.count.load(.monotonic) + n) * 2 >= v.slots.len) try v.reserve(v.slots.len / 2);
+                } else {
+                    while (sh.growing.load(.monotonic) or (sh.visited.count.load(.monotonic) + n) * 2 >= sh.visited.slots.len) {
+                        w.in_insert.store(false, .seq_cst);
+                        try w.grow();
+                        w.acquireInsert();
+                    }
+                }
+                const v = sh.visited;
+                const mask = v.slots.len - 1;
+                for (w.batch[0..n]) |item| {
+                    const slot: usize = @intCast(normFp(item.fp) & mask);
+                    @prefetch(&v.slots[slot], .{ .rw = .read, .locality = 1, .cache = .data });
+                }
+                var c = Ctx{ .a = w.arena.allocator() };
+                const saved_ctx = w.ctx;
+                const saved_fp = w.cur_fp;
+                w.ctx = &c;
+                defer {
+                    w.ctx = saved_ctx;
+                    w.cur_fp = saved_fp;
+                }
+                var added: usize = 0;
+                for (w.batch[0..n]) |*item| {
+                    if (!v.insertNoCount(item.fp, item.parent_fp)) continue;
+                    added += 1;
+                    w.cur_fp = item.parent_fp;
+                    if (w.violatesAt(&item.st, item.fp, item.key) catch |e| {
+                        if (added > 0) _ = v.count.fetchAdd(added, .monotonic);
+                        return e;
+                    }) {
+                        if (added > 0) _ = v.count.fetchAdd(added, .monotonic);
+                        return;
+                    }
+                    try w.keep(&item.st, item.fp);
+                }
+                if (added > 0) _ = v.count.fetchAdd(added, .monotonic);
+            }
+
             /// The invariants on a state just stored: TRUE, with the failure
             /// recorded, if one is violated or cannot be evaluated. The failure
             /// is that state's (its key may still go down).
             fn violates(w: *Worker, st: *const S.State, fp: u64) !bool {
+                return w.violatesAt(st, fp, w.emitKey());
+            }
+
+            fn violatesAt(w: *Worker, st: *const S.State, fp: u64, key: u64) !bool {
                 const name = S.invariant(w.ctx, st) catch |e| {
                     if (e != error.EvalFailed) return e;
-                    w.failEvalAt(w.emitKey(), normFp(fp));
+                    w.failEvalAt(key, normFp(fp));
                     if (!w.sh.keyed) return e;
                     // the error may turn out to be another state's successor:
                     // go on with this one (settle finds where one worker stops)
                     w.eval_failed = false;
                     return true;
                 } orelse return false;
-                w.fail(.invariant, st.*, name, fp, false, w.emitKey(), normFp(fp));
+                w.fail(.invariant, st.*, name, fp, false, key, normFp(fp));
                 return true;
             }
 
@@ -3305,12 +3448,25 @@ pub fn Search(comptime S: type) type {
                 if (w.mode != 0) return w.specialEmit(st, same, label);
                 w.generated += 1;
                 w.successors += 1;
+                if (comptime has_dense) if (w.sh.use_dense) {
+                    const dk = S.packDense(&st) orelse return error.DenseOverflow;
+                    w.dense_batch[w.dense_len] = .{ .dk = dk, .st = st };
+                    w.dense_len += 1;
+                    if (w.dense_len == batch_cap) try w.flushDenseBatch();
+                    return;
+                };
                 const fp = try w.fpOf(&st, same);
                 if (comptime S.nacts > 0) if (w.cur_fp != 0) try w.checkActs(&st, fp);
                 if (w.sh.constrained and !try w.inModel(&st)) {
                     // not stored and so never expanded, nor a step of the graph;
                     // invariants are still checked on it
                     if (try S.invariant(w.ctx, &st)) |name| w.fail(.invariant, st, name, fp, true, w.emitKey(), 0);
+                    return;
+                }
+                if (w.sh.can_batch) {
+                    w.batch[w.batch_len] = .{ .fp = fp, .st = st, .parent_fp = w.cur_fp, .key = w.emitKey() };
+                    w.batch_len += 1;
+                    if (w.batch_len == batch_cap) try w.flushBatch();
                     return;
                 }
                 if (comptime S.has_graph) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
@@ -3461,13 +3617,64 @@ pub fn Search(comptime S: type) type {
                 if (!sh.keyed) sh.stop.store(true, .release);
             }
 
+            fn expandFixed(w: *Worker, s_ptr: *const S.State) !void {
+                w.successors = 0;
+                w.eval_failed = false;
+                w.arena_states += 1;
+                if (w.arena_states >= 32) {
+                    w.arena_states = 0;
+                    _ = w.arena.reset(.retain_capacity);
+                }
+                const a = w.arena.allocator();
+                w.cur = s_ptr;
+                var c = Ctx{ .a = a };
+                w.ctx = &c;
+                if (comptime has_dense) if (w.sh.use_dense) {
+                    S.next(&c, s_ptr, w) catch |e| {
+                        if (e == error.EvalFailed and !w.eval_failed) w.failEvalAt(Key.of(w.cur_idx, w.successors), 0);
+                        return e;
+                    };
+                    if (S.check_deadlock and w.successors == 0) w.fail(.deadlock, s_ptr.*, "", 0, false, Key.of(w.cur_idx, Key.deadlock), 0);
+                    return;
+                };
+                var cfp: u64 = fp_seed;
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                    w.cur_h[i] = hash(FT, var_seed, @field(s_ptr.*, f));
+                    cfp = mix(cfp, w.cur_h[i]);
+                }
+                if (reduced()) cfp = reducedFp(&c, s_ptr) catch |e| {
+                    if (e == error.EvalFailed) w.failEvalAt(Key.of(w.cur_idx, 0), 0);
+                    return e;
+                };
+                w.cur_fp = normFp(cfp);
+                if (comptime S.has_graph) w.succ.clearRetainingCapacity();
+                S.next(&c, s_ptr, w) catch |e| {
+                    if (e == error.EvalFailed and !w.eval_failed) w.failEvalAt(Key.of(w.cur_idx, w.successors), 0);
+                    return e;
+                };
+                if (S.check_deadlock and w.successors == 0) w.fail(.deadlock, s_ptr.*, "", w.cur_fp, false, Key.of(w.cur_idx, Key.deadlock), 0);
+                if (comptime S.has_graph) w.record(s_ptr, &c) catch |e| {
+                    if (e == error.EvalFailed) w.failEvalAt(Key.of(w.cur_idx, Key.after), 0);
+                    return e;
+                };
+            }
+
             fn expand(w: *Worker, bytes: []const u8) !void {
                 w.successors = 0;
                 w.eval_failed = false;
                 defer if (w.sh.keyed) {
                     w.sh.gen_at[w.cur_idx] = @intCast(@min(w.successors, std.math.maxInt(u32)));
                 };
-                _ = w.arena.reset(.retain_capacity);
+                if (w.sh.can_batch) {
+                    w.arena_states += 1;
+                    if (w.arena_states >= 16) {
+                        try w.flushBatch();
+                        w.arena_states = 0;
+                        _ = w.arena.reset(.retain_capacity);
+                    }
+                } else {
+                    _ = w.arena.reset(.retain_capacity);
+                }
                 const a = w.arena.allocator();
                 var s: S.State = undefined;
                 if (comptime isFixedState(S.State)) {
@@ -3575,11 +3782,71 @@ pub fn Search(comptime S: type) type {
 
             fn expandAll(w: *Worker) void {
                 const sh = w.sh;
-                const chunk: usize = @max(1, @min(256, sh.frontier.len / (sh.threads * 8) + 1));
+                const need_guard = sh.threads > 1 and !sh.use_dense;
                 // Hold the insert guard across chunks (releasing only on table grow or return)
                 // instead of issuing two .seq_cst fences per generated successor.
-                if (sh.threads > 1) w.acquireInsert();
-                defer if (sh.threads > 1) w.in_insert.store(false, .release);
+                if (need_guard) w.acquireInsert();
+                defer if (need_guard) w.in_insert.store(false, .release);
+
+                if (comptime isFixedState(S.State)) if (sh.use_fixed_shards) {
+                    const total = sh.fixed_total;
+                    const chunk: usize = @max(1, @min(256, total / (sh.threads * 8) + 1));
+                    var cur_shard: usize = 0;
+                    while (!sh.stop.load(.acquire)) {
+                        const start = sh.cursor.fetchAdd(chunk, .monotonic);
+                        if (start >= total) break;
+                        if (sh.opts.max_states != null or sh.opts.deadline_ns != null) {
+                            const cur_cnt = if (sh.use_dense) sh.dense.?.count.load(.monotonic) else sh.visited.count.load(.monotonic);
+                            const b: Bound = if (sh.opts.max_states != null and cur_cnt >= sh.opts.max_states.?)
+                                .maxstates
+                            else if (sh.opts.deadline_ns != null and nowNs(sh.opts.io) >= sh.opts.deadline_ns.?)
+                                .timeout
+                            else
+                                .none;
+                            if (b != .none) {
+                                _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
+                                sh.stop.store(true, .release);
+                                break;
+                            }
+                        }
+                        const end = @min(start + chunk, total);
+                        var idx = start;
+                        while (idx < end) {
+                            while (idx >= sh.fixed_ends[cur_shard]) cur_shard += 1;
+                            const shard_base = if (cur_shard == 0) 0 else sh.fixed_ends[cur_shard - 1];
+                            const shard_end = @min(end, sh.fixed_ends[cur_shard]);
+                            const slice = sh.fixed_shards[cur_shard][idx - shard_base .. shard_end - shard_base];
+                            for (slice, idx..) |*st_ptr, gidx| {
+                                if (need_guard and sh.growing.load(.monotonic)) {
+                                    w.in_insert.store(false, .seq_cst);
+                                    while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
+                                    w.acquireInsert();
+                                }
+                                w.cur_idx = gidx;
+                                w.expandFixed(st_ptr) catch |e| {
+                                    if (sh.can_batch and e == error.EvalFailed) w.flushBatch() catch {};
+                                    w.err = e;
+                                    sh.stop.store(true, .release);
+                                    return;
+                                };
+                                w.expanded += 1;
+                                if (sh.stop.load(.acquire)) break;
+                            }
+                            if (sh.stop.load(.acquire)) break;
+                            idx = shard_end;
+                        }
+                    }
+                    if (!sh.stop.load(.acquire)) {
+                        if (comptime has_dense) if (sh.use_dense) {
+                            w.flushDenseBatch() catch |e| w.failed(e);
+                            return;
+                        };
+                        if (sh.can_batch) w.flushBatch() catch |e| w.failed(e);
+                    }
+                    return;
+                };
+
+                const chunk: usize = @max(1, @min(256, sh.frontier.len / (sh.threads * 8) + 1));
                 while (!sh.stop.load(.acquire)) {
                     const start = sh.cursor.fetchAdd(chunk, .monotonic);
                     if (start >= sh.frontier.len) break;
@@ -3595,14 +3862,14 @@ pub fn Search(comptime S: type) type {
                         if (b != .none) {
                             _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                             sh.stop.store(true, .release);
-                            return;
+                            break;
                         }
                     }
                     const end = @min(start + chunk, sh.frontier.len);
                     for (sh.frontier[start..end], start..) |st, idx| {
                         if (idx + 2 < end) @prefetch(sh.frontier[idx + 2].ptr, .{ .locality = 1 });
                         if (sh.keyed and idx > Key.index(sh.fail_key.load(.monotonic))) return;
-                        if (sh.threads > 1 and sh.growing.load(.monotonic)) {
+                        if (need_guard and sh.growing.load(.monotonic)) {
                             w.in_insert.store(false, .seq_cst);
                             while (sh.growing.load(.acquire)) std.atomic.spinLoopHint();
                             w.acquireInsert();
@@ -3612,13 +3879,17 @@ pub fn Search(comptime S: type) type {
                             // an evaluation error is among the fails; keyed, a
                             // smaller one may still come from another state
                             if (e == error.EvalFailed and sh.keyed) continue;
+                            if (sh.can_batch and e == error.EvalFailed) w.flushBatch() catch {};
                             w.err = e;
                             sh.stop.store(true, .release);
                             return;
                         };
                         w.expanded += 1;
-                        if (sh.stop.load(.acquire)) return;
+                        if (sh.stop.load(.acquire)) break;
                     }
+                }
+                if (!sh.stop.load(.acquire) and sh.can_batch) {
+                    w.flushBatch() catch |e| w.failed(e);
                 }
             }
         };
@@ -3753,15 +4024,58 @@ pub fn Search(comptime S: type) type {
         }
 
         pub fn run(opts: RunOpts) !Result(S) {
+            const can_dense = (comptime has_dense) and
+                S.sym_orbits.len == 0 and S.sym_maps.len == 0 and
+                S.cactive.len == 0 and S.aactive.len == 0 and
+                (opts.fast or opts.threads <= 1 or opts.max_states == null);
+            if (can_dense) {
+                const r = runMode(opts, true) catch |e| switch (e) {
+                    error.DenseOverflow => return runMode(opts, false),
+                    else => return e,
+                };
+                if (r.outcome == .ok or r.outcome == .bound) return r;
+                return runMode(opts, false);
+            }
+            return runMode(opts, false);
+        }
+
+        fn runMode(opts: RunOpts, comptime use_dense: bool) !Result(S) {
             const threads = opts.threads;
             var res = Result(S){};
-            var visited = try Visited.init(1 << 20);
+            var visited: Visited = if (use_dense) .{ .slots = &.{}, .parents = &.{} } else try Visited.init(1 << 20);
+            defer if (use_dense) {} else {};
+            var dense: DenseVisited = if (use_dense) try DenseVisited.init(S.dense_space) else .{};
+            defer if (use_dense) dense.deinit();
+            const constrained = S.cactive.len > 0 or S.aactive.len > 0;
+            const will_keyed = !use_dense and threads > 1 and !opts.fast;
+            const use_fixed_shards = use_dense or ((comptime isFixedState(S.State)) and !will_keyed);
             var last_progress: f64 = 0;
-            var sh = Shared{ .visited = &visited, .result = &res, .constrained = S.cactive.len > 0 or S.aactive.len > 0, .opts = opts };
+            var sh = Shared{
+                .visited = &visited,
+                .dense = if (use_dense) &dense else null,
+                .use_dense = use_dense,
+                .use_fixed_shards = use_fixed_shards,
+                .can_batch = false, // enabled after Init so Init error ordering stays exact
+                .result = &res,
+                .constrained = constrained,
+                .opts = opts,
+            };
             const workers = try pa.alloc(Worker, threads);
+            defer pa.free(workers);
             sh.workers = workers;
             const npw: usize = if (S.has_live) (S.npreds + 63) / 64 else 0;
             for (workers) |*w| w.* = .{ .sh = &sh, .arena = .init(pa), .pbits = try pa.alloc(u64, npw) };
+            defer for (workers) |*w| {
+                w.arena.deinit();
+                w.out.deinit(pa);
+                w.offsets.deinit(pa);
+                w.out_states.deinit(pa);
+                w.fails.deinit(pa);
+                w.out_fps.deinit(pa);
+                w.out_keys.deinit(pa);
+                w.sorted.deinit(pa);
+                if (w.pbits.len > 0) pa.free(w.pbits);
+            };
 
             {
                 const w = &workers[0];
@@ -3769,6 +4083,7 @@ pub fn Search(comptime S: type) type {
                 w.ctx = &c;
                 S.init(&c, w) catch |e| {
                     if (e != error.EvalFailed) return e;
+                    if (use_dense) w.flushDenseBatch() catch |fe| if (fe != error.EvalFailed) return fe;
                     // an invariant of an initial state could not be evaluated: among the fails
                     if (settle(workers, &res).key != Key.none) {
                         if (res.outcome == .invariant) {
@@ -3781,19 +4096,42 @@ pub fn Search(comptime S: type) type {
                         return res;
                     }
                     res.outcome = .eval_error;
-                    res.err_msg = c.err_msg;
+                    res.err_msg = try pa.dupe(u8, c.err_msg);
                     res.err_line = c.err_line;
                     return res;
+                };
+                if (use_dense) w.flushDenseBatch() catch |e| {
+                    if (e != error.EvalFailed) return e;
                 };
                 _ = settle(workers, &res);
                 res.generated += w.generated;
                 w.generated = 0;
             }
-            if (threads > 1 and !opts.fast) try visited.keyed();
+            if (!use_dense and will_keyed) try visited.keyed();
+            sh.can_batch = !use_dense and opts.fast and !S.has_graph and S.nacts == 0;
 
             var frontier: std.ArrayList([]const u8) = .empty;
+            defer frontier.deinit(pa);
             var prev: std.ArrayList(std.ArrayList(u8)) = .empty;
+            defer {
+                for (prev.items) |*b| b.deinit(pa);
+                prev.deinit(pa);
+            }
+            var prev_states: []std.ArrayList(S.State) = if (use_fixed_shards) try pa.alloc(std.ArrayList(S.State), threads) else &.{};
+            if (use_fixed_shards) for (prev_states) |*ps| {
+                ps.* = .empty;
+            };
+            defer if (use_fixed_shards) {
+                for (prev_states) |*ps| ps.deinit(pa);
+                pa.free(prev_states);
+            };
+            sh.fixed_shards = if (use_fixed_shards) try pa.alloc([]const S.State, threads) else &.{};
+            defer if (use_fixed_shards) pa.free(sh.fixed_shards);
+            sh.fixed_ends = if (use_fixed_shards) try pa.alloc(usize, threads) else &.{};
+            defer if (use_fixed_shards) pa.free(sh.fixed_ends);
+
             sh.lists = try pa.alloc([]const KeyedState, threads);
+            defer pa.free(sh.lists);
             defer sh.next.deinit(pa);
             for (workers, 0..) |*w, i| w.part = i;
             sh.threads = threads;
@@ -3810,40 +4148,56 @@ pub fn Search(comptime S: type) type {
             var next_live_check: usize = 20000;
             var last_frontier: usize = 0;
             while (true) {
-                for (prev.items) |*b| b.deinit(pa);
-                prev.clearRetainingCapacity();
-                if (sh.keyed) {
-                    // a keyed level: the workers merged its states in the
-                    // order one worker finds them
-                    std.mem.swap(std.ArrayList([]const u8), &frontier, &sh.next);
-                    frontier.shrinkRetainingCapacity(sh.next_len.load(.monotonic));
-                } else {
-                    frontier.clearRetainingCapacity();
+                var level_count: usize = 0;
+                if (use_fixed_shards) {
                     var total_n: usize = 0;
-                    for (workers) |*w| total_n += w.offsets.items.len;
-                    try frontier.ensureTotalCapacity(pa, total_n);
-                    for (workers) |*w| {
-                        for (w.offsets.items, 0..) |off, i| {
-                            const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
-                            frontier.appendAssumeCapacity(w.out.items[off..end]);
+                    for (workers, 0..) |*w, i| {
+                        prev_states[i].deinit(pa);
+                        prev_states[i] = w.out_states;
+                        w.out_states = .empty;
+                        sh.fixed_shards[i] = prev_states[i].items;
+                        total_n += prev_states[i].items.len;
+                        sh.fixed_ends[i] = total_n;
+                    }
+                    sh.fixed_total = total_n;
+                    level_count = total_n;
+                } else {
+                    for (prev.items) |*b| b.deinit(pa);
+                    prev.clearRetainingCapacity();
+                    if (sh.keyed) {
+                        // a keyed level: the workers merged its states in the
+                        // order one worker finds them
+                        std.mem.swap(std.ArrayList([]const u8), &frontier, &sh.next);
+                        frontier.shrinkRetainingCapacity(sh.next_len.load(.monotonic));
+                    } else {
+                        frontier.clearRetainingCapacity();
+                        var total_n: usize = 0;
+                        for (workers) |*w| total_n += w.offsets.items.len;
+                        try frontier.ensureTotalCapacity(pa, total_n);
+                        for (workers) |*w| {
+                            for (w.offsets.items, 0..) |off, i| {
+                                const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
+                                frontier.appendAssumeCapacity(w.out.items[off..end]);
+                            }
                         }
                     }
+                    for (workers) |*w| {
+                        try prev.append(pa, w.out);
+                        w.out = .empty;
+                        w.offsets.clearRetainingCapacity();
+                        w.out_fps.clearRetainingCapacity();
+                        w.out_keys.clearRetainingCapacity();
+                        w.sorted.clearRetainingCapacity();
+                    }
+                    level_count = frontier.items.len;
                 }
-                for (workers) |*w| {
-                    try prev.append(pa, w.out);
-                    w.out = .empty;
-                    w.offsets.clearRetainingCapacity();
-                    w.out_fps.clearRetainingCapacity();
-                    w.out_keys.clearRetainingCapacity();
-                    w.sorted.clearRetainingCapacity();
-                }
-                res.distinct += frontier.items.len;
-                if (frontier.items.len > 0) res.depth += 1;
-                if (res.outcome != .ok or frontier.items.len == 0) {
-                    res.queue_left = frontier.items.len;
+                res.distinct += level_count;
+                if (level_count > 0) res.depth += 1;
+                if (res.outcome != .ok or level_count == 0) {
+                    res.queue_left = level_count;
                     break;
                 }
-                if (opts.progress) progress(opts, &last_progress, &res, frontier.items.len);
+                if (opts.progress) progress(opts, &last_progress, &res, level_count);
                 const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
                     .maxdepth
                 else if (opts.max_states != null and res.distinct >= opts.max_states.?)
@@ -3855,29 +4209,34 @@ pub fn Search(comptime S: type) type {
                 if (stop_at != .none) {
                     res.outcome = .bound;
                     res.bound = stop_at;
-                    res.queue_left = frontier.items.len;
+                    res.queue_left = level_count;
                     break;
                 }
-                const est: usize = if (last_frontier > 0)
-                    @min(frontier.items.len *| 4, @max(frontier.items.len, (frontier.items.len *| frontier.items.len) / last_frontier))
-                else
-                    frontier.items.len *| 2;
-                try visited.reserve(est);
-                last_frontier = frontier.items.len;
+                if (!use_dense) {
+                    const est: usize = if (last_frontier > 0)
+                        @min(level_count *| 4, @max(level_count, (level_count *| level_count) / last_frontier))
+                    else
+                        level_count *| 2;
+                    try visited.reserve(est);
+                }
+                last_frontier = level_count;
                 sh.frontier = frontier.items;
                 sh.cursor.store(0, .monotonic);
                 sh.fail_key.store(Key.none, .monotonic);
                 sh.next_len.store(0, .monotonic);
-                sh.keyed = threads > 1 and !opts.fast;
+                sh.keyed = will_keyed;
                 if (sh.keyed) {
                     pa.free(sh.level_fps);
                     pa.free(sh.gen_at);
-                    sh.level_fps = try pa.alloc(u64, frontier.items.len);
-                    sh.gen_at = try pa.alloc(u32, frontier.items.len);
+                    sh.level_fps = try pa.alloc(u64, level_count);
+                    sh.gen_at = try pa.alloc(u32, level_count);
                     @memset(sh.level_fps, 0);
                     @memset(sh.gen_at, 0);
                 }
-                for (workers) |*w| w.expanded = 0;
+                for (workers) |*w| {
+                    w.expanded = 0;
+                    w.arena_states = 0;
+                }
                 if (threads == 1) {
                     workers[0].run();
                 } else {
@@ -3886,7 +4245,10 @@ pub fn Search(comptime S: type) type {
                     sh.level_barrier.wait(opts.io, threads);
                 }
                 const won = settle(workers, &res);
-                for (workers) |*w| if (w.err) |e| if (res.outcome == .ok) return e;
+                for (workers) |*w| if (w.err) |e| {
+                    if (e == error.DenseOverflow) return error.DenseOverflow;
+                    if (res.outcome == .ok) return e;
+                };
                 if (sh.keyed and won.key != Key.none) {
                     // what one worker would have done up to the error: the
                     // states before it, and the one it is in up to `cut`
@@ -3908,7 +4270,7 @@ pub fn Search(comptime S: type) type {
                     res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
                     var done: u64 = 0;
                     for (workers) |*w| done += w.expanded;
-                    res.queue_left = frontier.items.len - done;
+                    res.queue_left = level_count - done;
                     for (workers) |*w| {
                         res.distinct += w.nStored();
                         res.queue_left += w.nStored();
@@ -3935,6 +4297,7 @@ pub fn Search(comptime S: type) type {
                     }
                 }
             }
+            if (use_dense) return res;
             if (res.bad_out and res.outcome == .invariant) {
                 // outside the model: not stored; the trace is the parent's, then this state
                 if (res.bad_parent == 0) {
