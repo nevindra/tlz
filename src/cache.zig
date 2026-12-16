@@ -101,6 +101,10 @@ pub const RunOpts = struct {
     json: bool,
     progress: bool,
     fast: bool = false,
+    simulate: bool = false,
+    sim_num: u64 = 1000,
+    sim_depth: u64 = 100,
+    sim_seed: u64 = 1,
     max_states: ?u64,
     max_depth: ?u64,
     deadline_ns: ?i96,
@@ -113,6 +117,13 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
     if (o.json) try argv.append(a, "-json");
     if (o.progress) try argv.append(a, "-progress");
     if (o.fast) try argv.append(a, "-fast");
+    if (o.simulate) {
+        try argv.appendSlice(a, &.{
+            "-simulate", try std.fmt.allocPrint(a, "{d}", .{o.sim_num}),
+            "-depth",    try std.fmt.allocPrint(a, "{d}", .{o.sim_depth}),
+            "-seed",     try std.fmt.allocPrint(a, "{d}", .{o.sim_seed}),
+        });
+    }
     if (o.max_states) |n| try argv.appendSlice(a, &.{ "-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
     if (o.max_depth) |n| try argv.appendSlice(a, &.{ "-maxdepth", try std.fmt.allocPrint(a, "{d}", .{n}) });
     if (o.deadline_ns) |d| {

@@ -416,6 +416,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     if (em == null) {
         if (o.mode == .compiled) return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ epr.spath, why });
         note(o, "path=interp (not compiled: {s})", .{why[0..@min(why.len, 120)]});
+        if (o.simulate) return runSim(a, io, o, epr);
         return runInterp(a, io, o, epr, null, null, null, null);
     }
     const e = em.?;
@@ -435,10 +436,11 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         if (!cache.haveZig(io)) {
             if (o.mode == .compiled) return rep.fail("semantic", 150, "zig was not found in PATH; cannot build the compiled checker", .{});
             std.debug.print("tlz: zig not found in PATH: using the interpreter only\n", .{});
+            if (o.simulate) return runSim(a, io, o, epr);
             return runInterp(a, io, o, epr, null, null, null, null);
         }
         var build_s: f64 = 0;
-        if (o.mode == .auto) {
+        if (o.mode == .auto and !o.simulate) {
             var arena2 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena2.deinit();
             const a2 = arena2.allocator();
@@ -468,6 +470,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             const pc3 = try prep.prepare(a3, io, o.toPrep(), rep, ipr);
             if (pc3 != 0) return pc3;
             defer ipr.deinit();
+            if (o.simulate) return runSim(a3, io, o, ipr);
             return runInterp(a3, io, o, ipr, null, null, null, null);
         }
         how = try std.fmt.allocPrint(a, "path={s}->compiled build={d:.2}s", .{ if (o.mode == .auto) "interp" else "compiled", build_s });
@@ -481,11 +484,20 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const cpath = try std.fmt.allocPrint(a, "{s}/consts.bin", .{wd});
     cwd.writeFile(io, .{ .sub_path = cpath, .data = e.blob }) catch return rep.fail("semantic", 255, "cannot write {s}", .{cpath});
     note(o, "{s}", .{how});
+    const sim_seed = o.seed orelse blk: {
+        var sb: [8]u8 = undefined;
+        io.random(&sb);
+        break :blk std.mem.readInt(u64, &sb, .little) >> 11;
+    };
     return cache.runBinary(a, io, .{
         .workers = o.workers,
         .json = o.json,
         .progress = o.progress,
         .fast = o.fast,
+        .simulate = o.simulate,
+        .sim_num = o.sim_num,
+        .sim_depth = o.sim_depth,
+        .sim_seed = sim_seed,
         .max_states = o.max_states,
         .max_depth = o.max_depth,
         .deadline_ns = o.deadline_ns,
@@ -885,6 +897,11 @@ fn realMain(init: std.process.Init) !u8 {
     }
 
     if (o.simulate) {
+        // Use compiled native simulation when explicitly requested (-compiled) or
+        // when the requested step budget is large enough to amortize compilation.
+        if (o.mode == .compiled or (o.mode == .auto and o.sim_num *| o.sim_depth >= 100_000)) {
+            return hybrid(init, &o);
+        }
         const pr = try a.create(Prep);
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;

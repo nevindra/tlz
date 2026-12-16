@@ -44,6 +44,283 @@ pub fn Fn(comptime K: type, comptime V: type) type {
     };
 }
 
+/// Dynamic tagged-union fallback for heterogeneous slots (e.g. Int | STRING,
+/// "none" | Rec, mixed tuple elements, recursive variants) so specs with
+/// heterogeneous fields still compile to native Zig instead of falling back to
+/// the interpreter.
+pub const Val = union(enum) {
+    boolean: bool,
+    int: i64,
+    str: Str,
+    set: []const Val,
+    seq: []const Val,
+    func: Fn(Val, Val),
+};
+
+fn findStrId(names: []const []const u8, s: []const u8) u32 {
+    for (names, 0..) |nm, i| if (std.mem.eql(u8, nm, s)) return @intCast(i);
+    return 0;
+}
+
+/// Normalizes a `Val` function: empty or `1..n` integer domain becomes `.seq`
+/// so sequences and `1..n` functions share one canonical `Val` representation.
+fn canonValFunc(f: Fn(Val, Val)) Val {
+    if (f.keys.len == 0) return .{ .seq = &.{} };
+    for (f.keys, 1..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i))) return .{ .func = f };
+    return .{ .seq = f.vals };
+}
+
+/// Builds a `Fn(K, V)` by sorting `(keys, vals)` in lockstep by `cmp(K, ...)`.
+pub fn makeFn(comptime K: type, comptime V: type, a: std.mem.Allocator, keys: []K, vals: []V) !Fn(K, V) {
+    _ = a;
+    var i: usize = 1;
+    while (i < keys.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and cmp(K, keys[j - 1], keys[j]) == .gt) : (j -= 1) {
+            std.mem.swap(K, &keys[j - 1], &keys[j]);
+            std.mem.swap(V, &vals[j - 1], &vals[j]);
+        }
+    }
+    return .{ .keys = keys, .vals = vals };
+}
+
+/// Boxes a statically typed compiled value into `Val`, using `sh` (from
+/// `compile.Compiler.shape`) to distinguish sequences (`Q`) from sets (`S`).
+pub fn toValS(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, names: []const []const u8, v: T) std.mem.Allocator.Error!Val {
+    if (T == Val) return v;
+    return switch (@typeInfo(T)) {
+        .bool => .{ .boolean = v },
+        .int => .{ .int = @intCast(v) },
+        .@"enum" => .{ .str = v },
+        .pointer => |p| blk: {
+            const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+            const out = try a.alloc(Val, v.len);
+            for (v, out) |e, *o| o.* = try toValS(p.child, esh, a, names, e);
+            break :blk if (sh[0] == 'Q') .{ .seq = out } else .{ .set = normalize(Val, out) };
+        },
+        .@"struct" => |s| blk: {
+            if (comptime isFn(T)) {
+                const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+                const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                const ks = try a.alloc(Val, v.keys.len);
+                const vs = try a.alloc(Val, v.vals.len);
+                for (v.keys, v.vals, ks, vs) |k, x, *ko, *vo| {
+                    ko.* = try toValS(KT, ksh, a, names, k);
+                    vo.* = try toValS(VT, vsh, a, names, x);
+                }
+                break :blk canonValFunc(try makeFn(Val, Val, a, ks, vs));
+            } else if (s.is_tuple) {
+                const out = try a.alloc(Val, s.field_names.len);
+                comptime var off: usize = 1;
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
+                    off += fsh.len;
+                    out[i] = try toValS(FT, fsh, a, names, @field(v, f));
+                }
+                break :blk .{ .seq = out };
+            } else {
+                var n: usize = 0;
+                inline for (s.field_names, 0..) |f, i| {
+                    if (comptime std.mem.eql(u8, f, "$has")) continue;
+                    if (present(T, v, i)) n += 1;
+                }
+                const ks = try a.alloc(Val, n);
+                const vs = try a.alloc(Val, n);
+                var idx: usize = 0;
+                comptime var off: usize = 1;
+                inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                    if (comptime std.mem.eql(u8, f, "$has")) continue;
+                    const fsh = comptime sh[off..][0..shapeEnd(sh[off..])];
+                    off += fsh.len;
+                    if (present(T, v, i)) {
+                        ks[idx] = .{ .str = @fromBackingInt(@intCast(findStrId(names, f))) };
+                        vs[idx] = try toValS(FT, fsh, a, names, @field(v, f));
+                        idx += 1;
+                    }
+                }
+                break :blk canonValFunc(try makeFn(Val, Val, a, ks, vs));
+            }
+        },
+        else => @compileError("cannot box " ++ @typeName(T)),
+    };
+}
+
+pub fn boxSlice(comptime T: type, comptime esh: []const u8, comptime is_seq: bool, a: std.mem.Allocator, names: []const []const u8, xs: []const T) ![]const Val {
+    if (T == Val) return xs;
+    const out = try a.alloc(Val, xs.len);
+    for (xs, out) |e, *o| o.* = try toValS(T, esh, a, names, e);
+    return if (is_seq) out else normalize(Val, out);
+}
+
+pub fn boxFn(comptime K: type, comptime ksh: []const u8, comptime V: type, comptime vsh: []const u8, a: std.mem.Allocator, names: []const []const u8, f: Fn(K, V)) !Fn(Val, Val) {
+    if (K == Val and V == Val) return f;
+    const ks = try a.alloc(Val, f.keys.len);
+    const vs = try a.alloc(Val, f.vals.len);
+    for (f.keys, f.vals, ks, vs) |k, v, *ko, *vo| {
+        ko.* = try toValS(K, ksh, a, names, k);
+        vo.* = try toValS(V, vsh, a, names, v);
+    }
+    return makeFn(Val, Val, a, ks, vs);
+}
+
+pub inline fn asBool(c: *Ctx, line: u32, v: Val) error{EvalFailed}!bool {
+    return if (v == .boolean) v.boolean else c.fail(line, "expected a Boolean");
+}
+
+pub inline fn asInt(c: *Ctx, line: u32, v: Val) error{EvalFailed}!i64 {
+    return if (v == .int) v.int else c.fail(line, "expected an integer");
+}
+
+pub inline fn asSet(c: *Ctx, line: u32, v: Val) error{EvalFailed}![]const Val {
+    return if (v == .set) v.set else c.fail(line, "expected a set");
+}
+
+pub inline fn asSeq(c: *Ctx, line: u32, v: Val) error{EvalFailed}![]const Val {
+    return switch (v) {
+        .seq => |xs| xs,
+        .func => |f| blk: {
+            for (f.keys, 1..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i))) break :blk c.fail(line, "expected a sequence");
+            break :blk f.vals;
+        },
+        else => c.fail(line, "expected a sequence"),
+    };
+}
+
+pub fn valField(c: *Ctx, line: u32, v: Val, id: u32) error{EvalFailed}!Val {
+    if (v != .func) return c.fail(line, "field access on a non-record");
+    return apply(Val, Val, v.func, .{ .str = @fromBackingInt(@intCast(id)) }) orelse c.fail(line, "record has no such field");
+}
+
+pub fn valApply(c: *Ctx, line: u32, f: Val, k: Val) error{EvalFailed}!Val {
+    return switch (f) {
+        .func => |fnv| apply(Val, Val, fnv, k) orelse c.fail(line, "argument outside the function's domain"),
+        .seq => |xs| blk: {
+            if (k != .int or k.int < 1 or k.int > @as(i64, @intCast(xs.len))) break :blk c.fail(line, "sequence index out of range");
+            break :blk xs[@intCast(k.int - 1)];
+        },
+        else => c.fail(line, "applied a non-function"),
+    };
+}
+
+pub fn valExcept(c: *Ctx, line: u32, f: Val, k: Val, nv: Val) !Val {
+    return switch (f) {
+        .func => |fnv| blk: {
+            const idx = indexOf(Val, fnv.keys, k) orelse break :blk f;
+            break :blk .{ .func = try fnSet(Val, Val, c.a, fnv, idx, nv) };
+        },
+        .seq => |xs| blk: {
+            if (k != .int or k.int < 1 or k.int > @as(i64, @intCast(xs.len))) break :blk f;
+            const out = try c.a.dupe(Val, xs);
+            out[@intCast(k.int - 1)] = nv;
+            break :blk .{ .seq = out };
+        },
+        else => c.fail(line, "EXCEPT on a non-function"),
+    };
+}
+
+pub fn valDomain(c: *Ctx, line: u32, f: Val) ![]const Val {
+    return switch (f) {
+        .func => |fnv| fnv.keys,
+        .seq => |xs| blk: {
+            const out = try c.a.alloc(Val, xs.len);
+            for (out, 1..) |*o, i| o.* = .{ .int = @intCast(i) };
+            break :blk out;
+        },
+        else => c.fail(line, "DOMAIN of a non-function"),
+    };
+}
+
+pub fn valMerge(c: *Ctx, line: u32, a: Val, b: Val) !Val {
+    const fa: Fn(Val, Val) = switch (a) {
+        .func => |f| f,
+        .seq => |xs| blk: {
+            const ks = try c.a.alloc(Val, xs.len);
+            for (ks, 1..) |*k, i| k.* = .{ .int = @intCast(i) };
+            break :blk .{ .keys = ks, .vals = xs };
+        },
+        else => return c.fail(line, "@@ on a non-function"),
+    };
+    const fb: Fn(Val, Val) = switch (b) {
+        .func => |f| f,
+        .seq => |xs| blk: {
+            const ks = try c.a.alloc(Val, xs.len);
+            for (ks, 1..) |*k, i| k.* = .{ .int = @intCast(i) };
+            break :blk .{ .keys = ks, .vals = xs };
+        },
+        else => return c.fail(line, "@@ on a non-function"),
+    };
+    return canonValFunc(try fnMerge(Val, Val, c.a, fa, fb));
+}
+
+pub fn valBigUnion(c: *Ctx, line: u32, v: Val) !Val {
+    const s = try asSet(c, line, v);
+    var n: usize = 0;
+    for (s) |x| n += (try asSet(c, line, x)).len;
+    const out = try c.a.alloc(Val, n);
+    n = 0;
+    for (s) |x| {
+        const xs = try asSet(c, line, x);
+        @memcpy(out[n..][0..xs.len], xs);
+        n += xs.len;
+    }
+    return .{ .set = normalize(Val, out) };
+}
+
+pub fn valPowerset(c: *Ctx, line: u32, v: Val) !Val {
+    const s = try asSet(c, line, v);
+    const ps = try powerset(Val, c.a, s);
+    const out = try c.a.alloc(Val, ps.len);
+    for (ps, out) |elem, *o| o.* = .{ .set = elem };
+    return .{ .set = normalize(Val, out) };
+}
+
+pub fn valCup(c: *Ctx, line: u32, a: Val, b: Val) !Val {
+    return .{ .set = try cup(Val, c.a, try asSet(c, line, a), try asSet(c, line, b)) };
+}
+
+pub fn valCap(c: *Ctx, line: u32, a: Val, b: Val) !Val {
+    return .{ .set = try cap(Val, c.a, try asSet(c, line, a), try asSet(c, line, b)) };
+}
+
+pub fn valMinus(c: *Ctx, line: u32, a: Val, b: Val) !Val {
+    return .{ .set = try minus(Val, c.a, try asSet(c, line, a), try asSet(c, line, b)) };
+}
+
+pub fn valCard(c: *Ctx, line: u32, v: Val) error{EvalFailed}!i64 {
+    return @intCast((try asSet(c, line, v)).len);
+}
+
+pub fn valLen(c: *Ctx, line: u32, v: Val) error{EvalFailed}!i64 {
+    return @intCast((try asSeq(c, line, v)).len);
+}
+
+pub fn valHead(c: *Ctx, line: u32, v: Val) error{EvalFailed}!Val {
+    const q = try asSeq(c, line, v);
+    if (q.len == 0) return c.fail(line, "Head of <<>>");
+    return q[0];
+}
+
+pub fn valTail(c: *Ctx, line: u32, v: Val) error{EvalFailed}!Val {
+    const q = try asSeq(c, line, v);
+    if (q.len == 0) return c.fail(line, "Tail of <<>>");
+    return .{ .seq = q[1..] };
+}
+
+pub fn valAppend(c: *Ctx, line: u32, v: Val, x: Val) !Val {
+    return .{ .seq = try append(Val, c.a, try asSeq(c, line, v), x) };
+}
+
+pub fn valSubseq(c: *Ctx, line: u32, v: Val, lo: i64, hi: i64) error{EvalFailed}!Val {
+    const q = try asSeq(c, line, v);
+    return .{ .seq = subSeq(Val, q, lo, hi) orelse return c.fail(line, "SubSeq out of range") };
+}
+
+pub fn valConcat(c: *Ctx, line: u32, a: Val, b: Val) !Val {
+    return .{ .seq = try std.mem.concat(c.a, Val, &.{ try asSeq(c, line, a), try asSeq(c, line, b) }) };
+}
+
 /// Marks a generated local as used (Zig rejects unused locals).
 pub inline fn touch(_: anytype) void {}
 
@@ -89,6 +366,19 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
             }
             return .eq;
         },
+        .@"union" => {
+            const ta = @backingInt(std.meta.activeTag(a));
+            const tb = @backingInt(std.meta.activeTag(b));
+            if (ta != tb) return std.math.order(ta, tb);
+            return switch (a) {
+                .boolean => |x| cmp(bool, x, b.boolean),
+                .int => |x| cmp(i64, x, b.int),
+                .str => |x| cmp(Str, x, b.str),
+                .set => |x| cmp([]const Val, x, b.set),
+                .seq => |x| cmp([]const Val, x, b.seq),
+                .func => |x| cmp(Fn(Val, Val), x, b.func),
+            };
+        },
         else => @compileError("no order on " ++ @typeName(T)),
     }
 }
@@ -113,6 +403,17 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
             }
             return true;
         },
+        .@"union" => {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                .boolean => |x| x == b.boolean,
+                .int => |x| x == b.int,
+                .str => |x| x == b.str,
+                .set => |x| eql([]const Val, x, b.set),
+                .seq => |x| eql([]const Val, x, b.seq),
+                .func => |x| eql(Fn(Val, Val), x, b.func),
+            };
+        },
         else => @compileError("no equality on " ++ @typeName(T)),
     }
 }
@@ -133,6 +434,7 @@ pub fn zero(comptime T: type) T {
             inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = zero(FT);
             return v;
         },
+        .@"union" => return .{ .int = 0 },
         else => @compileError("no zero of " ++ @typeName(T)),
     }
 }
@@ -184,6 +486,17 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
             }
             return x;
         },
+        .@"union" => {
+            const x = mix(h, @as(u64, @backingInt(std.meta.activeTag(v))) + 0x51);
+            return switch (v) {
+                .boolean => |b| hash(bool, x, b),
+                .int => |n| hash(i64, x, n),
+                .str => |s| hash(Str, x, s),
+                .set => |xs| hash([]const Val, x, xs),
+                .seq => |xs| hash([]const Val, x, xs),
+                .func => |f| hash(Fn(Val, Val), x, f),
+            };
+        },
         else => @compileError("no hash on " ++ @typeName(T)),
     }
 }
@@ -200,25 +513,6 @@ fn FnShapes(comptime K: type) type {
         var len: u32 = 1; // 0 = not interned
         var lock: std.atomic.Value(bool) = .init(false);
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-
-        fn copyVal(comptime T: type, a: std.mem.Allocator, v: T) !T {
-            switch (@typeInfo(T)) {
-                .bool, .int, .@"enum" => return v,
-                .pointer => |p| {
-                    const out = try a.alloc(p.child, v.len);
-                    for (out, v) |*d, e| d.* = try copyVal(p.child, a, e);
-                    return out;
-                },
-                .@"struct" => |s| {
-                    var res: T = undefined;
-                    inline for (s.field_names, s.field_types) |f, FT| {
-                        @field(res, f) = try copyVal(FT, a, @field(v, f));
-                    }
-                    return res;
-                },
-                else => @compileError("cannot copy " ++ @typeName(T)),
-            }
-        }
 
         fn find(ks: []const K, kh: u64) struct { id: u32, slot: usize } {
             var i: usize = @intCast(kh & (2 * shape_cap - 1));
@@ -330,6 +624,14 @@ fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
             inline for (s.field_names, s.field_types) |f, FT| n += encodedLenImpl(FT, @field(v, f), compact);
             return n;
         },
+        .@"union" => return 1 + switch (v) {
+            .boolean => |b| encodedLenImpl(bool, b, compact),
+            .int => |x| encodedLenImpl(i64, x, compact),
+            .str => |s| encodedLenImpl(Str, s, compact),
+            .set => |xs| encodedLenImpl([]const Val, xs, compact),
+            .seq => |xs| encodedLenImpl([]const Val, xs, compact),
+            .func => |f| encodedLenImpl(Fn(Val, Val), f, compact),
+        },
         else => @compileError("cannot encode " ++ @typeName(T)),
     }
 }
@@ -371,6 +673,17 @@ fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: 
             }
             inline for (s.field_names, s.field_types) |f, FT| writeImpl(FT, out, @field(v, f), compact);
         },
+        .@"union" => {
+            out.appendAssumeCapacity(@backingInt(std.meta.activeTag(v)));
+            switch (v) {
+                .boolean => |b| writeImpl(bool, out, b, compact),
+                .int => |x| writeImpl(i64, out, x, compact),
+                .str => |s| writeImpl(Str, out, s, compact),
+                .set => |xs| writeImpl([]const Val, out, xs, compact),
+                .seq => |xs| writeImpl([]const Val, out, xs, compact),
+                .func => |f| writeImpl(Fn(Val, Val), out, f, compact),
+            }
+        },
         else => @compileError("cannot encode " ++ @typeName(T)),
     }
 }
@@ -399,7 +712,7 @@ pub const Reader = struct {
         return r.readImpl(T, a, true);
     }
 
-    fn readImpl(r: *Reader, comptime T: type, a: std.mem.Allocator, comptime compact: bool) !T {
+    fn readImpl(r: *Reader, comptime T: type, a: std.mem.Allocator, comptime compact: bool) std.mem.Allocator.Error!T {
         switch (@typeInfo(T)) {
             .bool => {
                 r.i += 1;
@@ -438,6 +751,18 @@ pub const Reader = struct {
                 var v: T = undefined;
                 inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = try r.readImpl(FT, a, compact);
                 return v;
+            },
+            .@"union" => {
+                const tag: std.meta.Tag(Val) = @fromBackingInt(@intCast(r.b[r.i]));
+                r.i += 1;
+                return switch (tag) {
+                    .boolean => .{ .boolean = try r.readImpl(bool, a, compact) },
+                    .int => .{ .int = try r.readImpl(i64, a, compact) },
+                    .str => .{ .str = try r.readImpl(Str, a, compact) },
+                    .set => .{ .set = try r.readImpl([]const Val, a, compact) },
+                    .seq => .{ .seq = try r.readImpl([]const Val, a, compact) },
+                    .func => .{ .func = try r.readImpl(Fn(Val, Val), a, compact) },
+                };
             },
             else => @compileError("cannot decode " ++ @typeName(T)),
         }
@@ -780,7 +1105,7 @@ fn strKeys(keys: []const Str) bool {
     } else true;
 }
 
-pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
+pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (@typeInfo(T)) {
         .bool => try w.writeAll(if (v) "TRUE" else "FALSE"),
         .int => try w.print("{d}", .{v}),
@@ -856,6 +1181,52 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                 try w.writeAll("]");
             }
         },
+        .@"union" => switch (v) {
+            .boolean => |b| try print(bool, b, names, w),
+            .int => |x| try print(i64, x, names, w),
+            .str => |s| try print(Str, s, names, w),
+            .set => |xs| {
+                try w.writeAll("{");
+                for (xs, 0..) |e, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try print(Val, e, names, w);
+                }
+                try w.writeAll("}");
+            },
+            .seq => |xs| {
+                try w.writeAll("<<");
+                for (xs, 0..) |e, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try print(Val, e, names, w);
+                }
+                try w.writeAll(">>");
+            },
+            .func => |f| {
+                if (f.keys.len == 0) return w.writeAll("<<>>");
+                var all_str = true;
+                for (f.keys) |k| if (k != .str or isModel(k.str)) {
+                    all_str = false;
+                    break;
+                };
+                if (all_str) {
+                    try w.writeAll("[");
+                    for (f.keys, f.vals, 0..) |k, x, i| {
+                        if (i > 0) try w.writeAll(", ");
+                        try w.print("{s} |-> ", .{names[strId(k.str)]});
+                        try print(Val, x, names, w);
+                    }
+                    return w.writeAll("]");
+                }
+                try w.writeAll("(");
+                for (f.keys, f.vals, 0..) |k, x, i| {
+                    if (i > 0) try w.writeAll(" @@ ");
+                    try print(Val, k, names, w);
+                    try w.writeAll(" :> ");
+                    try print(Val, x, names, w);
+                }
+                try w.writeAll(")");
+            },
+        },
         else => @compileError("cannot print " ++ @typeName(T)),
     }
 }
@@ -884,7 +1255,7 @@ fn shapeEnd(comptime sh: []const u8) usize {
 /// A value of type T can hold a model value (an id a permutation may move).
 fn hasIds(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        .@"enum" => true,
+        .@"enum", .@"union" => true,
         .pointer => |p| hasIds(p.child),
         .@"struct" => |s| inline for (s.field_types) |FT| {
             if (hasIds(FT)) break true;
@@ -896,7 +1267,7 @@ fn hasIds(comptime T: type) bool {
 /// v with every model value m replaced by p[m] (m past the end: itself), as
 /// symmetry.zig's permute. `sh` is T's shape, which tells the sets (sorted
 /// again) from the sequences.
-pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, v: T, p: []const u32) !T {
+pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, v: T, p: []const u32) std.mem.Allocator.Error!T {
     if (comptime !hasIds(T)) return v;
     switch (@typeInfo(T)) {
         .@"enum" => {
@@ -943,6 +1314,29 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
             }
             return out;
         },
+        .@"union" => return switch (v) {
+            .boolean, .int => v,
+            .str => |s| .{ .str = try permute(Str, "p", a, s, p) },
+            .set => |xs| blk: {
+                const out = try a.alloc(Val, xs.len);
+                for (xs, out) |x, *o| o.* = try permute(Val, "v", a, x, p);
+                break :blk .{ .set = normalize(Val, out) };
+            },
+            .seq => |xs| blk: {
+                const out = try a.alloc(Val, xs.len);
+                for (xs, out) |x, *o| o.* = try permute(Val, "v", a, x, p);
+                break :blk .{ .seq = out };
+            },
+            .func => |f| blk: {
+                const ks = try a.alloc(Val, f.keys.len);
+                const vs = try a.alloc(Val, f.vals.len);
+                for (f.keys, f.vals, ks, vs) |k, x, *ko, *vo| {
+                    ko.* = try permute(Val, "v", a, k, p);
+                    vo.* = try permute(Val, "v", a, x, p);
+                }
+                break :blk .{ .func = try makeFn(Val, Val, a, ks, vs) };
+            },
+        },
         else => return v,
     }
 }
@@ -980,7 +1374,7 @@ fn canonical(comptime S: type, a: std.mem.Allocator, st: S.State) !S.State {
 
 /// print, knowing from the type's shape which slices are sequences (<<...>>)
 /// and which are sets ({...}).
-pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
+pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (@typeInfo(T)) {
         .pointer => |p| {
             const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -1061,7 +1455,7 @@ pub fn printVar(comptime S: type, comptime i: usize, comptime FT: type, v: FT, w
 /// A value as JSON, as the interpreter writes it (and `tlz conform` reads it):
 /// sets and sequences are arrays, records and functions objects, strings and
 /// model values JSON strings. A function's non-scalar keys are written as TLA+ text.
-pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) !void {
+pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
     switch (@typeInfo(T)) {
         .bool => try w.writeAll(if (v) "true" else "false"),
         .int => try w.print("{d}", .{v}),
@@ -1132,6 +1526,52 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                 }
                 try w.writeByte('}');
             }
+        },
+        .@"union" => switch (v) {
+            .boolean => |b| try printJson(bool, b, names, w),
+            .int => |x| try printJson(i64, x, names, w),
+            .str => |s| try printJson(Str, s, names, w),
+            .set, .seq => |xs| {
+                try w.writeByte('[');
+                for (xs, 0..) |e, i| {
+                    if (i > 0) try w.writeByte(',');
+                    try printJson(Val, e, names, w);
+                }
+                try w.writeByte(']');
+            },
+            .func => |f| {
+                if (f.keys.len == 0) return w.writeAll("[]");
+                var seq = true;
+                for (f.keys, 1..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i))) {
+                    seq = false;
+                    break;
+                };
+                if (seq) {
+                    try w.writeByte('[');
+                    for (f.vals, 0..) |x, i| {
+                        if (i > 0) try w.writeByte(',');
+                        try printJson(Val, x, names, w);
+                    }
+                    return w.writeByte(']');
+                }
+                try w.writeByte('{');
+                for (f.keys, f.vals, 0..) |k, x, i| {
+                    if (i > 0) try w.writeByte(',');
+                    switch (k) {
+                        .int => |n| try w.print("\"{d}\"", .{n}),
+                        .str => |s| try jsonStr(w, names[strId(s)]),
+                        else => {
+                            var aw: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+                            defer aw.deinit();
+                            try print(Val, k, names, &aw.writer);
+                            try jsonStr(w, aw.written());
+                        },
+                    }
+                    try w.writeByte(':');
+                    try printJson(Val, x, names, w);
+                }
+                try w.writeByte('}');
+            },
         },
         else => @compileError("cannot print " ++ @typeName(T)),
     }
@@ -2539,6 +2979,361 @@ pub fn Search(comptime S: type) type {
     };
 }
 
+/// Deep-copies any compiled value into allocator `a` (zero-cost no-op for fixed states).
+pub fn copyVal(comptime T: type, a: std.mem.Allocator, v: T) std.mem.Allocator.Error!T {
+    if (comptime isFixedState(T)) return v;
+    switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => return v,
+        .array => |arr| {
+            var res: T = undefined;
+            for (&res, v) |*d, e| d.* = try copyVal(arr.child, a, e);
+            return res;
+        },
+        .pointer => |p| {
+            const out = try a.alloc(p.child, v.len);
+            for (out, v) |*d, e| d.* = try copyVal(p.child, a, e);
+            return out;
+        },
+        .@"struct" => |s| {
+            var res: T = undefined;
+            inline for (s.field_names, s.field_types) |f, FT| {
+                @field(res, f) = try copyVal(FT, a, @field(v, f));
+            }
+            return res;
+        },
+        .@"union" => return switch (v) {
+            .boolean, .int, .str => v,
+            .set => |xs| .{ .set = try copyVal([]const Val, a, xs) },
+            .seq => |xs| .{ .seq = try copyVal([]const Val, a, xs) },
+            .func => |f| .{ .func = try copyVal(Fn(Val, Val), a, f) },
+        },
+        else => @compileError("cannot copy " ++ @typeName(T)),
+    }
+}
+
+pub const SimOpts = struct {
+    num: u64 = 1000,
+    depth: u64 = 100,
+    seed: u64 = 1,
+    threads: usize = 1,
+    io: std.Io,
+    deadline_ns: ?i96 = null,
+};
+
+pub const SimOutcome = enum { ok, invariant, deadlock, eval_error, timeout };
+
+pub fn SimResult(comptime S: type) type {
+    return struct {
+        outcome: SimOutcome = .ok,
+        name: []const u8 = "",
+        err_msg: []const u8 = "",
+        err_line: u32 = 0,
+        generated: u64 = 0,
+        depth: u64 = 0,
+        traces: u64 = 0,
+        seed: u64 = 0,
+        trace: ?[]const S.State = null,
+        labels: ?[]const u32 = null,
+    };
+}
+
+/// Multi-worker native compiled random simulation (`-simulate`).
+pub fn Simulate(comptime S: type) type {
+    return struct {
+        const pa = std.heap.smp_allocator;
+
+        const Collect = struct {
+            a: std.mem.Allocator,
+            states: std.ArrayList(S.State) = .empty,
+            labels: std.ArrayList(u32) = .empty,
+
+            pub fn emit(col: *Collect, st: S.State, comptime _: comptime_int, comptime label: u32) !void {
+                try col.states.append(col.a, st);
+                try col.labels.append(col.a, label);
+            }
+        };
+
+        const SimWorker = struct {
+            opts: SimOpts,
+            starts: []const S.State,
+            constrained: bool,
+            quota: u64,
+            seed: u64,
+            stop: *std.atomic.Value(bool),
+            res: SimResult(S) = .{},
+            arena: std.heap.ArenaAllocator = undefined,
+            err: ?anyerror = null,
+
+            fn run(w: *SimWorker) void {
+                w.exec() catch |e| {
+                    w.err = e;
+                    w.stop.store(true, .release);
+                };
+            }
+
+            fn saveTrace(w: *SimWorker, keep: std.mem.Allocator, trace: []const S.State, labels: []const u32) !void {
+                const tr = try keep.alloc(S.State, trace.len);
+                for (tr, trace) |*d, s| d.* = try copyVal(S.State, keep, s);
+                w.res.trace = tr;
+                w.res.labels = try keep.dupe(u32, labels);
+                w.res.depth = @max(w.res.depth, trace.len);
+            }
+
+            fn exec(w: *SimWorker) !void {
+                const keep = w.arena.allocator();
+                var step_arena = std.heap.ArenaAllocator.init(pa);
+                defer step_arena.deinit();
+                var trace_arena = std.heap.ArenaAllocator.init(pa);
+                defer trace_arena.deinit();
+                var prng = std.Random.DefaultPrng.init(w.seed);
+                const rnd = prng.random();
+                var trace: std.ArrayList(S.State) = .empty;
+                var labels: std.ArrayList(u32) = .empty;
+
+                while (w.res.traces < w.quota) {
+                    if (w.stop.load(.acquire)) return;
+                    if (w.opts.deadline_ns) |dl| if (nowNs(w.opts.io) >= dl) {
+                        w.res.outcome = .timeout;
+                        w.stop.store(true, .release);
+                        return;
+                    };
+                    _ = trace_arena.reset(.retain_capacity);
+                    const ta = trace_arena.allocator();
+                    trace = .empty;
+                    labels = .empty;
+                    const first = w.starts[rnd.uintLessThan(usize, w.starts.len)];
+                    try trace.append(ta, try copyVal(S.State, ta, first));
+                    try labels.append(ta, 0);
+                    w.res.traces += 1;
+
+                    var d: u64 = 0;
+                    while (d < w.opts.depth) : (d += 1) {
+                        if (d & 255 == 255) {
+                            if (w.stop.load(.acquire)) {
+                                w.res.depth = @max(w.res.depth, trace.items.len);
+                                return;
+                            }
+                            if (w.opts.deadline_ns) |dl| if (nowNs(w.opts.io) >= dl) {
+                                w.res.outcome = .timeout;
+                                w.res.depth = @max(w.res.depth, trace.items.len);
+                                w.stop.store(true, .release);
+                                return;
+                            };
+                        }
+                        _ = step_arena.reset(.retain_capacity);
+                        const sa = step_arena.allocator();
+                        const cur = &trace.items[trace.items.len - 1];
+                        var col = Collect{ .a = sa };
+                        var c = Ctx{ .a = sa };
+                        S.next(&c, cur, &col) catch |e| {
+                            if (e != error.EvalFailed) return e;
+                            w.res.outcome = .eval_error;
+                            w.res.err_msg = try keep.dupe(u8, c.err_msg);
+                            w.res.err_line = c.err_line;
+                            try w.saveTrace(keep, trace.items, labels.items);
+                            w.stop.store(true, .release);
+                            return;
+                        };
+                        if (col.states.items.len == 0) {
+                            if (S.check_deadlock) {
+                                w.res.outcome = .deadlock;
+                                try w.saveTrace(keep, trace.items, labels.items);
+                                w.stop.store(true, .release);
+                                return;
+                            }
+                            break;
+                        }
+                        var pick_idx: usize = 0;
+                        if (!w.constrained) {
+                            pick_idx = rnd.uintLessThan(usize, col.states.items.len);
+                        } else {
+                            var choices: std.ArrayList(usize) = .empty;
+                            for (col.states.items, 0..) |*st, k| {
+                                const inside = blk: {
+                                    const aok = S.actionOk(&c, cur, st) catch |e| {
+                                        if (e != error.EvalFailed) return e;
+                                        w.res.outcome = .eval_error;
+                                        w.res.err_msg = try keep.dupe(u8, c.err_msg);
+                                        w.res.err_line = c.err_line;
+                                        try w.saveTrace(keep, trace.items, labels.items);
+                                        w.stop.store(true, .release);
+                                        return;
+                                    };
+                                    if (!aok) break :blk false;
+                                    break :blk S.constraintOk(&c, st) catch |e| {
+                                        if (e != error.EvalFailed) return e;
+                                        w.res.outcome = .eval_error;
+                                        w.res.err_msg = try keep.dupe(u8, c.err_msg);
+                                        w.res.err_line = c.err_line;
+                                        try w.saveTrace(keep, trace.items, labels.items);
+                                        w.stop.store(true, .release);
+                                        return;
+                                    };
+                                };
+                                if (inside) {
+                                    try choices.append(sa, k);
+                                    continue;
+                                }
+                                w.res.generated += 1;
+                                const bad = S.invariant(&c, st) catch |e| {
+                                    if (e != error.EvalFailed) return e;
+                                    w.res.outcome = .eval_error;
+                                    w.res.err_msg = try keep.dupe(u8, c.err_msg);
+                                    w.res.err_line = c.err_line;
+                                    try w.saveTrace(keep, trace.items, labels.items);
+                                    w.stop.store(true, .release);
+                                    return;
+                                };
+                                if (bad) |nm| {
+                                    w.res.outcome = .invariant;
+                                    w.res.name = nm;
+                                    try trace.append(ta, try copyVal(S.State, ta, st.*));
+                                    try labels.append(ta, col.labels.items[k]);
+                                    try w.saveTrace(keep, trace.items, labels.items);
+                                    w.stop.store(true, .release);
+                                    return;
+                                }
+                            }
+                            if (choices.items.len == 0) break;
+                            pick_idx = choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                        }
+                        const st = col.states.items[pick_idx];
+                        w.res.generated += 1;
+                        try trace.append(ta, try copyVal(S.State, ta, st));
+                        try labels.append(ta, col.labels.items[pick_idx]);
+                        w.res.depth = @max(w.res.depth, trace.items.len);
+                        const bad = S.invariant(&c, &st) catch |e| {
+                            if (e != error.EvalFailed) return e;
+                            w.res.outcome = .eval_error;
+                            w.res.err_msg = try keep.dupe(u8, c.err_msg);
+                            w.res.err_line = c.err_line;
+                            try w.saveTrace(keep, trace.items, labels.items);
+                            w.stop.store(true, .release);
+                            return;
+                        };
+                        if (bad) |nm| {
+                            w.res.outcome = .invariant;
+                            w.res.name = nm;
+                            try w.saveTrace(keep, trace.items, labels.items);
+                            w.stop.store(true, .release);
+                            return;
+                        }
+                    }
+                    w.res.depth = @max(w.res.depth, trace.items.len);
+                }
+            }
+        };
+
+        pub fn run(opts: SimOpts, keep: std.mem.Allocator) !SimResult(S) {
+            var res = SimResult(S){ .seed = opts.seed };
+            var init_arena = std.heap.ArenaAllocator.init(pa);
+            defer init_arena.deinit();
+            const ia = init_arena.allocator();
+            var inits = Collect{ .a = ia };
+            {
+                var c = Ctx{ .a = ia };
+                S.init(&c, &inits) catch |e| {
+                    if (e != error.EvalFailed) return e;
+                    res.outcome = .eval_error;
+                    res.err_msg = try keep.dupe(u8, c.err_msg);
+                    res.err_line = c.err_line;
+                    return res;
+                };
+            }
+            res.generated = inits.states.items.len;
+            if (inits.states.items.len == 0) return res;
+            const constrained = S.cactive.len > 0 or S.aactive.len > 0;
+            var starts: std.ArrayList(S.State) = .empty;
+            for (inits.states.items) |*st| {
+                var c = Ctx{ .a = ia };
+                const bad = S.invariant(&c, st) catch |e| {
+                    if (e != error.EvalFailed) return e;
+                    res.outcome = .eval_error;
+                    res.err_msg = try keep.dupe(u8, c.err_msg);
+                    res.err_line = c.err_line;
+                    res.depth = 1;
+                    res.trace = try keep.dupe(S.State, &.{try copyVal(S.State, keep, st.*)});
+                    return res;
+                };
+                if (bad) |nm| {
+                    res.outcome = .invariant;
+                    res.name = nm;
+                    res.depth = 1;
+                    res.trace = try keep.dupe(S.State, &.{try copyVal(S.State, keep, st.*)});
+                    return res;
+                }
+                const inside = if (!constrained) true else S.constraintOk(&c, st) catch |e| {
+                    if (e != error.EvalFailed) return e;
+                    res.outcome = .eval_error;
+                    res.err_msg = try keep.dupe(u8, c.err_msg);
+                    res.err_line = c.err_line;
+                    res.depth = 1;
+                    res.trace = try keep.dupe(S.State, &.{try copyVal(S.State, keep, st.*)});
+                    return res;
+                };
+                if (inside) try starts.append(ia, st.*);
+            }
+            if (starts.items.len == 0) {
+                res.outcome = .eval_error;
+                res.err_msg = "There is no state satisfying the initial state predicate and the state-constraint(s).";
+                res.depth = 1;
+                return res;
+            }
+            const nthreads: usize = @max(1, @min(opts.threads, @as(usize, @intCast(@min(opts.num, 64)))));
+            var stop = std.atomic.Value(bool).init(false);
+            const ws = try pa.alloc(SimWorker, nthreads);
+            defer pa.free(ws);
+            for (ws, 0..) |*w, i| {
+                const base = opts.num / nthreads;
+                const extra: u64 = if (i < opts.num % nthreads) 1 else 0;
+                w.* = .{
+                    .opts = opts,
+                    .starts = starts.items,
+                    .constrained = constrained,
+                    .quota = base + extra,
+                    .seed = if (nthreads == 1) opts.seed else mix(opts.seed, @as(u64, @intCast(i + 1))),
+                    .stop = &stop,
+                    .arena = std.heap.ArenaAllocator.init(pa),
+                };
+            }
+            defer for (ws) |*w| w.arena.deinit();
+            if (nthreads == 1) {
+                ws[0].run();
+            } else {
+                const ts = try pa.alloc(std.Thread, nthreads - 1);
+                defer pa.free(ts);
+                for (ts, ws[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, SimWorker.run, .{w});
+                ws[0].run();
+                for (ts) |t| t.join();
+            }
+            for (ws) |*w| {
+                if (w.err) |e| return e;
+                res.generated += w.res.generated;
+                res.traces += w.res.traces;
+                res.depth = @max(res.depth, w.res.depth);
+            }
+            var winner: ?*const SimWorker = null;
+            for (ws) |*w| {
+                if (w.res.outcome == .ok) continue;
+                if (winner == null or (winner.?.res.outcome == .timeout and w.res.outcome != .timeout)) winner = w;
+            }
+            if (winner) |w| {
+                res.outcome = w.res.outcome;
+                res.name = w.res.name;
+                res.err_msg = if (w.res.err_msg.len > 0) try keep.dupe(u8, w.res.err_msg) else "";
+                res.err_line = w.res.err_line;
+                if (w.res.trace) |tr| {
+                    const out = try keep.alloc(S.State, tr.len);
+                    for (out, tr) |*d, s| d.* = try copyVal(S.State, keep, s);
+                    res.trace = out;
+                }
+                if (w.res.labels) |ls| res.labels = try keep.dupe(u32, ls);
+            }
+            return res;
+        }
+    };
+}
+
 /// Said of a lasso with Result.jumped.
 pub const jumped_note = "VIEW merges states that are not alike: a step of this trace leads to a state with the same view as the next one shown, not to that state, so the violation may not be a behavior of the spec. Check without the VIEW to be sure";
 
@@ -2595,6 +3390,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     var consts_path: []const u8 = "consts.bin";
     var json = false;
     var no_deadlock = false;
+    var sim_mode = false;
+    var sim_num: u64 = 1000;
+    var sim_depth: u64 = 100;
+    var sim_seed: u64 = 1;
     var ro = RunOpts{ .threads = 1, .io = io };
     // -file, once per file: the spec, then the modules it extends (their
     // lines are numbered from k * line_stride)
@@ -2625,6 +3424,16 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             ro.progress = true;
         } else if (std.mem.eql(u8, x, "-fast") or std.mem.eql(u8, x, "--fast")) {
             ro.fast = true;
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-simulate")) {
+            i += 1;
+            sim_mode = true;
+            sim_num = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-depth")) {
+            i += 1;
+            sim_depth = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-seed")) {
+            i += 1;
+            sim_seed = try std.fmt.parseInt(u64, args[i], 10);
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-maxstates")) {
             i += 1;
             ro.max_states = try std.fmt.parseInt(u64, args[i], 10);
@@ -2693,6 +3502,123 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             } else std.debug.print("Error: line {d}: {s}\n", .{ c.err_line % line_stride, c.err_msg });
             return 255;
         };
+    }
+    if (sim_mode) {
+        const sres = try Simulate(S).run(.{
+            .num = sim_num,
+            .depth = sim_depth,
+            .seed = sim_seed,
+            .threads = threads,
+            .io = io,
+            .deadline_ns = ro.deadline_ns,
+        }, a);
+        const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
+        const scode: u8 = switch (sres.outcome) {
+            .ok => 0,
+            .invariant => 12,
+            .deadlock => 11,
+            .eval_error => 255,
+            .timeout => 98,
+        };
+        if (json) {
+            try w.writeAll("{\"status\":");
+            try w.writeAll(switch (sres.outcome) {
+                .ok => "\"ok\"",
+                .invariant => if (sres.trace != null and sres.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\"",
+                .deadlock => "\"deadlock\"",
+                .eval_error => "\"error\"",
+                .timeout => "\"incomplete\",\"reason\":\"timeout\"",
+            });
+            if (sres.outcome == .invariant) {
+                try w.writeAll(",\"name\":");
+                try jsonStr(w, sres.name);
+            }
+            if (sres.outcome == .eval_error) {
+                try w.writeAll(",\"message\":");
+                try jsonStr(w, sres.err_msg);
+                const k = sres.err_line / line_stride;
+                if (k < nfiles) {
+                    try w.writeAll(",\"file\":");
+                    try jsonStr(w, spec_files[k]);
+                }
+                if (sres.err_line > 0) try w.print(",\"line\":{d}", .{sres.err_line % line_stride});
+            }
+            try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d}", .{ sres.generated, sres.depth, sres.traces, sres.seed });
+            if (sres.outcome == .ok or sres.outcome == .timeout)
+                try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
+            if (comptime S.has_live) if (S.props.len > 0) {
+                try w.writeAll(",\"propertiesNotChecked\":[");
+                for (S.props, 0..) |pr, k| {
+                    if (k > 0) try w.writeByte(',');
+                    try jsonStr(w, pr.name);
+                }
+                try w.writeByte(']');
+            };
+            if (sres.trace) |trace| {
+                try w.writeAll(",\"trace\":[");
+                for (trace, 0..) |st, k| {
+                    if (k > 0) try w.writeByte(',');
+                    if (k == 0) try w.writeAll("{\"action\":null") else {
+                        try w.writeAll("{\"action\":");
+                        try jsonStr(w, S.stepName(if (sres.labels) |ls| ls[k] else 0));
+                        try w.writeAll(",\"changed\":[");
+                        var n: usize = 0;
+                        inline for (fields.field_names, fields.field_types) |f, FT| {
+                            if (!eql(FT, @field(st, f), @field(trace[k - 1], f))) {
+                                if (n > 0) try w.writeByte(',');
+                                try jsonStr(w, f);
+                                n += 1;
+                            }
+                        }
+                        try w.writeByte(']');
+                    }
+                    try w.writeAll(",\"state\":{");
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
+                        if (fi > 0) try w.writeByte(',');
+                        try jsonStr(w, f);
+                        try w.writeByte(':');
+                        try printJson(FT, @field(st, f), S.names, w);
+                    }
+                    try w.writeAll("},\"stateText\":{");
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
+                        if (fi > 0) try w.writeByte(',');
+                        try jsonStr(w, f);
+                        try w.writeByte(':');
+                        var vb: std.Io.Writer.Allocating = .init(a);
+                        defer vb.deinit();
+                        try printS(FT, S.var_shapes[fi], @field(st, f), S.names, &vb.writer);
+                        try jsonStr(w, vb.written());
+                    }
+                    try w.writeAll("}}");
+                }
+                try w.writeByte(']');
+            }
+            try w.print(",\"path\":\"compiled\",\"elapsed\":{d:.3},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ secs, version, schema });
+            try w.flush();
+            return scode;
+        }
+        try w.print("Running compiled random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ sres.seed, sim_num, sim_depth });
+        switch (sres.outcome) {
+            .ok => try w.print("No error was found in {d} behaviors (this samples the state space; it is not a proof).\n", .{sres.traces}),
+            .timeout => try w.print("Stopped at -timeout after {d} behaviors: no error was found (not a proof).\n", .{sres.traces}),
+            .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{sres.name}),
+            .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
+            .eval_error => try w.print("Error: line {d}: {s}\n", .{ sres.err_line % line_stride, sres.err_msg }),
+        }
+        if (sres.trace) |trace| {
+            for (trace, 0..) |st, k| {
+                if (k == 0) try w.writeAll("State 1: <Initial predicate>\n") else try w.print("State {d}: <{s}>\n", .{ k + 1, S.stepName(if (sres.labels) |ls| ls[k] else 0) });
+                inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
+                    try w.print("/\\ {s} = ", .{f});
+                    try printS(FT, S.var_shapes[fi], @field(st, f), S.names, w);
+                    try w.writeByte('\n');
+                }
+                try w.writeByte('\n');
+            }
+        }
+        try w.print("The number of states generated: {d}\nSimulation using seed {d}\nFinished in {d:.2} s.\n", .{ sres.generated, sres.seed, secs });
+        try w.flush();
+        return scode;
     }
     const res = try Search(S).run(ro);
     const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;

@@ -25,6 +25,7 @@ pub const Err = error{ CompileFailed, OutOfMemory };
 
 pub const Ty = union(enum) {
     unknown,
+    any,
     boolean,
     int,
     str,
@@ -56,6 +57,7 @@ fn isVariant(fs: []const RF) bool {
 const T = *const Ty;
 
 const t_unknown: T = &Ty{ .unknown = {} };
+const t_any: T = &Ty{ .any = {} };
 const t_bool: T = &Ty{ .boolean = {} };
 const t_int: T = &Ty{ .int = {} };
 const t_str: T = &Ty{ .str = {} };
@@ -65,7 +67,7 @@ fn tyEql(a: T, b: T) bool {
     if (a == b) return true;
     if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
     return switch (a.*) {
-        .unknown, .boolean, .int, .str, .model => true,
+        .unknown, .any, .boolean, .int, .str, .model => true,
         .set => |x| tyEql(x, b.set),
         .seq => |x| tyEql(x, b.seq),
         .tuple => |xs| xs.len == b.tuple.len and for (xs, b.tuple) |x, y| {
@@ -81,7 +83,7 @@ fn tyEql(a: T, b: T) bool {
 fn known(t: T) bool {
     return switch (t.*) {
         .unknown => false,
-        .boolean, .int, .str, .model => true,
+        .any, .boolean, .int, .str, .model => true,
         .set, .seq => |x| known(x),
         .tuple => |xs| for (xs) |x| {
             if (!known(x)) break false;
@@ -119,11 +121,13 @@ fn mentions(comptime X: type, x: X, d: *const ast.Def) bool {
     return false;
 }
 
-/// Is x a function or a tuple somewhere where t is a sequence or a function?
+/// Is x a value that needs conversion or recompilation to match t?
 fn clash(x: T, t: T) bool {
-    if (t.* == .unknown) return false;
+    if (t.* == .unknown or x.* == .unknown) return false;
+    if (t.* == .any) return x.* != .any;
+    if (x.* == .any) return t.* != .any;
     return switch (x.*) {
-        .unknown, .boolean, .int, .str, .model => false,
+        .unknown, .any, .boolean, .int, .str, .model => false,
         .set => |e| t.* == .set and clash(e, t.set),
         .seq => |e| t.* == .func or (t.* == .seq and clash(e, t.seq)),
         .tuple => |xs| switch (t.*) {
@@ -308,23 +312,87 @@ pub const Compiler = struct {
         return c.join(line, a, b);
     }
 
+    fn shapeStr(c: *Compiler, t: T) Err![]const u8 {
+        var sh: std.ArrayList(u8) = .empty;
+        try c.shape(&sh, t);
+        return sh.items;
+    }
+
+    fn boxVal(c: *Compiler, x: Ex) Err![]const u8 {
+        if (!c.final or x.ty.* == .any or x.ty.* == .unknown) return x.code;
+        return c.pr("(try rt.toValS({s}, \"{s}\", c.a, names, {s}))", .{ try c.zt(x.ty), try c.shapeStr(x.ty), x.code });
+    }
+
+    fn coerce(c: *Compiler, line: u32, x: Ex, target: T) Err!Ex {
+        if (!c.final or target.* == .unknown or x.ty.* == .unknown or tyEql(x.ty, target)) return x;
+        if (target.* == .any) return .{ .code = try c.boxVal(x), .ty = t_any };
+        if (x.ty.* == .any) {
+            return switch (target.*) {
+                .boolean => .{ .code = try c.pr("(try rt.asBool(c, {d}, {s}))", .{ line, x.code }), .ty = target },
+                .int => .{ .code = try c.pr("(try rt.asInt(c, {d}, {s}))", .{ line, x.code }), .ty = target },
+                .set => |et| if (et.* == .any) .{ .code = try c.pr("(try rt.asSet(c, {d}, {s}))", .{ line, x.code }), .ty = target } else x,
+                .seq => |et| if (et.* == .any) .{ .code = try c.pr("(try rt.asSeq(c, {d}, {s}))", .{ line, x.code }), .ty = target } else x,
+                else => x,
+            };
+        }
+        if (target.* == .set and x.ty.* == .set and target.set.* == .any and x.ty.set.* != .any) {
+            return .{ .code = try c.pr("(try rt.boxSlice({s}, \"{s}\", false, c.a, names, {s}))", .{ try c.zt(x.ty.set), try c.shapeStr(x.ty.set), x.code }), .ty = target };
+        }
+        if (target.* == .seq and x.ty.* == .seq and target.seq.* == .any and x.ty.seq.* != .any) {
+            return .{ .code = try c.pr("(try rt.boxSlice({s}, \"{s}\", true, c.a, names, {s}))", .{ try c.zt(x.ty.seq), try c.shapeStr(x.ty.seq), x.code }), .ty = target };
+        }
+        if (target.* == .seq and x.ty.* == .tuple and target.seq.* == .any) {
+            const lbl = try c.fresh("b");
+            const tv = try c.fresh("t");
+            var elems: std.ArrayList(u8) = .empty;
+            for (x.ty.tuple, 0..) |et, i| {
+                if (i > 0) try elems.appendSlice(c.a, ", ");
+                const ex_i = Ex{ .code = try c.pr("{s}.@\"{d}\"", .{ tv, i }), .ty = et };
+                try elems.appendSlice(c.a, try c.boxVal(ex_i));
+            }
+            return .{ .code = try c.pr("({s}: {{ const {s} = {s}; break :{s} @as([]const rt.Val, try c.a.dupe(rt.Val, &[_]rt.Val{{ {s} }})); }})", .{ lbl, tv, x.code, lbl, elems.items }), .ty = target };
+        }
+        if (target.* == .func and x.ty.* == .func and (target.func.k.* == .any or target.func.v.* == .any)) {
+            if (target.func.k.* == .any and target.func.v.* == .any) {
+                return .{ .code = try c.pr("(try rt.boxFn({s}, \"{s}\", {s}, \"{s}\", c.a, names, {s}))", .{ try c.zt(x.ty.func.k), try c.shapeStr(x.ty.func.k), try c.zt(x.ty.func.v), try c.shapeStr(x.ty.func.v), x.code }), .ty = target };
+            }
+            const lbl = try c.fresh("b");
+            const fv = try c.fresh("f");
+            if (tyEql(target.func.k, x.ty.func.k) and target.func.v.* == .any and x.ty.func.v.* != .any) {
+                return .{ .code = try c.pr("({s}: {{ const {s} = {s}; break :{s} rt.Fn({s}, rt.Val){{ .keys = {s}.keys, .vals = try rt.boxSlice({s}, \"{s}\", true, c.a, names, {s}.vals) }}; }})", .{
+                    lbl, fv, x.code, lbl, try c.zt(target.func.k), fv, try c.zt(x.ty.func.v), try c.shapeStr(x.ty.func.v), fv,
+                }), .ty = target };
+            }
+            if (target.func.k.* == .any and x.ty.func.k.* != .any and tyEql(target.func.v, x.ty.func.v)) {
+                return .{ .code = try c.pr("({s}: {{ const {s} = {s}; break :{s} try rt.makeFn(rt.Val, {s}, c.a, try c.a.dupe(rt.Val, try rt.boxSlice({s}, \"{s}\", true, c.a, names, {s}.keys)), try c.a.dupe({s}, {s}.vals)); }})", .{
+                    lbl, fv, x.code, lbl, try c.zt(target.func.v), try c.zt(x.ty.func.k), try c.shapeStr(x.ty.func.k), fv, try c.zt(target.func.v), fv,
+                }), .ty = target };
+            }
+        }
+        return x;
+    }
+
     /// x, the code of n, as a value of type t = meet(x.ty, ..).
     fn as(c: *Compiler, x: Ex, n: *Node, env: Env, path: ?*const Path, t: T) Err!Ex {
         if (!c.final or !clash(x.ty, t)) return x;
+        if (t.* == .any) return .{ .code = try c.boxVal(x), .ty = t_any };
         const y = try c.expr(n, env, path, t);
-        if (y.ty.* == .tuple and t.* == .seq) {
-            const fits = for (y.ty.tuple) |e| {
+        const y2 = try c.coerce(n.line, y, t);
+        if (!clash(y2.ty, t)) return y2;
+        if (y2.ty.* == .tuple and t.* == .seq) {
+            const fits = for (y2.ty.tuple) |e| {
                 if (clash(e, t.seq)) break false;
             } else true;
-            if (fits) return .{ .code = try c.pr("(try rt.tupleSeq({s}, c.a, {s}))", .{ try c.zt(t.seq), y.code }), .ty = t };
+            if (fits) return .{ .code = try c.pr("(try rt.tupleSeq({s}, c.a, {s}))", .{ try c.zt(t.seq), y2.code }), .ty = t };
         }
-        if (clash(y.ty, t)) return c.fail(n.line, "type clash: {s} vs {s}", .{ try c.describe(y.ty), try c.describe(t) });
-        return y;
+        if (clash(y2.ty, t)) return c.fail(n.line, "type clash: {s} vs {s}", .{ try c.describe(y2.ty), try c.describe(t) });
+        return y2;
     }
 
     fn join(c: *Compiler, line: u32, a: T, b: T) Err!T {
         if (a.* == .unknown) return b;
         if (b.* == .unknown) return a;
+        if (a.* == .any or b.* == .any) return t_any;
         if (tyEql(a, b)) return a;
         switch (a.*) {
             .set => |x| if (b.* == .set) return c.mk(.{ .set = try c.join(line, x, b.set) }),
@@ -388,7 +456,14 @@ pub const Compiler = struct {
         // a record meeting a function on strings: they are both functions
         if (a.* == .rec and b.* == .func and (b.func.k.* == .str or b.func.k.* == .unknown)) return c.demote(line, a.rec, b);
         if (b.* == .rec and a.* == .func and (a.func.k.* == .str or a.func.k.* == .unknown)) return c.demote(line, b.rec, a);
-        return c.fail(line, "type clash: {s} vs {s}", .{ try c.describe(a), try c.describe(b) });
+        // keep the seqs=true retry for Seq vs [1..n -> V] in final round so sequences stay unboxed
+        if (c.final and !c.seqs and ((a.* == .seq and b.* == .func and (b.func.k.* == .int or b.func.k.* == .unknown)) or
+            (b.* == .seq and a.* == .func and (a.func.k.* == .int or a.func.k.* == .unknown))))
+        {
+            return c.fail(line, "type clash: {s} vs {s}", .{ try c.describe(a), try c.describe(b) });
+        }
+        // Heterogeneous fallback: widen only this conflicting slot to rt.Val
+        return t_any;
     }
 
     fn isDemoted(c: *Compiler, fs: []const RF) bool {
@@ -444,7 +519,7 @@ pub const Compiler = struct {
     /// the family's.
     fn holdsFamily(c: *Compiler, fam: []const RF, t: T, plain: bool) bool {
         return switch (t.*) {
-            .unknown, .boolean, .int, .str, .model => false,
+            .unknown, .any, .boolean, .int, .str, .model => false,
             .set, .seq => |x| c.holdsFamily(fam, x, plain),
             .tuple => |xs| for (xs) |x| {
                 if (c.holdsFamily(fam, x, plain)) break true;
@@ -545,6 +620,7 @@ pub const Compiler = struct {
     fn describe(c: *Compiler, t: T) Err![]const u8 {
         return switch (t.*) {
             .unknown => "?",
+            .any => "ANY",
             .boolean => "BOOLEAN",
             .int => "Int",
             .str => "STRING",
@@ -570,7 +646,7 @@ pub const Compiler = struct {
     fn fill(c: *Compiler, t: T) Err!T {
         return switch (t.*) {
             .unknown => t_int,
-            .boolean, .int, .str, .model => t,
+            .any, .boolean, .int, .str, .model => t,
             .set => |x| c.mk(.{ .set = try c.fill(x) }),
             .seq => |x| c.mk(.{ .seq = try c.fill(x) }),
             .tuple => |xs| {
@@ -602,6 +678,7 @@ pub const Compiler = struct {
         return switch (t.*) {
             // in the final round: the elements of a set or sequence that is always empty
             .unknown => if (c.final) "i64" else "rt.Unknown",
+            .any => "rt.Val",
             .boolean => "bool",
             .int => "i64",
             .str => "rt.Str",
@@ -633,6 +710,7 @@ pub const Compiler = struct {
     fn shape(c: *Compiler, out: *std.ArrayList(u8), t: T) Err!void {
         switch (t.*) {
             .unknown => try out.append(c.a, 'u'),
+            .any => try out.append(c.a, 'v'),
             .boolean => try out.append(c.a, 'b'),
             .int => try out.append(c.a, 'i'),
             .str => try out.append(c.a, 's'),
@@ -666,6 +744,7 @@ pub const Compiler = struct {
     fn elemOf(t: T) T {
         return switch (t.*) {
             .set, .seq => |x| x,
+            .any => t_any,
             else => t_unknown,
         };
     }
@@ -795,6 +874,60 @@ pub const Compiler = struct {
                 try s.appendSlice(c.a, "} })");
                 return s.items;
             },
+            .any => switch (v) {
+                .boolean => |b| return if (b) "rt.Val{ .boolean = true }" else "rt.Val{ .boolean = false }",
+                .int => |x| return c.pr("rt.Val{{ .int = @as(i64, {d}) }}", .{x}),
+                .str => |s| return c.pr("rt.Val{{ .str = @as(rt.Str, @enumFromInt({d})) }}", .{s}),
+                .model => |m| return c.pr("rt.Val{{ .str = @as(rt.Str, @enumFromInt({d})) }}", .{m | rt.model_bit}),
+                .set => |xs| {
+                    var s: std.ArrayList(u8) = .empty;
+                    try s.appendSlice(c.a, "rt.Val{ .set = &[_]rt.Val{");
+                    for (xs, 0..) |x, i| {
+                        if (i > 0) try s.appendSlice(c.a, ", ");
+                        try s.appendSlice(c.a, try c.lit(x, t_any));
+                    }
+                    try s.appendSlice(c.a, "} }");
+                    return s.items;
+                },
+                .seq => |xs| {
+                    var s: std.ArrayList(u8) = .empty;
+                    try s.appendSlice(c.a, "rt.Val{ .seq = &[_]rt.Val{");
+                    for (xs, 0..) |x, i| {
+                        if (i > 0) try s.appendSlice(c.a, ", ");
+                        try s.appendSlice(c.a, try c.lit(x, t_any));
+                    }
+                    try s.appendSlice(c.a, "} }");
+                    return s.items;
+                },
+                .func => |f| {
+                    const is_seq = f.keys.len == 0 or for (f.keys, 1..) |k, idx| {
+                        if (k != .int or k.int != @as(i64, @intCast(idx))) break false;
+                    } else true;
+                    if (is_seq) {
+                        var s: std.ArrayList(u8) = .empty;
+                        try s.appendSlice(c.a, "rt.Val{ .seq = &[_]rt.Val{");
+                        for (f.vals, 0..) |x, i| {
+                            if (i > 0) try s.appendSlice(c.a, ", ");
+                            try s.appendSlice(c.a, try c.lit(x, t_any));
+                        }
+                        try s.appendSlice(c.a, "} }");
+                        return s.items;
+                    }
+                    var s: std.ArrayList(u8) = .empty;
+                    try s.appendSlice(c.a, "rt.Val{ .func = .{ .keys = &[_]rt.Val{");
+                    for (f.keys, 0..) |k, i| {
+                        if (i > 0) try s.appendSlice(c.a, ", ");
+                        try s.appendSlice(c.a, try c.lit(k, t_any));
+                    }
+                    try s.appendSlice(c.a, "}, .vals = &[_]rt.Val{");
+                    for (f.vals, 0..) |x, i| {
+                        if (i > 0) try s.appendSlice(c.a, ", ");
+                        try s.appendSlice(c.a, try c.lit(x, t_any));
+                    }
+                    try s.appendSlice(c.a, "} } }");
+                    return s.items;
+                },
+            },
             .unknown => return c.fail(0, "constant of unknown type", .{}),
         }
     }
@@ -880,6 +1013,7 @@ pub const Compiler = struct {
             else => return e,
         };
         // (<<>> whose code is a sequence, and nothing said so before)
+        code = try c.coerce(0, code, t);
         if (clash(t, code.ty) or clash(code.ty, t)) return null;
         // (an empty set in it, whose elements' type only t tells)
         if (!known(code.ty) and !try c.sameZig(code.ty, t)) code = .{ .code = try c.lit(v, t), .ty = t };
@@ -920,12 +1054,14 @@ pub const Compiler = struct {
 
     fn boolEx(c: *Compiler, n: *Node, env: Env, path: ?*const Path) Err![]const u8 {
         const e = try c.expr(n, env, path, t_bool);
+        if (e.ty.* == .any) return if (c.final) c.pr("(try rt.asBool(c, {d}, {s}))", .{ n.line, e.code }) else "";
         if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(n.line, "expected a Boolean, got {s}", .{try c.describe(e.ty)});
         return e.code;
     }
 
     fn intEx(c: *Compiler, n: *Node, env: Env, path: ?*const Path) Err![]const u8 {
         const e = try c.expr(n, env, path, t_int);
+        if (e.ty.* == .any) return if (c.final) c.pr("(try rt.asInt(c, {d}, {s}))", .{ n.line, e.code }) else "";
         if (e.ty.* != .int and e.ty.* != .unknown) return c.fail(n.line, "expected an integer, got {s}", .{try c.describe(e.ty)});
         return e.code;
     }
@@ -1070,13 +1206,15 @@ pub const Compiler = struct {
         var call: std.ArrayList(u8) = .empty;
         for (ec.caps.items, 0..) |x, j| {
             try c.widen(n.line, &c.recops.items[idx].caps[j], x.ty);
-            try call.print(c.a, "{s}, ", .{x.code});
+            const x2 = try c.coerce(n.line, x, c.recops.items[idx].caps[j]);
+            try call.print(c.a, "{s}, ", .{x2.code});
         }
         for (args, 0..) |arg, j| if (ops[j] == null) {
             const pt = c.recops.items[idx].params[j];
             var x = try c.expr(arg, env, path, pt);
             x = try c.as(x, arg, env, path, try c.meet(arg.line, x.ty, pt));
             try c.widen(arg.line, &c.recops.items[idx].params[j], x.ty);
+            x = try c.coerce(arg.line, x, c.recops.items[idx].params[j]);
             try call.print(c.a, "{s}, ", .{x.code});
         };
         if (c.recops.items[idx].round != c.round) {
@@ -1097,7 +1235,7 @@ pub const Compiler = struct {
     /// slot := slot joined with t; in the last round they must be the same.
     fn widen(c: *Compiler, line: u32, slot: *T, t: T) Err!void {
         const j = try c.join(line, slot.*, t);
-        if (c.final and !(try c.sameZig(j, t) and try c.sameZig(j, slot.*))) return c.fail(line, "a recursive operator used with different types: {s} vs {s}", .{ try c.describe(slot.*), try c.describe(t) });
+        if (c.final and slot.*.* != .any and !(try c.sameZig(j, t) and try c.sameZig(j, slot.*))) return c.fail(line, "a recursive operator used with different types: {s} vs {s}", .{ try c.describe(slot.*), try c.describe(t) });
         if (tyEql(j, slot.*)) return;
         slot.* = j;
         c.changed = true;
@@ -1136,10 +1274,11 @@ pub const Compiler = struct {
             if (c.final) try params.print(c.a, "{s}: {s}, ", .{ nm, try c.zt(t) });
             try touches.print(c.a, "rt.touch({s}); ", .{nm});
         }
-        const body = try c.expr(d.body, benv, null, c.recops.items[idx].vt);
-        try c.widen(n.line, &c.recops.items[idx].vt, body.ty);
+        const body0 = try c.expr(d.body, benv, null, c.recops.items[idx].vt);
+        try c.widen(n.line, &c.recops.items[idx].vt, body0.ty);
         if (!c.final) return;
         const r = c.recops.items[idx];
+        const body = try c.coerce(n.line, body0, r.vt);
         if (r.vt.* == .unknown) return c.fail(n.line, "cannot infer the result type of '{s}'", .{d.name});
         try c.fn_decls.print(c.a, "fn {s}(c: *rt.Ctx, s: *const State, {s}) anyerror!{s} {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    {s}\n    return {s};\n}}\n\n", .{ r.name, params.items, try c.zt(r.vt), touches.items, body.code });
     }
@@ -1165,6 +1304,7 @@ pub const Compiler = struct {
         var x = try c.expr(arg, env, path, expect);
         const et: T = switch (x.ty.*) {
             .seq, .unknown => return x,
+            .any => return .{ .code = if (c.final) try c.pr("(try rt.asSeq(c, {d}, {s}))", .{ n.line, x.code }) else "", .ty = try c.mk(.{ .seq = t_any }) },
             .tuple => |ts| blk: {
                 var e: T = t_unknown;
                 for (ts) |t| e = try c.join(n.line, e, t);
@@ -1176,6 +1316,8 @@ pub const Compiler = struct {
         const st = try c.mk(.{ .seq = et });
         x = try c.expr(arg, env, path, st);
         if (x.ty.* == .seq or !c.final) return .{ .code = x.code, .ty = if (x.ty.* == .seq) x.ty else st };
+        const x2 = try c.coerce(n.line, x, st);
+        if (x2.ty.* == .seq) return x2;
         const en = try c.zt(et);
         return .{ .code = if (x.ty.* == .func)
             try c.pr("(rt.fnSeq({s}, {s}) orelse return c.fail({d}, \"expected a sequence\"))", .{ en, x.code, n.line })
@@ -1210,9 +1352,10 @@ pub const Compiler = struct {
                 }
             } else {
                 const s = try c.expr(b.set, env0, path, null);
-                if (s.ty.* != .set and s.ty.* != .unknown) return c.fail(b.set.line, "expected a set, got {s}", .{try c.describe(s.ty)});
+                if (s.ty.* != .set and s.ty.* != .any and s.ty.* != .unknown) return c.fail(b.set.line, "expected a set, got {s}", .{try c.describe(s.ty)});
                 const sn = try c.fresh("s");
-                try open.print(c.a, "{{ const {s} = {s}; ", .{ sn, s.code });
+                const scode = if (s.ty.* == .any and c.final) try c.pr("(try rt.asSet(c, {d}, {s}))", .{ b.set.line, s.code }) else s.code;
+                try open.print(c.a, "{{ const {s} = {s}; ", .{ sn, scode });
                 for (b.names) |_| {
                     const x = try c.fresh("x");
                     try open.print(c.a, "for ({s}) |{s}| {{ rt.touch({s}); ", .{ sn, x, x });
@@ -1246,7 +1389,7 @@ pub const Compiler = struct {
                 lbl, h, hi, vs, vn, h, h, vs, x, x, x, x, x, x, b.code, lbl, vn, vs,
             }), .ty = st };
         };
-        const sx = blk: {
+        const sx0 = blk: {
             const st = bs[0].set;
             if (st.kval == null and st.data == .binop and st.data.binop.op == .dotdot) {
                 const lo = try c.intEx(st.data.binop.l, env, path);
@@ -1259,11 +1402,19 @@ pub const Compiler = struct {
                 break :blk try c.expr(st, env, path, try c.mk(.{ .set = e.func.k }));
             break :blk d;
         };
+        const sx = if (sx0.ty.* == .any and c.final)
+            Ex{ .code = try c.pr("(try rt.asSet(c, {d}, {s}))", .{ bs[0].set.line, sx0.code }), .ty = try c.mk(.{ .set = t_any }) }
+        else
+            sx0;
         const kt = elemOf(sx.ty);
         const x = try c.fresh("x");
         const env2 = try c.push(env, .{ .val = .{ .code = x, .ty = kt } });
         const vexp: ?T = if (expect) |e| (if (e.* == .func) e.func.v else null) else null;
-        const b = try c.expr(body, env2, path, vexp);
+        var b = try c.expr(body, env2, path, vexp);
+        if (vexp) |ve| if (ve.* == .any) {
+            b = try c.coerce(body.line, b, t_any);
+            if (!c.final) b.ty = t_any;
+        };
         const ft = try c.mk(.{ .func = .{ .k = kt, .v = b.ty } });
         if (!c.final) return .{ .code = "", .ty = ft };
         const kn = try c.zt(kt);
@@ -1482,11 +1633,10 @@ pub const Compiler = struct {
                 const want_seq = if (expect) |e| e.* == .seq else false;
                 if (want_seq or (xs.len == 0 and expect != null and expect.?.* == .seq)) {
                     var et: T = expect.?.seq;
-                    const codes = try c.a.alloc([]const u8, xs.len);
-                    for (xs, codes) |e, *code| {
-                        const v = try c.expr(e, env, path, et);
+                    const vs = try c.a.alloc(Ex, xs.len);
+                    for (xs, vs) |e, *v| {
+                        v.* = try c.expr(e, env, path, et);
                         et = try c.join(e.line, et, v.ty);
-                        code.* = v.code;
                     }
                     const st = try c.mk(.{ .seq = et });
                     if (!c.final) return .{ .code = "", .ty = st };
@@ -1494,9 +1644,9 @@ pub const Compiler = struct {
                     const en = try c.zt(et);
                     var s: std.ArrayList(u8) = .empty;
                     try s.print(c.a, "(try c.a.dupe({s}, &[_]{s}{{ ", .{ en, en });
-                    for (codes, 0..) |code, i| {
+                    for (xs, vs, 0..) |e, v, i| {
                         if (i > 0) try s.appendSlice(c.a, ", ");
-                        try s.appendSlice(c.a, code);
+                        try s.appendSlice(c.a, (try c.coerce(e.line, v, et)).code);
                     }
                     try s.appendSlice(c.a, " }))");
                     return .{ .code = s.items, .ty = st };
@@ -1505,20 +1655,19 @@ pub const Compiler = struct {
                 if (expect) |e| if (e.* == .func and e.func.k.* == .int) {
                     // where a function on 1..n is expected: one
                     var vt: T = e.func.v;
-                    const codes = try c.a.alloc([]const u8, xs.len);
-                    for (xs, codes) |x_, *code| {
-                        const v = try c.expr(x_, env, path, vt);
+                    const vs = try c.a.alloc(Ex, xs.len);
+                    for (xs, vs) |x_, *v| {
+                        v.* = try c.expr(x_, env, path, vt);
                         vt = try c.join(x_.line, vt, v.ty);
-                        code.* = v.code;
                     }
                     const ft = try c.mk(.{ .func = .{ .k = t_int, .v = vt } });
                     if (!c.final) return .{ .code = "", .ty = ft };
                     const vn = try c.zt(vt);
                     var s: std.ArrayList(u8) = .empty;
                     try s.print(c.a, "(rt.Fn(i64, {s}){{ .keys = try rt.range(c.a, 1, {d}), .vals = try c.a.dupe({s}, &[_]{s}{{ ", .{ vn, xs.len, vn, vn });
-                    for (codes, 0..) |code, i| {
+                    for (xs, vs, 0..) |x_, v, i| {
                         if (i > 0) try s.appendSlice(c.a, ", ");
-                        try s.appendSlice(c.a, code);
+                        try s.appendSlice(c.a, (try c.coerce(x_.line, v, vt)).code);
                     }
                     try s.appendSlice(c.a, " }) })");
                     return .{ .code = s.items, .ty = ft };
@@ -1528,7 +1677,8 @@ pub const Compiler = struct {
                 try s.appendSlice(c.a, ".{ ");
                 for (xs, ets, 0..) |e, *et, i| {
                     const ex: ?T = if (expect) |t| (if (t.* == .tuple and t.tuple.len == xs.len) t.tuple[i] else null) else null;
-                    const v = try c.expr(e, env, path, ex);
+                    var v = try c.expr(e, env, path, ex);
+                    if (ex) |target| v = try c.coerce(e.line, v, target);
                     et.* = v.ty;
                     if (i > 0) try s.appendSlice(c.a, ", ");
                     try s.appendSlice(c.a, v.code);
@@ -1538,7 +1688,7 @@ pub const Compiler = struct {
             },
             .record => |fs| {
                 const rfs = try c.a.alloc(RF, fs.len);
-                var s: std.ArrayList(u8) = .empty;
+                const vals = try c.a.alloc(Ex, fs.len);
                 // the variant it belongs to gives the fields' types
                 const fam: ?[]const RF = blk: {
                     if (expect) |t| if (t.* == .rec and isVariant(t.rec)) break :blk t.rec;
@@ -1550,15 +1700,26 @@ pub const Compiler = struct {
                     }
                     break :blk null;
                 };
-                for (fs, rfs, 0..) |f, *rf, i| {
+                for (fs, rfs, vals, 0..) |f, *rf, *val, i| {
                     const ex: ?T = if (fam) |vf| (if (fieldIndex(vf, f.id)) |j| vf[j].ty else null) else if (expect) |t| (if (t.* == .rec and t.rec.len == fs.len) t.rec[i].ty else if (t.* == .func) t.func.v else null) else null;
-                    const v = try c.expr(f.e, env, path, ex);
+                    var v = try c.expr(f.e, env, path, ex);
+                    if (ex) |target| v = try c.coerce(f.e.line, v, target);
+                    val.* = v;
                     rf.* = .{ .id = f.id, .ty = v.ty };
-                    if (i > 0) try s.appendSlice(c.a, ", ");
-                    try s.print(c.a, ".@\"{s}\" = {s}", .{ f.name, v.code });
                 }
                 const rt_ = try c.recOrFunc(n.line, rfs);
                 if (!c.final) return .{ .code = "", .ty = rt_ };
+                var s: std.ArrayList(u8) = .empty;
+                for (fs, vals, 0..) |f, val, i| {
+                    const target: ?T = switch (rt_.*) {
+                        .rec => |tfs| if (fieldIndex(tfs, f.id)) |j| tfs[j].ty else null,
+                        .func => |ft| ft.v,
+                        else => null,
+                    };
+                    const v2 = if (target) |tgt| try c.coerce(f.e.line, val, tgt) else val;
+                    if (i > 0) try s.appendSlice(c.a, ", ");
+                    try s.print(c.a, ".@\"{s}\" = {s}", .{ f.name, v2.code });
+                }
                 if (rt_.* == .func) return .{ .code = try c.funcOfFields(rt_, rfs, s.items), .ty = rt_ };
                 return .{ .code = try c.recInit(rt_, rfs, s.items), .ty = rt_ };
             },
@@ -1607,9 +1768,15 @@ pub const Compiler = struct {
                 }
                 if (x.args.len != 1) return c.fail(n.line, "f[a, b] is not supported when compiling", .{});
                 switch (f.ty.*) {
+                    .any => {
+                        const k = try c.expr(x.args[0], env, path, t_any);
+                        if (!c.final) return .{ .code = "", .ty = t_any };
+                        return .{ .code = try c.pr("(try rt.valApply(c, {d}, {s}, {s}))", .{ n.line, f.code, try c.boxVal(k) }), .ty = t_any };
+                    },
                     .func => |ft| {
-                        const k = try c.expr(x.args[0], env, path, ft.k);
+                        var k = try c.expr(x.args[0], env, path, ft.k);
                         if (!c.final) return .{ .code = "", .ty = ft.v };
+                        k = try c.coerce(x.args[0].line, k, ft.k);
                         if (ft.k.* == .int) {
                             // the interpreter holds a function on 1..n as a sequence: its message
                             const lbl = try c.fresh("b");
@@ -1628,7 +1795,7 @@ pub const Compiler = struct {
                             return .{ .code = try c.pr("{s}.@\"{d}\"", .{ f.code, idx - 1 }), .ty = ts[@intCast(idx - 1)] };
                         }
                         // an index known only at run time (a function on 1..n): one
-                        // branch per element, so they must share a type
+                        // branch per element, boxing to rt.Val if elements differ in type
                         const et = try c.tupleElem(n.line, ts);
                         const k = try c.intEx(x.args[0], env, path);
                         if (!c.final) return .{ .code = "", .ty = et };
@@ -1636,7 +1803,10 @@ pub const Compiler = struct {
                         if (ts.len == 0) return .{ .code = try c.pr("({s}: {{ if (c.on) return c.fail({d}, \"sequence index out of range\"); break :{s} @as(i64, 0); }})", .{ lbl, n.line, lbl }), .ty = et };
                         const tn = try c.fresh("t");
                         var arms: std.ArrayList(u8) = .empty;
-                        for (0..ts.len) |i| try arms.print(c.a, "{d} => {s}.@\"{d}\", ", .{ i + 1, tn, i });
+                        for (ts, 0..) |ft_, i| {
+                            const arm_ex = try c.coerce(n.line, .{ .code = try c.pr("{s}.@\"{d}\"", .{ tn, i }), .ty = ft_ }, et);
+                            try arms.print(c.a, "{d} => {s}, ", .{ i + 1, arm_ex.code });
+                        }
                         return .{ .code = try c.pr("({s}: {{ const {s} = {s}; break :{s} switch ({s}) {{ {s}else => return c.fail({d}, \"sequence index out of range\"), }}; }})", .{
                             lbl, tn, f.code, lbl, k, arms.items, n.line,
                         }), .ty = et };
@@ -1660,7 +1830,10 @@ pub const Compiler = struct {
                         const rn = try c.fresh("r");
                         const lbl = try c.fresh("b");
                         var arms: std.ArrayList(u8) = .empty;
-                        for (fs) |fl| try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d})){s}) break :{s} {s}.@\"{s}\"; ", .{ kn, fl.id, if (isVariant(fs)) try c.pr(" and {s}.@\"$has\" & {d} != 0", .{ rn, fieldBit(fs, fl.id).? }) else "", lbl, rn, c.name(fl.id) });
+                        for (fs) |fl| {
+                            const arm_ex = try c.coerce(n.line, .{ .code = try c.pr("{s}.@\"{s}\"", .{ rn, c.name(fl.id) }), .ty = fl.ty }, vt);
+                            try arms.print(c.a, "if ({s} == @as(rt.Str, @enumFromInt({d})){s}) break :{s} {s}; ", .{ kn, fl.id, if (isVariant(fs)) try c.pr(" and {s}.@\"$has\" & {d} != 0", .{ rn, fieldBit(fs, fl.id).? }) else "", lbl, arm_ex.code });
+                        }
                         return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s} = {s}; {s}return c.fail({d}, \"argument outside the function's domain\"); }})", .{
                             lbl, rn, f.code, kn, k.code, arms.items, n.line,
                         }), .ty = vt };
@@ -1672,6 +1845,7 @@ pub const Compiler = struct {
             .dot => |x| {
                 const r = try c.expr(x.e, env, path, null);
                 switch (r.ty.*) {
+                    .any => return .{ .code = if (c.final) try c.pr("(try rt.valField(c, {d}, {s}, {d}))", .{ n.line, r.code, x.id }) else "", .ty = t_any },
                     .rec => |fs| for (fs) |f| {
                         if (f.id == x.id) return .{ .code = if (c.final) try c.fieldGet(n.line, fs, r.code, x.id) else "", .ty = f.ty };
                     } else if (!c.final) return c.unknownEx(n, "a record field") else return c.fail(n.line, "record has no field {s}", .{x.field}),
@@ -1719,7 +1893,7 @@ pub const Compiler = struct {
     fn tupleElem(c: *Compiler, line: u32, ts: []const T) Err!T {
         var et: T = t_unknown;
         for (ts) |t| et = try c.join(line, et, t);
-        if (c.final) for (ts) |t| if (!tyEql(t, et))
+        if (c.final and et.* != .any) for (ts) |t| if (!tyEql(t, et))
             return c.fail(line, "a tuple whose elements differ in type, indexed by a value known only at run time", .{});
         return et;
     }
@@ -1925,11 +2099,21 @@ pub const Compiler = struct {
             defer c.at = saved;
             const v = try c.expr(val, env, path, base.ty);
             const ty = try c.join(n.line, base.ty, v.ty);
-            return .{ .code = v.code, .ty = ty };
+            return .{ .code = (try c.coerce(n.line, v, ty)).code, .ty = ty };
         }
         const lbl = try c.fresh("b");
         switch (path_[0]) {
             .field => |fl| {
+                if (base.ty.* == .any) {
+                    const fv = try c.fresh("f");
+                    const kv = try c.fresh("k");
+                    const iv = try c.fresh("i");
+                    const inner = try c.update(n, .{ .code = try c.pr("{s}.func.vals[{s}]", .{ fv, iv }), .ty = t_any }, path_[1..], val, env, path);
+                    if (!c.final) return .{ .code = "", .ty = t_any };
+                    return .{ .code = try c.pr("({s}: {{ const {s}: rt.Val = {s}; if ({s} != .func) return c.fail({d}, \"EXCEPT on a non-record\"); const {s} = rt.Val{{ .str = @enumFromInt({d}) }}; const {s} = rt.indexOf(rt.Val, {s}.func.keys, {s}) orelse break :{s} {s}; break :{s} rt.Val{{ .func = try rt.fnSet(rt.Val, rt.Val, c.a, {s}.func, {s}, {s}) }}; }})", .{
+                        lbl, fv, base.code, fv, n.line, kv, fl.id, iv, fv, kv, lbl, fv, lbl, fv, iv, (try c.coerce(n.line, inner, t_any)).code,
+                    }), .ty = t_any };
+                }
                 if (base.ty.* == .func) {
                     const kn = try c.a.create(Node);
                     kn.* = .{ .line = n.line, .data = .{ .str = .{ .text = fl.name, .id = fl.id } } };
@@ -2001,17 +2185,36 @@ pub const Compiler = struct {
                     }), .ty = base.ty };
                 }
                 switch (base.ty.*) {
+                    .any => {
+                        const k = try c.expr(args[0], env, path, t_any);
+                        const fv = try c.fresh("f");
+                        const kv = try c.fresh("k");
+                        const iv = try c.fresh("i");
+                        const cur = try c.fresh("cur");
+                        const inner = try c.update(n, .{ .code = cur, .ty = t_any }, path_[1..], val, env, path);
+                        if (!c.final) return .{ .code = "", .ty = t_any };
+                        const nv = (try c.coerce(n.line, inner, t_any)).code;
+                        return .{ .code = try c.pr("({s}: {{ const {s}: rt.Val = {s}; const {s}: rt.Val = {s}; switch ({s}) {{ .func => |fnv| {{ const {s} = rt.indexOf(rt.Val, fnv.keys, {s}) orelse break :{s} {s}; const {s} = fnv.vals[{s}]; rt.touch({s}); break :{s} rt.Val{{ .func = try rt.fnSet(rt.Val, rt.Val, c.a, fnv, {s}, {s}) }}; }}, .seq => |xs| {{ if ({s} != .int or {s}.int < 1 or {s}.int > @as(i64, @intCast(xs.len))) break :{s} {s}; const {s}: usize = @intCast({s}.int - 1); const {s} = xs[{s}]; rt.touch({s}); const out_s = try c.a.dupe(rt.Val, xs); out_s[{s}] = {s}; break :{s} rt.Val{{ .seq = out_s }}; }}, else => return c.fail({d}, \"EXCEPT on a non-function\"), }} }})", .{
+                            lbl, fv,  base.code, kv, try c.boxVal(k), fv,
+                            iv,  kv,  lbl,       fv, cur,             iv,
+                            cur, lbl, iv,        nv, kv,              kv,
+                            kv,  lbl, fv,        iv, kv,              cur,
+                            iv,  cur, iv,        nv, lbl,             n.line,
+                        }), .ty = t_any };
+                    },
                     .func => |ft| {
-                        const k = try c.expr(args[0], env, path, ft.k);
+                        var k = try c.expr(args[0], env, path, ft.k);
                         const fv = try c.fresh("f");
                         const iv = try c.fresh("i");
                         const inner = try c.update(n, .{ .code = try c.pr("{s}.vals[{s}]", .{ fv, iv }), .ty = ft.v }, path_[1..], val, env, path);
                         const ty = try c.mk(.{ .func = .{ .k = try c.join(n.line, ft.k, k.ty), .v = try c.join(n.line, ft.v, inner.ty) } });
                         if (!c.final) return .{ .code = "", .ty = ty };
+                        k = try c.coerce(args[0].line, k, ty.func.k);
+                        const inner2 = try c.coerce(n.line, inner, ty.func.v);
                         const kn = try c.zt(ty.func.k);
                         const vn = try c.zt(ty.func.v);
                         return .{ .code = try c.pr("({s}: {{ const {s}: rt.Fn({s}, {s}) = {s}; const {s} = rt.indexOf({s}, {s}.keys, {s}) orelse break :{s} {s}; break :{s} try rt.fnSet({s}, {s}, c.a, {s}, {s}, {s}); }})", .{
-                            lbl, fv, kn, vn, base.code, iv, kn, fv, k.code, lbl, fv, lbl, kn, vn, fv, iv, inner.code,
+                            lbl, fv, kn, vn, base.code, iv, kn, fv, k.code, lbl, fv, lbl, kn, vn, fv, iv, inner2.code,
                         }), .ty = ty };
                     },
                     .seq => |et| {
@@ -2079,6 +2282,7 @@ pub const Compiler = struct {
             .domain => {
                 const f = try c.expr(e, env, path, null);
                 return switch (f.ty.*) {
+                    .any => .{ .code = if (c.final) try c.pr("(try rt.valDomain(c, {d}, {s}))", .{ n.line, f.code }) else "", .ty = try c.mk(.{ .set = t_any }) },
                     .func => |ft| .{ .code = try c.pr("{s}.keys", .{f.code}), .ty = try c.mk(.{ .set = ft.k }) },
                     .seq => .{ .code = try c.pr("(try rt.range(c.a, 1, @intCast({s}.len)))", .{f.code}), .ty = try c.mk(.{ .set = t_int }) },
                     .tuple => |ts| .{ .code = try c.pr("(try rt.range(c.a, 1, {d}))", .{ts.len}), .ty = try c.mk(.{ .set = t_int }) },
@@ -2111,6 +2315,10 @@ pub const Compiler = struct {
             },
             .subset => {
                 const s = try c.expr(e, env, path, null);
+                if (s.ty.* == .any) {
+                    if (!c.final) return .{ .code = "", .ty = t_any };
+                    return .{ .code = try c.pr("(try rt.valPowerset(c, {d}, {s}))", .{ n.line, s.code }), .ty = t_any };
+                }
                 const et = elemOf(s.ty);
                 const ty = try c.mk(.{ .set = s.ty });
                 if (!c.final) return .{ .code = "", .ty = ty };
@@ -2127,12 +2335,19 @@ pub const Compiler = struct {
             },
             .union_ => {
                 const s = try c.expr(e, env, path, if (expect) |t| try c.mk(.{ .set = t }) else null);
+                if (s.ty.* == .any) {
+                    if (!c.final) return .{ .code = "", .ty = t_any };
+                    return .{ .code = try c.pr("(try rt.valBigUnion(c, {d}, {s}))", .{ n.line, s.code }), .ty = t_any };
+                }
                 const ty = switch (s.ty.*) {
-                    .set => |x| if (x.* == .set) x else if (x.* == .unknown) try c.mk(.{ .set = t_unknown }) else return c.fail(n.line, "UNION of a {s}", .{try c.describe(s.ty)}),
+                    .set => |x| if (x.* == .set) x else if (x.* == .any) try c.mk(.{ .set = t_any }) else if (x.* == .unknown) try c.mk(.{ .set = t_unknown }) else return c.fail(n.line, "UNION of a {s}", .{try c.describe(s.ty)}),
                     .unknown => s.ty,
                     else => return c.fail(n.line, "UNION of a {s}", .{try c.describe(s.ty)}),
                 };
                 if (!c.final) return .{ .code = "", .ty = ty };
+                if (s.ty.* == .set and s.ty.set.* == .any) {
+                    return .{ .code = try c.pr("(try rt.valBigUnion(c, {d}, rt.Val{{ .set = {s} }})).set", .{ n.line, s.code }), .ty = ty };
+                }
                 return .{ .code = try c.pr("(try rt.bigUnion({s}, c.a, {s}))", .{ try c.zt(elemOf(ty)), s.code }), .ty = ty };
             },
             .enabled => return c.enabled(n, e, env),
@@ -2159,6 +2374,7 @@ pub const Compiler = struct {
                 if (isEmptyLit(r) or isEmptyLit(l)) {
                     const x = try c.expr(if (isEmptyLit(r)) l else r, env, path, null);
                     if (x.ty.* == .set) return .{ .code = try c.pr("{s}({s}.len == 0)", .{ neg, x.code }), .ty = t_bool };
+                    if (x.ty.* == .any) return .{ .code = if (c.final) try c.pr("{s}({s} == .set and {s}.set.len == 0)", .{ neg, x.code, x.code }) else "", .ty = t_bool };
                     if (x.ty.* == .unknown) return .{ .code = if (c.final) (if (op == .eq) "false" else "true") else "", .ty = t_bool };
                     return .{ .code = if (op == .eq) "false" else "true", .ty = t_bool };
                 }
@@ -2197,6 +2413,14 @@ pub const Compiler = struct {
                 const b = try c.expr(r, env, path, try c.joinOpt(n.line, a.ty, expect));
                 const t = try c.meet(n.line, a.ty, b.ty);
                 if (!c.final) return .{ .code = "", .ty = t };
+                if (t.* == .any) {
+                    const vf = switch (op) {
+                        .cup => "valCup",
+                        .cap => "valCap",
+                        else => "valMinus",
+                    };
+                    return .{ .code = try c.pr("(try rt.{s}(c, {d}, {s}, {s}))", .{ vf, n.line, try c.boxVal(a), try c.boxVal(b) }), .ty = t_any };
+                }
                 const a2 = try c.as(a, l, env, path, t);
                 const b2 = try c.as(b, r, env, path, t);
                 const f = switch (op) {
@@ -2211,7 +2435,8 @@ pub const Compiler = struct {
                 const xn = try c.fresh("x");
                 const inner = try c.inSet(.{ .code = xn, .ty = elemOf(a.ty) }, r, env, path);
                 const lbl = try c.fresh("b");
-                return .{ .code = try c.pr("({s}: {{ for ({s}) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, a.code, xn, xn, inner, lbl, lbl }), .ty = t_bool };
+                const acode = if (a.ty.* == .any and c.final) try c.pr("(try rt.asSet(c, {d}, {s}))", .{ l.line, a.code }) else a.code;
+                return .{ .code = try c.pr("({s}: {{ for ({s}) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, acode, xn, xn, inner, lbl, lbl }), .ty = t_bool };
             },
             .dotdot => return .{ .code = try c.pr("(try rt.range(c.a, {s}, {s}))", .{ try c.intEx(l, env, path), try c.intEx(r, env, path) }), .ty = try c.mk(.{ .set = t_int }) },
             .plus, .minus, .times => {
@@ -2248,9 +2473,15 @@ pub const Compiler = struct {
                 }
                 const ty = try c.join(n.line, a.ty, b.ty);
                 if (ty.* == .unknown) return c.unknownEx(n, "@@");
+                if (ty.* == .any) {
+                    if (!c.final) return .{ .code = "", .ty = t_any };
+                    return .{ .code = try c.pr("(try rt.valMerge(c, {d}, {s}, {s}))", .{ n.line, try c.boxVal(a), try c.boxVal(b) }), .ty = t_any };
+                }
                 if (ty.* != .func) return c.fail(n.line, "@@ on {s}", .{try c.describe(ty)});
                 if (!c.final) return .{ .code = "", .ty = ty };
-                return .{ .code = try c.pr("(try rt.fnMerge({s}, {s}, c.a, {s}, {s}))", .{ try c.zt(ty.func.k), try c.zt(ty.func.v), a.code, b.code }), .ty = ty };
+                const a2 = try c.coerce(l.line, a, ty);
+                const b2 = try c.coerce(r.line, b, ty);
+                return .{ .code = try c.pr("(try rt.fnMerge({s}, {s}, c.a, {s}, {s}))", .{ try c.zt(ty.func.k), try c.zt(ty.func.v), a2.code, b2.code }), .ty = ty };
             },
         }
     }
@@ -2266,14 +2497,20 @@ pub const Compiler = struct {
     fn inCode(c: *Compiler, x: Ex, s: *Node, env: Env, path: ?*const Path) Err![]const u8 {
         switch (s.data) {
             .ident => |id| if (id.ref == .builtin) switch (id.ref.builtin) {
-                .nat => return if (x.ty.* == .int) c.pr("({s} >= 0)", .{x.code}) else if (x.ty.* == .unknown) "true" else "false",
-                .int => return if (x.ty.* == .int or x.ty.* == .unknown) "true" else "false",
-                .string_set => return if (x.ty.* == .str) c.pr("(!rt.isModel({s}))", .{x.code}) else if (x.ty.* == .unknown) "true" else "false",
+                .nat => return if (x.ty.* == .int) c.pr("({s} >= 0)", .{x.code}) else if (x.ty.* == .any) c.pr("({s} == .int and {s}.int >= 0)", .{ x.code, x.code }) else if (x.ty.* == .unknown) "true" else "false",
+                .int => return if (x.ty.* == .int or x.ty.* == .unknown) "true" else if (x.ty.* == .any) c.pr("({s} == .int)", .{x.code}) else "false",
+                .string_set => return if (x.ty.* == .str) c.pr("(!rt.isModel({s}))", .{x.code}) else if (x.ty.* == .any) c.pr("({s} == .str and !rt.isModel({s}.str))", .{ x.code, x.code }) else if (x.ty.* == .unknown) "true" else "false",
                 else => {},
             },
             .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .seq_set) {
                 switch (x.ty.*) {
                     .unknown => return "true",
+                    .any => {
+                        const e = try c.fresh("e");
+                        const inner = try c.inCode(.{ .code = e, .ty = t_any }, ap.args[0], env, path);
+                        const lbl = try c.fresh("b");
+                        return c.pr("({s}: {{ if ({s} != .seq) break :{s} false; for ({s}.seq) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, x.code, lbl, x.code, e, e, inner, lbl, lbl });
+                    },
                     .seq => |et| {
                         const e = try c.fresh("e");
                         const inner = try c.inCode(.{ .code = e, .ty = et }, ap.args[0], env, path);
@@ -2301,8 +2538,17 @@ pub const Compiler = struct {
                     else => return "false",
                 }
             },
-            .boolean_set => return if (x.ty.* == .boolean or x.ty.* == .unknown) "true" else "false",
+            .boolean_set => return if (x.ty.* == .boolean or x.ty.* == .unknown) "true" else if (x.ty.* == .any) c.pr("({s} == .boolean)", .{x.code}) else "false",
             .product => |xs| {
+                if (x.ty.* == .any) {
+                    var out: std.ArrayList(u8) = .empty;
+                    try out.print(c.a, "({s} == .seq and {s}.seq.len == {d}", .{ x.code, x.code, xs.len });
+                    for (xs, 0..) |e, i| {
+                        try out.print(c.a, " and {s}", .{try c.inCode(.{ .code = try c.pr("{s}.seq[{d}]", .{ x.code, i }), .ty = t_any }, e, env, path)});
+                    }
+                    try out.appendSlice(c.a, ")");
+                    return out.items;
+                }
                 if (x.ty.* != .tuple or x.ty.tuple.len != xs.len) {
                     if (x.ty.* == .unknown) return "true";
                     return "false";
@@ -2319,6 +2565,17 @@ pub const Compiler = struct {
                 switch (x.ty.*) {
                     .func => {},
                     .unknown => return "true",
+                    .any => {
+                        const dom = try c.expr(fs.dom, env, path, try c.mk(.{ .set = t_any }));
+                        const e = try c.fresh("e");
+                        const inner = try c.inCode(.{ .code = e, .ty = t_any }, fs.rng, env, path);
+                        const lbl = try c.fresh("b");
+                        if (!c.final) return "";
+                        const d2 = try c.coerce(fs.dom.line, dom, try c.mk(.{ .set = t_any }));
+                        return c.pr("({s}: {{ const _ks = rt.valDomain(c, {d}, {s}) catch break :{s} false; if (!rt.eql([]const rt.Val, _ks, {s})) break :{s} false; const _vs = switch ({s}) {{ .func => |fnv| fnv.vals, .seq => |qs| qs, else => break :{s} false }}; for (_vs) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{
+                            lbl, s.line, x.code, lbl, d2.code, lbl, x.code, lbl, e, e, inner, lbl, lbl,
+                        });
+                    },
                     .rec => |rfs| if (!isVariant(rfs)) {
                         // a function on the names of its fields
                         const dom = try c.expr(fs.dom, env, path, try c.mk(.{ .set = t_str }));
@@ -2358,6 +2615,17 @@ pub const Compiler = struct {
                 });
             },
             .record_set => |fs| {
+                if (x.ty.* == .any) {
+                    var out: std.ArrayList(u8) = .empty;
+                    try out.print(c.a, "({s} == .func and {s}.func.keys.len == {d}", .{ x.code, x.code, fs.len });
+                    for (fs, 0..) |f, i| {
+                        try out.print(c.a, " and {s}.func.keys[{d}] == .str and @intFromEnum({s}.func.keys[{d}].str) == {d} and {s}", .{
+                            x.code, i, x.code, i, f.id, try c.inCode(.{ .code = try c.pr("{s}.func.vals[{d}]", .{ x.code, i }), .ty = t_any }, f.e, env, path),
+                        });
+                    }
+                    try out.appendSlice(c.a, ")");
+                    return out.items;
+                }
                 if (x.ty.* == .func) {
                     var out: std.ArrayList(u8) = .empty;
                     try out.print(c.a, "({s}.keys.len == {d}", .{ x.code, fs.len });
@@ -2395,6 +2663,7 @@ pub const Compiler = struct {
                 const e = try c.fresh("e");
                 const inner = try c.inCode(.{ .code = e, .ty = elemOf(x.ty) }, u.e, env, path);
                 const lbl = try c.fresh("b");
+                if (x.ty.* == .any) return c.pr("({s}: {{ if ({s} != .set) break :{s} false; for ({s}.set) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, x.code, lbl, x.code, e, e, inner, lbl, lbl });
                 return c.pr("({s}: {{ for ({s}) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{ lbl, x.code, e, e, inner, lbl, lbl });
             },
             .binop => |b| switch (b.op) {
@@ -2402,6 +2671,7 @@ pub const Compiler = struct {
                     const lo = try c.intEx(b.l, env, path);
                     const hi = try c.intEx(b.r, env, path);
                     if (x.ty.* == .unknown) return "true";
+                    if (x.ty.* == .any) return c.pr("({s} == .int and {s}.int >= {s} and {s}.int <= {s})", .{ x.code, x.code, lo, x.code, hi });
                     if (x.ty.* != .int) return "false";
                     return c.pr("({s} >= {s} and {s} <= {s})", .{ x.code, lo, x.code, hi });
                 },
@@ -2411,8 +2681,16 @@ pub const Compiler = struct {
             else => {},
         }
         const st = try c.expr(s, env, path, try c.mk(.{ .set = x.ty }));
+        if (st.ty.* == .any) {
+            if (!c.final) return "";
+            return c.pr("rt.member(rt.Val, try rt.asSet(c, {d}, {s}), {s})", .{ s.line, st.code, try c.boxVal(x) });
+        }
         const et = try c.meet(s.line, x.ty, elemOf(st.ty));
         if (!c.final) return "";
+        if (et.* == .any) {
+            const st2 = try c.coerce(s.line, st, try c.mk(.{ .set = t_any }));
+            return c.pr("rt.member(rt.Val, {s}, {s})", .{ st2.code, try c.boxVal(x) });
+        }
         if (clash(elemOf(st.ty), et)) return c.fail(s.line, "type clash: {s} vs {s}", .{ try c.describe(x.ty), try c.describe(elemOf(st.ty)) });
         if (clash(x.ty, et)) {
             if (et.* == .seq) switch (x.ty.*) {
@@ -2438,11 +2716,13 @@ pub const Compiler = struct {
         switch (b) {
             .cardinality => {
                 const s = try c.expr(args[0], env, path, null);
+                if (s.ty.* == .any) return .{ .code = if (c.final) try c.pr("(try rt.valCard(c, {d}, {s}))", .{ n.line, s.code }) else "", .ty = t_int };
                 if (s.ty.* != .set and s.ty.* != .unknown) return c.fail(n.line, "Cardinality of a {s}", .{try c.describe(s.ty)});
                 return .{ .code = try c.pr("@as(i64, @intCast({s}.len))", .{s.code}), .ty = t_int };
             },
             .len => {
                 var s = try c.expr(args[0], env, path, null);
+                if (s.ty.* == .any) return .{ .code = if (c.final) try c.pr("(try rt.valLen(c, {d}, {s}))", .{ n.line, s.code }) else "", .ty = t_int };
                 if (s.ty.* == .tuple) return .{ .code = try c.pr("@as(i64, {d})", .{s.ty.tuple.len}), .ty = t_int };
                 if (s.ty.* == .func) s = try c.seqArg(n, args[0], env, path, null);
                 if (s.ty.* != .seq and s.ty.* != .unknown) return c.fail(n.line, "Len of a {s}", .{try c.describe(s.ty)});
@@ -2456,10 +2736,12 @@ pub const Compiler = struct {
                 };
                 if (arg.data == .app and arg.data.app.ref == .builtin and arg.data.app.ref.builtin == .seq_set) {
                     const inner = try c.expr(arg.data.app.args[0], env, path, null);
+                    if (inner.ty.* == .any) return .{ .code = if (c.final) try c.pr("((try rt.asSet(c, {d}, {s})).len == 0)", .{ n.line, inner.code }) else "", .ty = t_bool };
                     if (inner.ty.* != .set and inner.ty.* != .unknown) return c.fail(n.line, "Seq of a {s}", .{try c.describe(inner.ty)});
                     return .{ .code = try c.pr("({s}.len == 0)", .{inner.code}), .ty = t_bool };
                 }
                 const s = try c.expr(arg, env, path, null);
+                if (s.ty.* == .any) return .{ .code = if (c.final) try c.pr("blk: {{ _ = try rt.asSet(c, {d}, {s}); break :blk true; }}", .{ n.line, s.code }) else "", .ty = t_bool };
                 if (s.ty.* != .set and s.ty.* != .unknown) return c.fail(n.line, "IsFiniteSet of a {s}", .{try c.describe(s.ty)});
                 return .{ .code = "true", .ty = t_bool };
             },
@@ -2476,8 +2758,10 @@ pub const Compiler = struct {
                 const et = try c.join(n.line, elemOf(s1.ty), elemOf(s2.ty));
                 const st = try c.mk(.{ .seq = et });
                 if (!c.final) return .{ .code = "", .ty = st };
+                const s1c = try c.coerce(args[0].line, s1, st);
+                const s2c = try c.coerce(args[1].line, s2, st);
                 const en = try c.zt(et);
-                return .{ .code = try c.pr("@as([]const {s}, try std.mem.concat(c.a, {s}, &.{{ @as([]const {s}, {s}), @as([]const {s}, {s}) }}))", .{ en, en, en, s1.code, en, s2.code }), .ty = st };
+                return .{ .code = try c.pr("@as([]const {s}, try std.mem.concat(c.a, {s}, &.{{ @as([]const {s}, {s}), @as([]const {s}, {s}) }}))", .{ en, en, en, s1c.code, en, s2c.code }), .ty = st };
             },
             .append => {
                 const sq = try c.seqArg(n, args[0], env, path, expect);
@@ -2485,8 +2769,10 @@ pub const Compiler = struct {
                 const et = try c.join(n.line, elemOf(sq.ty), x.ty);
                 const st = try c.mk(.{ .seq = et });
                 if (!c.final) return .{ .code = "", .ty = st };
+                const sqc = try c.coerce(args[0].line, sq, st);
+                const xc = try c.coerce(args[1].line, x, et);
                 const en = try c.zt(et);
-                return .{ .code = try c.pr("(try rt.append({s}, c.a, @as([]const {s}, {s}), {s}))", .{ en, en, sq.code, x.code }), .ty = st };
+                return .{ .code = try c.pr("(try rt.append({s}, c.a, @as([]const {s}, {s}), {s}))", .{ en, en, sqc.code, xc.code }), .ty = st };
             },
             .head, .tail => {
                 const sq = try c.seqArg(n, args[0], env, path, if (b == .tail) expect else null);
@@ -2690,7 +2976,7 @@ pub const Compiler = struct {
                 }
                 if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l, env, path)) |i| {
                     if (x.op == .eq) {
-                        const v = try c.expr(x.r, env, path, c.vty[i]);
+                        var v = try c.expr(x.r, env, path, c.vty[i]);
                         try c.setVar(n.line, i, v.ty);
                         const nm = try c.fresh("n");
                         var p2 = try c.copyPath(path);
@@ -2698,9 +2984,10 @@ pub const Compiler = struct {
                         p2.same[i] = false;
                         const body = try c.cont(rest, &p2);
                         if (!c.final) return "";
+                        v = try c.coerce(n.line, v, c.vty[i]);
                         return c.pr("{{ const {s}: {s} = {s}; rt.touch({s}); {s}}} ", .{ nm, try c.zt(c.vty[i]), v.code, nm, body });
                     } else {
-                        const sv = try c.expr(x.r, env, path, try c.mk(.{ .set = c.vty[i] }));
+                        var sv = try c.expr(x.r, env, path, try c.mk(.{ .set = c.vty[i] }));
                         try c.setVar(n.line, i, elemOf(sv.ty));
                         const nm = try c.fresh("n");
                         var p2 = try c.copyPath(path);
@@ -2708,6 +2995,10 @@ pub const Compiler = struct {
                         p2.same[i] = false;
                         const body = try c.cont(rest, &p2);
                         if (!c.final) return "";
+                        if (sv.ty.* == .any) {
+                            sv = .{ .code = try c.pr("(try rt.asSet(c, {d}, {s}))", .{ x.r.line, sv.code }), .ty = try c.mk(.{ .set = t_any }) };
+                        }
+                        sv = try c.coerce(x.r.line, sv, try c.mk(.{ .set = c.vty[i] }));
                         return c.pr("for (@as([]const {s}, {s})) |{s}| {{ rt.touch({s}); {s}}} ", .{ try c.zt(c.vty[i]), sv.code, nm, nm, body });
                     }
                 };
@@ -2818,6 +3109,10 @@ pub const Compiler = struct {
         const preds = try c.a.alloc([]const u8, lv.preds.len);
         for (lv.preds, preds) |pd, *code| {
             const e = try c.expr(pd.node, try c.liveEnv(pd.env), null, t_bool);
+            if (e.ty.* == .any) {
+                code.* = if (c.final) try c.pr("(try rt.asBool(c, {d}, {s}))", .{ pd.node.line, e.code }) else "";
+                continue;
+            }
             if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(pd.node.line, "a temporal formula's state predicate is not a Boolean", .{});
             code.* = e.code;
         }
@@ -2863,6 +3158,10 @@ pub const Compiler = struct {
             if (cd.excluded or !cd.in_cfg) continue;
             c.cur_cand = i;
             const e = try c.expr(cd.node, null, null, t_bool);
+            if (e.ty.* == .any) {
+                code.* = if (c.final) try c.pr("(try rt.asBool(c, {d}, {s}))", .{ cd.node.line, e.code }) else "";
+                continue;
+            }
             if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(cd.node.line, "invariant {s} is not a Boolean", .{cd.name});
             code.* = e.code;
         }
@@ -2895,6 +3194,10 @@ pub const Compiler = struct {
         for (c.acands.items, acs) |cd, *code| {
             var pth = try c.stepPath();
             const e = try c.expr(cd.node, null, &pth, t_bool);
+            if (e.ty.* == .any) {
+                code.* = if (c.final) try c.pr("(try rt.asBool(c, {d}, {s}))", .{ cd.node.line, e.code }) else "";
+                continue;
+            }
             if (e.ty.* != .boolean and e.ty.* != .unknown) return c.fail(cd.node.line, "action constraint {s} is not a Boolean", .{cd.name});
             code.* = e.code;
         }
@@ -3119,6 +3422,46 @@ fn encodeValue(c: *Compiler, out: *std.ArrayList(u8), v: Value, t: T) Err!void {
             try putVar(out, a, f.vals.len);
             for (f.vals) |x| try encodeValue(c, out, x, ft.v);
         },
+        .any => switch (v) {
+            .boolean => {
+                try out.append(a, 0);
+                try encodeValue(c, out, v, t_bool);
+            },
+            .int => {
+                try out.append(a, 1);
+                try encodeValue(c, out, v, t_int);
+            },
+            .str, .model => {
+                try out.append(a, 2);
+                try encodeValue(c, out, v, t_str);
+            },
+            .set => |xs| {
+                try out.append(a, 3);
+                try putVar(out, a, xs.len);
+                for (xs) |x| try encodeValue(c, out, x, t_any);
+            },
+            .seq => |xs| {
+                try out.append(a, 4);
+                try putVar(out, a, xs.len);
+                for (xs) |x| try encodeValue(c, out, x, t_any);
+            },
+            .func => |f| {
+                const is_seq = f.keys.len == 0 or for (f.keys, 1..) |k, idx| {
+                    if (k != .int or k.int != @as(i64, @intCast(idx))) break false;
+                } else true;
+                if (is_seq) {
+                    try out.append(a, 4);
+                    try putVar(out, a, f.vals.len);
+                    for (f.vals) |x| try encodeValue(c, out, x, t_any);
+                } else {
+                    try out.append(a, 5);
+                    try putVar(out, a, f.keys.len);
+                    for (f.keys) |k| try encodeValue(c, out, k, t_any);
+                    try putVar(out, a, f.vals.len);
+                    for (f.vals) |x| try encodeValue(c, out, x, t_any);
+                }
+            },
+        },
         .unknown => return c.fail(0, "constant of unknown type", .{}),
     }
 }
@@ -3128,6 +3471,7 @@ fn encodeZero(c: *Compiler, out: *std.ArrayList(u8), t: T) Err!void {
     const a = c.a;
     switch (t.*) {
         .boolean, .int, .str, .model, .set, .seq => try out.append(a, 0),
+        .any => try out.appendSlice(a, &.{ 1, 0 }),
         .tuple => |ts| for (ts) |et| try encodeZero(c, out, et),
         .rec => |fs| {
             if (isVariant(fs)) try out.append(a, 0);

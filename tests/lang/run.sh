@@ -107,8 +107,8 @@ for c in "Shelf 1657 377" "Given 142 124"; do
 done
 for c in Shelf ShelfLend ShelfFull ShelfShrinks ShelfOut; do cmp_paths "$c" -config $c.cfg Shelf.tla; done
 for c in Given GivenLow; do cmp_paths "$c" -config $c.cfg Given.tla; done
-jcheck "a tuple with fields of two types stays in the interpreter" 'r["status"] == "setup-error" and "type clash" in r["message"]' "$T" -json -compiled Mixed.tla
-jcheck "the same, hybrid" 'r["status"] == "ok" and r["path"] == "interp" and r["distinct"] == 3' "$T" -json Mixed.tla
+cmp_paths "a tuple with fields of two types compiles via rt.Val" Mixed.tla
+jcheck "a tuple with fields of two types (compiled)" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 3' "$T" -json -compiled Mixed.tla
 
 # --- a violation, and then an error in the same state: the trace is still whole
 for w in 1 4; do jcheck "a violation before an error, $w workers" 'r["status"] == "invariant" and [s["action"] for s in r["trace"]] == [None, "Good"]' "$T" -json -interp -workers $w Late.tla; done
