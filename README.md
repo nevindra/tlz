@@ -7,7 +7,7 @@
 Reads your `.tla` and `.cfg` files as they are, gives the same answers as TLC,<br>
 and compiles your spec to native code when the state space gets big.
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [How it works](#how-it-works) · [Usage](#usage) · [What's supported](#whats-supported) · [Conformance](#conformance-checking) · [Roadmap](#roadmap)
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Usage](#usage) · [What's supported](#whats-supported) · [Conformance](#conformance-checking) · [Roadmap](#roadmap)
 
 </div>
 
@@ -70,8 +70,6 @@ zig build --release=fast        # zig-out/bin/tlz
 
 ## Benchmarks
 
-### Against warpspec 0.4.0 & everystate 0.4.12 (speed & peak RAM)
-
 Measured on an AMD Ryzen 7 9700X (8 cores / 16 threads, Linux) + NVIDIA GeForce RTX 4070 SUPER
 (for `warpspec --gpu`), 16 CPU threads, warm median of 3 runs (cached compiled binary for `tlz`).
 Peak RAM is process-tree maximum RSS (`ru_maxrss` via `wait4`; for GPU runs this is host RAM only,
@@ -107,47 +105,7 @@ Highlights:
 - **vs `everystate 0.4.12`:** `tlz` is **3×–67× faster** and uses **2.2×–18× less RAM** across every benchmark (and handles `10!` symmetry in 6 ms where `everystate` times out at >30 s).
 - **vs `warpspec 0.4.0`:** `tlz` beats `warpspec` CPU JIT on `FixedCounters` (4.5×), `SetHeavy14` (1.6× full / 10×+ with `-auto-symmetry`), `MCKVS_Small` with `-auto-symmetry`, `SymBench8` (133×), `SymBench10`, and `Simulate` (2.3×), and beats `warpspec` GPU on 6 of 7 benchmarks while using **1.4×–50× less host RAM**. On non-symmetric dynamic-state specs (`PaxosCommit`, `LamportMutex`, `EWD998`), `warpspec` CPU's Cranelift JIT still leads by ~1.7×–3.6×.
 
-### Production specs (vs everystate 0.4.6)
-
-17 specs and 217 configs from a private project (records, nested
-functions, recursive operators, VIEW, SYMMETRY, liveness), on a Ryzen 7 9700X (8 cores, 16
-threads, Linux), one config at a time with 12 workers. A model is a spec with all its configs;
-its states are those of its largest config. The configs run compiled, except those the
-interpreter finishes within its 2 s budget and 9 configs of Model A that use what the compiler
-does not take yet; with the binary already built:
-
-| model | configs | distinct states | tlz | everystate | speed-up |
-|---|---:|---:|---:|---:|---:|
-| Model A | 43 | 121,070,608 | **64 s** | 962 s | 15× |
-| Model B | 20 | 39,171,761 | **25 s** | 130 s | 5.2× |
-| Model C | 12 | 25,267,492 | **10 s** | 84 s | 8.6× |
-| Model D | 36 | 6,004,023 | **10 s** | 48 s | 5.0× |
-| Model E | 16 | 24,707,603 | **6 s** | 23 s | 4.0× |
-| Model F | 13 | 7,688,745 | **5 s** | 181 s | 37× |
-| Model G | 10 | 6,380,850 | **1 s** | 10 s | 7.1× |
-| all 217 configs | | | **2.1 min** (6.9 min with an empty cache) | 24.0 min | 11× |
-
-Model A's largest config, 121 million states: **25 s and 12.9 GB** in tlz, 393 s and 15.4 GB
-in everystate.
-
-Resources in the same runs. Peak memory is the largest of a model's configs; CPU time is the sum
-over its configs, all threads counted:
-
-| model | peak memory, tlz | peak memory, everystate | CPU time, tlz | CPU time, everystate |
-|---|---:|---:|---:|---:|
-| Model A | **12.9 GB** | 15.8 GB | **646 s** | 10,503 s |
-| Model B | 13.0 GB | **10.2 GB** | **257 s** | 1,429 s |
-| Model C | **3.2 GB** | 9.6 GB | **105 s** | 960 s |
-| Model D | 1.7 GB | **1.4 GB** | **92 s** | 523 s |
-| Model E | 6.3 GB | **4.1 GB** | **43 s** | 231 s |
-| Model F | **3.1 GB** | 6.1 GB | **32 s** | 2,125 s |
-| Model G | **0.8 GB** | 1.0 GB | **12 s** | 104 s |
-| all 217 configs | | | **20 min** | 265 min |
-
-tlz takes more memory than everystate on Models B, D and E, and less on the other four. It uses
-13× less CPU time in all.
-
-**tlaplus/Examples.** 122 models (exhaustive search, at most 5 s in TLC), one worker each, on a
+**tlaplus/Examples.** 122 public models (exhaustive search, at most 5 s in TLC), one worker each, on a
 4-core Linux machine. tlz runs 112 of them to the expected result; the others stop with an
 error that says why (action composition `\cdot`, `IOEnv`, and PROPERTY together with CONSTRAINT,
 which tlz now supports).
@@ -161,50 +119,6 @@ On the 112:
 
 State counts and exit codes are the same in both tools. Per-model data and the script that
 produces it are in [benchmarks/](benchmarks/everystate/RESULTS.md).
-
-## How it works
-
-```
-               ┌──────────────┐  done in < 2 s?  ┌────────┐
- Spec.tla ───▶ │ interpreter  │ ───────────────▶ │ result │
- Spec.cfg      └──────┬───────┘                  └────────┘
-                      │ no: state space is big        ▲
-                      ▼                               │
-               ┌──────────────┐   zig build-exe   ┌───┴─────────┐
-               │ TLA+ → Zig   │ ────────────────▶ │ native      │
-               │ compiler     │   (cached by      │ checker,    │
-               └──────────────┘    code hash)     │ all cores   │
-                                                  └─────────────┘
-```
-
-1. **The interpreter goes first.** Most configs are small. tlz gives the interpreter up to
-   `-budget` seconds (2 by default), which is often enough to finish before a compiler would have.
-2. **Big state spaces get compiled.** tlz infers a type for every variable and expression and
-   generates Zig: records become structs, finite-domain sets become `u64` `BitSet` or multi-word
-   `WideBitSet` (including variant record sets like `Message`), fixed-domain functions become inline
-   `DomFn` arrays, and `x' = e` becomes a plain assignment. Constant subexpressions are hoisted out
-   of the search.
-3. **All configs of a spec share one binary (when shapes match).** Constants, the invariants to
-   check and the deadlock setting are read at run time. The binary is cached by generated code hash,
-   so a later run starts right away. A spec with `PROPERTIES` gets one binary for each set of
-   properties and fairness conditions (they are compiled into it).
-4. **Lock-free search with dense bitmaps & batched prefetch.** Compact fixed-state spaces (`<= 2^28`
-   states) use a lock-free dense atomic bitmap (`DenseVisited`, up to 32 MiB in L3 cache) with zero
-   hashing and automatic hash-table fallback on overflow or counterexample replay. Larger spaces use
-   a lock-free 64-bit fingerprint table with 32-way batched `@prefetch` probing (`-fast`) and
-   zero-copy fixed-state frontier shards. Symmetry uses `O(N log N)` partition-refinement
-   canonicalization.
-5. **Liveness rides along.** With `PROPERTIES`, the search records the state graph (each state's
-   successors, which fairness actions step along each edge or are enabled, the truth of the
-   property's state predicates), then looks for a fair violation with an SCC search. Each time
-   the stored states have doubled, it also looks among the states already fully expanded, and
-   stops at once on a violation.
-
-The interpreter does not repeat work within a state. A definition without parameters, a call with
-small arguments and `f[n]` of a recursive function are each evaluated once per state, unless they
-read the next state. A constant too big to build ahead of the search is built the first time it
-is needed. A quantifier, filter or `CHOOSE` over many values runs in scratch memory, freed as it
-goes.
 
 ## Usage
 
@@ -426,29 +340,6 @@ Next:
 - [ ] Action composition `\cdot`
 - [ ] General temporal properties in the compiled path
 - [ ] Distributed checking across machines
-
-## Source layout
-
-| file | what it does |
-|---|---|
-| `src/lexer.zig`, `src/parser.zig` | Pratt parser that tracks columns, so that `/\` and `\/` junction lists work |
-| `src/ast.zig` | the syntax tree |
-| `src/modules.zig`, `src/stdlib.zig` | `EXTENDS` and `INSTANCE`, flattened into one module; the CommunityModules written in TLA+ |
-| `src/cfg.zig` | the `.cfg` reader |
-| `src/eval.zig` | name resolution, the evaluator, TLC-style action enumeration |
-| `src/value.zig` | canonical values, record shapes, structural hashing |
-| `src/symmetry.zig` | `SYMMETRY`: the permutation group and each state's representative |
-| `src/check.zig` | the interpreter's parallel BFS, invariants, traces and the liveness graph, with early liveness checks |
-| `src/liveness.zig` | flattens `PROPERTIES` and the spec's `WF`/`SF` conjuncts into state predicates, fairness actions and properties; the tableau of other formulas |
-| `src/graph.zig` | the state graph as plain data and the SCC search with fairness (Tarjan and Emerson–Lei); used by `check.zig` and, copied next to the generated code, by `rt.zig` |
-| `src/compile.zig` | type inference and Zig code generation, including the state predicates and fairness actions of `PROPERTIES` |
-| `src/rt.zig` | runtime for the generated checker, generic over the state type, including its liveness graph and early checks |
-| `src/conform.zig` | `tlz conform`: trace conformance checking (interpreter only) |
-| `src/evalcmd.zig` | `tlz eval`: an expression, an invariant in a state, or an action's successors |
-| `src/sim.zig` | `-simulate`: random behaviours (interpreter only) |
-| `src/mcp.zig` | `tlz mcp`: the MCP server, which runs tlz with `-json` for each tool call |
-| `src/hint.zig` | "did you mean" suggestions |
-| `src/main.zig` | command line, JSON output, hybrid driver |
 
 ## Acknowledgements
 
