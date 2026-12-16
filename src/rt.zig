@@ -44,6 +44,119 @@ pub fn Fn(comptime K: type, comptime V: type) type {
     };
 }
 
+/// 8-byte u64 bitset specialized to a small static sorted domain (1..64 elements).
+/// Value-typed (isFixedState == true), zero heap allocations, 1-instruction set ops.
+pub fn BitSet(comptime E: type, comptime dom_ptr: *const []const E) type {
+    return struct {
+        bits: u64 = 0,
+        pub const is_bitset = true;
+        pub const Elem = E;
+        pub inline fn domain() []const E {
+            return dom_ptr.*;
+        }
+        pub inline fn empty() @This() {
+            return .{ .bits = 0 };
+        }
+        pub inline fn full() @This() {
+            const n = dom_ptr.*.len;
+            return .{ .bits = if (n >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n)) - 1 };
+        }
+        pub inline fn bit(idx: usize) @This() {
+            return .{ .bits = @as(u64, 1) << @intCast(idx) };
+        }
+        pub inline fn hasBit(self: @This(), idx: usize) bool {
+            return (self.bits & (@as(u64, 1) << @intCast(idx))) != 0;
+        }
+        pub inline fn has(self: @This(), x: E) bool {
+            const idx = indexOf(E, dom_ptr.*, x) orelse return false;
+            return self.hasBit(idx);
+        }
+        pub inline fn cup(self: @This(), other: @This()) @This() {
+            return .{ .bits = self.bits | other.bits };
+        }
+        pub inline fn cap(self: @This(), other: @This()) @This() {
+            return .{ .bits = self.bits & other.bits };
+        }
+        pub inline fn minus(self: @This(), other: @This()) @This() {
+            return .{ .bits = self.bits & ~other.bits };
+        }
+        pub inline fn subseteq(self: @This(), other: @This()) bool {
+            return (self.bits & ~other.bits) == 0;
+        }
+        pub inline fn card(self: @This()) i64 {
+            return @intCast(@popCount(self.bits));
+        }
+        pub fn toSlice(self: @This(), a: std.mem.Allocator) std.mem.Allocator.Error![]const E {
+            const dom = dom_ptr.*;
+            const out = try a.alloc(E, @popCount(self.bits));
+            var m = self.bits;
+            var i: usize = 0;
+            while (m != 0) : (m &= m - 1) {
+                out[i] = dom[@ctz(m)];
+                i += 1;
+            }
+            return out;
+        }
+        pub fn fromSlice(xs: []const E) @This() {
+            const dom = dom_ptr.*;
+            var bits: u64 = 0;
+            for (xs) |x| {
+                if (indexOf(E, dom, x)) |idx| bits |= @as(u64, 1) << @intCast(idx);
+            }
+            return .{ .bits = bits };
+        }
+    };
+}
+
+/// Fixed-domain inline flat function `[D -> V]` for a static domain `D` of size `N`.
+/// Stores `vals: [N]V` inline with zero heap allocation on copy or EXCEPT, and keeps
+/// `isFixedState == true` whenever `V` is fixed-size.
+pub fn DomFn(comptime K: type, comptime dom_ptr: *const []const K, comptime N: usize, comptime V: type) type {
+    return struct {
+        vals: [N]V,
+        pub const is_dom_fn = true;
+        pub const Key = K;
+        pub const ValT = V;
+        pub const dom_len = N;
+        pub inline fn keys() []const K {
+            return dom_ptr.*;
+        }
+        pub inline fn applyKey(self: @This(), k: K) ?V {
+            const idx = indexOf(K, dom_ptr.*, k) orelse return null;
+            return self.vals[idx];
+        }
+        pub inline fn setAt(self: @This(), idx: usize, v: V) @This() {
+            var out = self;
+            out.vals[idx] = v;
+            return out;
+        }
+        pub fn toFn(self: @This(), a: std.mem.Allocator) std.mem.Allocator.Error!Fn(K, V) {
+            return .{ .keys = dom_ptr.*, .vals = try a.dupe(V, &self.vals) };
+        }
+    };
+}
+
+pub fn bitsetPowerset(comptime BS: type, a: std.mem.Allocator, s: BS) ![]const BS {
+    const k = @popCount(s.bits);
+    if (k > 20) return error.SubsetTooLarge;
+    const total = @as(usize, 1) << @intCast(k);
+    const out = try a.alloc(BS, total);
+    var sub_mask: u64 = s.bits;
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        out[i] = .{ .bits = sub_mask };
+        if (sub_mask == 0) break;
+        sub_mask = (sub_mask -% 1) & s.bits;
+    }
+    return normalize(BS, out);
+}
+
+pub fn bitsetBigUnion(comptime BS: type, s: []const BS) BS {
+    var u: u64 = 0;
+    for (s) |x| u |= x.bits;
+    return .{ .bits = u };
+}
+
 /// Dynamic tagged-union fallback for heterogeneous slots (e.g. Int | STRING,
 /// "none" | Rec, mixed tuple elements, recursive variants) so specs with
 /// heterogeneous fields still compile to native Zig instead of falling back to
@@ -99,7 +212,20 @@ pub fn toValS(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, n
             break :blk if (sh[0] == 'Q') .{ .seq = out } else .{ .set = normalize(Val, out) };
         },
         .@"struct" => |s| blk: {
-            if (comptime isFn(T)) {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const out = try a.alloc(Val, @popCount(v.bits));
+                var m = v.bits;
+                var idx: usize = 0;
+                while (m != 0) : (m &= m - 1) {
+                    out[idx] = try toValS(T.Elem, esh, a, names, dom[@ctz(m)]);
+                    idx += 1;
+                }
+                break :blk .{ .set = out };
+            } else if (comptime isDomFn(T)) {
+                break :blk try toValS(Fn(T.Key, T.ValT), sh, a, names, .{ .keys = T.keys(), .vals = &v.vals });
+            } else if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
                 const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
@@ -345,11 +471,26 @@ fn isFn(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_fn");
 }
 
+fn isBitSet(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_bitset");
+}
+
+fn isDomFn(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_dom_fn");
+}
+
 pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
     switch (@typeInfo(T)) {
         .bool => return std.math.order(@intFromBool(a), @intFromBool(b)),
         .int => return std.math.order(a, b),
         .@"enum" => return std.math.order(@backingInt(a), @backingInt(b)),
+        .array => |arr| {
+            for (a, b) |x, y| {
+                const o = cmp(arr.child, x, y);
+                if (o != .eq) return o;
+            }
+            return .eq;
+        },
         .pointer => |p| {
             if (a.len != b.len) return std.math.order(a.len, b.len);
             if (a.ptr == b.ptr) return .eq;
@@ -360,6 +501,22 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
             return .eq;
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) {
+                const ca = @popCount(a.bits);
+                const cb = @popCount(b.bits);
+                if (ca != cb) return std.math.order(ca, cb);
+                const diff = a.bits ^ b.bits;
+                if (diff == 0) return .eq;
+                const lowest = diff & (~diff +% 1);
+                return if ((a.bits & lowest) != 0) .lt else .gt;
+            }
+            if (comptime isDomFn(T)) {
+                for (a.vals, b.vals) |x, y| {
+                    const o = cmp(T.ValT, x, y);
+                    if (o != .eq) return o;
+                }
+                return .eq;
+            }
             inline for (s.field_names, s.field_types) |f, FT| {
                 const o = cmp(FT, @field(a, f), @field(b, f));
                 if (o != .eq) return o;
@@ -386,6 +543,15 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
 pub fn eql(comptime T: type, a: T, b: T) bool {
     switch (@typeInfo(T)) {
         .bool, .int, .@"enum" => return a == b,
+        .array => |arr| {
+            switch (@typeInfo(arr.child)) {
+                .bool, .int, .@"enum" => return std.mem.eql(arr.child, &a, &b),
+                else => {
+                    for (a, b) |x, y| if (!eql(arr.child, x, y)) return false;
+                    return true;
+                },
+            }
+        },
         .pointer => |p| {
             if (a.len != b.len) return false;
             if (a.ptr == b.ptr) return true;
@@ -398,6 +564,11 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
             }
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) return a.bits == b.bits;
+            if (comptime isDomFn(T)) {
+                for (a.vals, b.vals) |x, y| if (!eql(T.ValT, x, y)) return false;
+                return true;
+            }
             inline for (s.field_names, s.field_types) |f, FT| {
                 if (!eql(FT, @field(a, f), @field(b, f))) return false;
             }
@@ -428,8 +599,14 @@ pub fn zero(comptime T: type) T {
         .bool => return false,
         .int => return 0,
         .@"enum" => return @fromBackingInt(@intCast(0)),
+        .array => |arr| {
+            var v: T = undefined;
+            for (&v) |*e| e.* = zero(arr.child);
+            return v;
+        },
         .pointer => return &.{},
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) return .{ .bits = 0 };
             var v: T = undefined;
             inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = zero(FT);
             return v;
@@ -468,12 +645,23 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
         .bool => return mix(h, @intFromBool(v)),
         .int => return mix(h, @bitCast(@as(i64, v))),
         .@"enum" => return mix(h, @backingInt(v)),
+        .array => |arr| {
+            var x = mix(h, arr.len);
+            for (v) |e| x = hash(arr.child, x, e);
+            return x;
+        },
         .pointer => |p| {
             var x = mix(h, v.len);
             for (v) |e| x = hash(p.child, x, e);
             return x;
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) return mix(h, v.bits ^ 0x9e3779b97f4a7c15);
+            if (comptime isDomFn(T)) {
+                var x = mix(h, T.dom_len);
+                for (v.vals) |e| x = hash(T.ValT, x, e);
+                return x;
+            }
             var x = h;
             if (comptime @hasField(T, "$has")) {
                 x = hash(i64, x, v.@"$has");
@@ -597,12 +785,23 @@ fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
         .bool => return 1,
         .int => return varLen(zig(v)),
         .@"enum" => return varLen(encodeAtom(@backingInt(v))),
+        .array => |arr| {
+            var n: usize = 0;
+            for (v) |e| n += encodedLenImpl(arr.child, e, compact);
+            return n;
+        },
         .pointer => |p| {
             var n = varLen(v.len);
             for (v) |e| n += encodedLenImpl(p.child, e, compact);
             return n;
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) return varLen(v.bits);
+            if (comptime isDomFn(T)) {
+                var n: usize = 0;
+                for (v.vals) |e| n += encodedLenImpl(T.ValT, e, compact);
+                return n;
+            }
             if (comptime compact and isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -649,11 +848,22 @@ fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: 
         .bool => out.appendAssumeCapacity(@intFromBool(v)),
         .int => putVar(out, zig(v)),
         .@"enum" => putVar(out, encodeAtom(@backingInt(v))),
+        .array => |arr| {
+            for (v) |e| writeImpl(arr.child, out, e, compact);
+        },
         .pointer => |p| {
             putVar(out, v.len);
             for (v) |e| writeImpl(p.child, out, e, compact);
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) {
+                putVar(out, v.bits);
+                return;
+            }
+            if (comptime isDomFn(T)) {
+                for (v.vals) |e| writeImpl(T.ValT, out, e, compact);
+                return;
+            }
             if (comptime compact and isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -723,6 +933,11 @@ pub const Reader = struct {
                 return @bitCast((z >> 1) ^ (0 -% (z & 1)));
             },
             .@"enum" => return @fromBackingInt(@intCast(decodeAtom(r.getVar()))),
+            .array => |arr| {
+                var res: T = undefined;
+                for (&res) |*x| x.* = try r.readImpl(arr.child, a, compact);
+                return res;
+            },
             .pointer => |p| {
                 const n = r.getVar();
                 const xs = try a.alloc(p.child, n);
@@ -730,6 +945,12 @@ pub const Reader = struct {
                 return xs;
             },
             .@"struct" => |s| {
+                if (comptime isBitSet(T)) return .{ .bits = r.getVar() };
+                if (comptime isDomFn(T)) {
+                    var res: T = undefined;
+                    for (&res.vals) |*x| x.* = try r.readImpl(T.ValT, a, compact);
+                    return res;
+                }
                 if (comptime compact and isFn(T)) {
                     const KT = @typeInfo(@FieldType(T, "keys")).pointer.child;
                     const VT = @typeInfo(@FieldType(T, "vals")).pointer.child;
@@ -1119,7 +1340,21 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
             try w.writeAll("}");
         },
         .@"struct" => |s| {
-            if (comptime isFn(T)) {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                try w.writeAll("{");
+                var m = v.bits;
+                var first = true;
+                while (m != 0) : (m &= m - 1) {
+                    if (!first) try w.writeAll(", ");
+                    first = false;
+                    try print(T.Elem, dom[@ctz(m)], names, w);
+                }
+                try w.writeAll("}");
+                return;
+            } else if (comptime isDomFn(T)) {
+                return print(Fn(T.Key, T.ValT), .{ .keys = T.keys(), .vals = &v.vals }, names, w);
+            } else if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 // the empty function is <<>>
                 if (v.keys.len == 0) return w.writeAll("<<>>");
@@ -1256,10 +1491,16 @@ fn shapeEnd(comptime sh: []const u8) usize {
 fn hasIds(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .@"enum", .@"union" => true,
+        .array => |arr| hasIds(arr.child),
         .pointer => |p| hasIds(p.child),
-        .@"struct" => |s| inline for (s.field_types) |FT| {
-            if (hasIds(FT)) break true;
-        } else false,
+        .@"struct" => |s| blk: {
+            if (comptime isBitSet(T)) break :blk hasIds(T.Elem);
+            if (comptime isDomFn(T)) break :blk hasIds(T.Key) or hasIds(T.ValT);
+            inline for (s.field_types) |FT| {
+                if (hasIds(FT)) break :blk true;
+            }
+            break :blk false;
+        },
         else => false,
     };
 }
@@ -1282,6 +1523,34 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
             return if (sh[0] == 'S') normalize(pt.child, out) else out;
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                var out: u64 = 0;
+                var m = v.bits;
+                while (m != 0) : (m &= m - 1) {
+                    const mapped = try permute(T.Elem, esh, a, dom[@ctz(m)], p);
+                    const new_idx = indexOf(T.Elem, dom, mapped).?;
+                    out |= @as(u64, 1) << @intCast(new_idx);
+                }
+                return .{ .bits = out };
+            }
+            if (comptime isDomFn(T)) {
+                const ksh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                const vsh = comptime sh[1 + ksh.len ..][0..shapeEnd(sh[1 + ksh.len ..])];
+                var out: T = undefined;
+                if (comptime !hasIds(T.Key)) {
+                    for (0..T.dom_len) |i| out.vals[i] = try permute(T.ValT, vsh, a, v.vals[i], p);
+                    return out;
+                }
+                const dom = T.keys();
+                for (0..T.dom_len) |i| {
+                    const nk = try permute(T.Key, ksh, a, dom[i], p);
+                    const ni = indexOf(T.Key, dom, nk).?;
+                    out.vals[ni] = try permute(T.ValT, vsh, a, v.vals[i], p);
+                }
+                return out;
+            }
             if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -1387,6 +1656,23 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
             try w.writeAll(if (seq) ">>" else "}");
         },
         .@"struct" => |s| {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                try w.writeAll("{");
+                var m = v.bits;
+                var first = true;
+                while (m != 0) : (m &= m - 1) {
+                    if (!first) try w.writeAll(", ");
+                    first = false;
+                    try printS(T.Elem, esh, dom[@ctz(m)], names, w);
+                }
+                try w.writeAll("}");
+                return;
+            }
+            if (comptime isDomFn(T)) {
+                return printS(Fn(T.Key, T.ValT), sh, .{ .keys = T.keys(), .vals = &v.vals }, names, w);
+            }
             if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -1469,7 +1755,21 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
             try w.writeByte(']');
         },
         .@"struct" => |s| {
-            if (comptime isFn(T)) {
+            if (comptime isBitSet(T)) {
+                const dom = T.domain();
+                try w.writeByte('[');
+                var m = v.bits;
+                var first = true;
+                while (m != 0) : (m &= m - 1) {
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try printJson(T.Elem, dom[@ctz(m)], names, w);
+                }
+                try w.writeByte(']');
+                return;
+            } else if (comptime isDomFn(T)) {
+                return printJson(Fn(T.Key, T.ValT), .{ .keys = T.keys(), .vals = &v.vals }, names, w);
+            } else if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
                 if (v.keys.len == 0) return w.writeAll("[]");
