@@ -295,7 +295,7 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
     if (src_files.len > 1) for (src_files[1..]) |f| try argv.appendSlice(a, &.{ "-file", f.path });
     if (o.json) try argv.append(a, "-json");
     if (o.progress) try argv.append(a, "-progress");
-    if (o.fast) try argv.append(a, "-fast") else try argv.append(a, "-deterministic");
+    if (!o.fast) try argv.append(a, "-deterministic");
     if (o.trace_diff) try argv.append(a, "-trace-diff");
     if (o.simulate) {
         try argv.appendSlice(a, &.{

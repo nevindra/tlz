@@ -20,7 +20,6 @@ pub const Options = struct {
     threads: usize,
     check_deadlock: bool,
     io: std.Io,
-    stats: bool = false,
     /// give up (outcome .budget) once a level ends after this many seconds
     budget_s: ?f64 = null,
     /// temporal properties to check (builds the state graph while searching)
@@ -1733,12 +1732,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             break;
         }
 
-        const t_res0 = nowNs(opts.io);
         try visited.growOverloaded(32);
-        const t_res1 = nowNs(opts.io);
-        var fbytes: usize = 0;
-        for (prev_bufs.items) |b| fbytes += b.items.len;
-        const gen_before = res.generated;
         sh.frontier = frontier.items;
         sh.level = @intCast(res.depth);
         sh.cursor.store(0, .monotonic);
@@ -1787,16 +1781,6 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         for (workers) |*w| {
             res.generated += w.generated;
             w.generated = 0;
-        }
-        if (opts.stats) {
-            const t_end = nowNs(opts.io);
-            std.debug.print("level {d:>3}: frontier {d:>10} ({d:>6} MiB, {d:>4} B/state)  generated {d:>11}  expand {d:>7.2} s  resize {d:>6.2} s  visited {d:>10}/{d} slots ({d} MiB)\n", .{
-                res.depth,                                      frontier.items.len,
-                fbytes >> 20,                                   if (frontier.items.len > 0) fbytes / frontier.items.len else 0,
-                res.generated - gen_before,                     @as(f64, @floatFromInt(t_end - t_res1)) / 1e9,
-                @as(f64, @floatFromInt(t_res1 - t_res0)) / 1e9, visited.count.load(.monotonic),
-                visited.totalSlots(),                           visited.totalBytes() >> 20,
-            });
         }
         if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
             res.outcome = .bound;

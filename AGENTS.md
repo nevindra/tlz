@@ -22,11 +22,9 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 | Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips 2 s interpreter warm-up and hits the warm front-end cache (~2–6 ms startup); fails fast if Zig is missing |
 | Calibration / planted-bug / parameter sweeps | `tlz -json -const Guard=FALSE -const N=4 Spec.tla` | Repeatable `-const NAME=VALUE` (alias `-D`, or `NAME<-Def`) overrides `.cfg` without temp files; `-config -` reads cfg from stdin |
 | Parallel test suite (`t.Parallel()`, `pytest -n`) | `tlz -json -interp -workers 1 -timeout 30 Spec.tla` | Avoids `N × N` thread oversubscription when the outer test runner already runs specs concurrently |
-| Safety check with symmetric model-value `CONSTANTS` | `tlz -json -auto-symmetry -timeout 120 Spec.tla` | Soundly reduces state space & RAM by 10×–40,000× (automatically skipped if `PROPERTIES` or non-scalar `CHOOSE` is present) |
-| Safety check with phase-guarded dead variables | `tlz -json -auto-canonicalize -timeout 120 Spec.tla` | Static liveness analysis collapses stale dead variables under mode guards (alias `-auto-reduce`; reported in `tlz inspect` & `-v`) |
-| Safety check with independent concurrent actions | `tlz -json -por -timeout 120 Spec.tla` | Sound Partial Order Reduction (Sleep-Set + Peled C0–C3 Ample-Set; disabled under `PROPERTIES` or `VIEW`) |
+| Sound safety state-space reductions | `tlz -json -reduce -timeout 120 Spec.tla` | Enables all applicable sound safety reductions (`sym` orbit symmetry, `dead` variable canonicalization, `por` Sleep-Set/Ample-Set); select a subset with `-reduce=sym,dead,por` |
 | Need exact 1-worker counterexample tie-breaking | `tlz -json -deterministic -timeout 120 Spec.tla` | Keyed multi-worker BFS matches 1-worker violation order identically |
-| Huge / unbounded spec (bug hunting) | `tlz -json -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets; check `mode` and `propertiesNotChecked` |
+| Huge / unbounded spec (bug hunting) | `tlz sim -json -num 20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets (TLC alias: `-simulate num=20000 -depth 200`); check `mode` and `propertiesNotChecked` |
 | Inspect structure before editing | `tlz inspect -json Spec.tla` | Lists constants, variables, definitions, and cfg directives without searching |
 | Catch common spec bugs before checking | `tlz lint -json Spec.tla` | Static check for unprimed updates (`x = x + 1`), missing assignments, unused declarations, and shadowed names |
 | Debug why an action is disabled | `tlz eval -json --why-not Spec.tla 'Act' -state '…'` | Lists exact failing guard conjuncts with file, line, expression, and value |
@@ -39,7 +37,7 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
    states explored so far. It is not a proof.
 2. **Read the last line of stdout.** With `-json`, every check, simulation, `tlz eval`,
    `tlz conform`, `tlz inspect`, `tlz lint`, and `tlz cache`, errors included, ends with exactly one schema-2
-   JSON object on the last line. `--parse`, `--emit-zig` and `-help` print text only. With
+   JSON object on the last line. `-help` prints text only. With
    `-json=stream`, progress events come before it, one per line (`{"event":"progress",…}`).
 3. **Branch on the exit code or `status`.** See the table below.
 4. **For a violation, read `trace`.** Each step has the `action` that made it (`null` for the
@@ -174,7 +172,7 @@ action cannot happen in that state. Pass `--why-not` to include `failedGuards` (
 
 ## Simulation
 
-`tlz -json -simulate num=1000 -depth 100 -seed 7 Spec.tla` follows random behaviours and checks
+`tlz sim -json -num 1000 -depth 100 -seed 7 Spec.tla` (or TLC-compatible `tlz -json -simulate num=1000 -depth 100 -seed 7 Spec.tla`) follows random behaviours and checks
 invariants and deadlock on them. Use it to find bugs quickly in a state space too big to search.
 `"mode":"simulate"` with `"status":"ok"` means no error in the behaviours tried. It is not a
 proof, and PROPERTIES are not checked; they are listed under `propertiesNotChecked`. Simulation
@@ -190,7 +188,7 @@ States outside the model are still checked against the invariants.
 tlz with `-json` and returns its result object, both as text and as `structuredContent` (all six
 support `constants` overrides without editing `.cfg` files):
 
-- `tlz_check`: bounded by `timeout` (120 s default); supports `constants`, `autoSymmetry`, `autoCanonicalize`, `por`, `deterministic`;
+- `tlz_check`: bounded by `timeout` (120 s default); supports `constants`, `reduce` (`true` or `"sym,dead,por"`), `deterministic`;
 - `tlz_eval`: supports `whyNot: true` for guard failure breakdown and `constants`;
 - `tlz_simulate`: supports `constants`;
 - `tlz_conform`: supports `constants`;
@@ -217,18 +215,14 @@ claude mcp add tlz -- tlz mcp
 - `-config -` reads the `.cfg` from `stdin` (cannot be combined with `tlz conform -trace -`).
   Prefer `-const NAME=VALUE` (or `-D NAME=VALUE`) over copying/mutating `.cfg` files.
 - Fast parallel safety BFS is the default (exact counts on passing runs, valid shortest
-  counterexamples on violations, ~50% lower RAM via lazy parent replay; `-fast` is accepted for
-  compatibility). Pass `-deterministic` only if you need bit-for-bit identical violation
-  tie-breaking across `-workers N`.
-- `-auto-symmetry` is opt-in and 100% sound for safety/deadlock: it skips orbits that are broken by
-  other constants (e.g. a distinguished `Leader`) or non-scalar `CHOOSE`, and is disabled when
-  `PROPERTIES` are checked. Expect `distinct` to be the number of symmetry orbits rather than raw
-  states.
-- `-auto-canonicalize` (alias `-auto-reduce`) and `-por` are opt-in and 100% sound for
-  safety/deadlock: `-auto-canonicalize` collapses only variables provably never read before
-  overwrite under a mode guard (inspected via `tlz inspect` or `-v`), and `-por` combines
-  Godefroid Sleep-Set transition reduction with Peled C0–C3 Ample-Set state reduction (cleanly
-  disabled when `PROPERTIES` or `VIEW` are active).
+  counterexamples on violations, ~50% lower RAM via lazy parent replay). Pass `-deterministic` only
+  if you need bit-for-bit identical violation tie-breaking across `-workers N`.
+- `-reduce` (or `-reduce=sym,dead,por`, legacy aliases `-auto-symmetry`, `-auto-canonicalize`,
+  `-por`) is opt-in and 100% sound for safety/deadlock: `sym` detects symmetric model-value
+  `CONSTANTS` orbits (skipping broken orbits or non-scalar `CHOOSE`), `dead` collapses variables
+  provably never read before overwrite under a mode guard, and `por` applies Godefroid Sleep-Set +
+  Peled C0–C3 Ample-Set reduction. All three auto-disable when `PROPERTIES` (or unsafe `VIEW`) are
+  present; inspect detected rules via `tlz inspect` or `-v`.
 - `-coverage` and `-dumpTrace` run in the interpreter and cannot be combined with `-compiled`.
 - `-maxstates` is checked between chunks of states, so the count can go a little past N.
 - An `error` trace ends at the state that was being expanded. The failing expression was

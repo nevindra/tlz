@@ -30,6 +30,7 @@ const Prep = prep.Prep;
 const usage =
     \\Usage:
     \\  tlz [check] [options] SPEC
+    \\  tlz sim [options] SPEC
     \\  tlz eval [-config FILE|-] [-const K=V]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\  tlz conform -trace FILE|- [options] SPEC
     \\  tlz inspect [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
@@ -38,36 +39,31 @@ const usage =
     \\  tlz mcp                                  MCP server over stdio
     \\  tlz version                              print the version
     \\
-    \\Options:
+    \\Core options:
     \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
-    \\  -const NAME=VALUE        override a CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
+    \\  -const NAME=VALUE        override CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
     \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
     \\  -workers N | auto        worker threads (default: all cores; interp stays 1-thread until >=256 frontier)
     \\  -deadlock                do not check for deadlock
-    \\  -coverage                report distinct/generated counts per action
-    \\  -trace-diff              print only changed variables/fields in counterexample traces
-    \\  -dumpTrace itf|dot|mermaid FILE  export counterexample trace as ITF JSON, DOT, or Mermaid
+    \\  -seed N                  PRNG seed for RandomElement
+    \\
+    \\Bounds & output:
     \\  -maxstates N             stop after N distinct states (exit 98)
     \\  -maxdepth N              stop at BFS depth N (exit 98)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
     \\  -progress                report progress once a second
-    \\  -json                    print the result as one JSON object
-    \\  -json=stream             JSON progress lines, then the result object
-    \\  -simulate [num=N]        random behaviours instead of every state
-    \\  -depth N                 steps per simulated behaviour (default: 100)
-    \\  -seed N                  PRNG seed for -simulate and RandomElement
+    \\  -json[=stream]           schema-2 JSON result (with =stream, emit NDJSON progress lines first)
+    \\  -trace-diff              print only changed variables/fields in counterexample traces
+    \\  -dumpTrace itf|dot|mermaid FILE  export counterexample trace as ITF JSON, DOT, or Mermaid
+    \\  -coverage                report distinct/generated counts per action (interpreter)
+    \\
+    \\Engine & reduction:
+    \\  -reduce[=LIST]           sound safety reductions: all (default), or subset of sym,dead,por
     \\  -interp                  interpreter only (do not compile)
     \\  -compiled                compiled only (build or use cache)
-    \\  -fast                    parallel safety BFS (default; kept for compatibility)
     \\  -deterministic           match 1-worker violation tie-breaking across -workers N
-    \\  -auto-symmetry           auto-detect symmetric model-value CONSTANT sets (safety)
-    \\  -auto-canonicalize       collapse provably dead variables under mode guards (safety)
-    \\  -por                     sound Partial Order Reduction via Sleep-Set / Ample-Set (safety)
     \\  -budget SECS             interpreter time before compiling (default: 2)
-    \\  -v                       show the path taken (interp / compiled)
-    \\  --parse SPEC...          parse only
-    \\  --emit-zig DIR SPEC      write the generated Zig checker into DIR
-    \\  -version                 print the version
+    \\  -v                       show execution path and active reductions
     \\
     \\Exit codes:
     \\  0    no error found
@@ -80,6 +76,32 @@ const usage =
     \\  150  parse / semantic error
     \\  151  config / option error
     \\  255  evaluation error
+    \\
+;
+
+const sim_usage =
+    \\Usage:
+    \\  tlz sim [options] SPEC
+    \\
+    \\Randomly sample behaviours of SPEC and check invariants and deadlock.
+    \\(Also accepted as TLC-compatible `tlz -simulate [num=N] -depth N SPEC`.)
+    \\
+    \\Options:
+    \\  -num N                   number of random behaviours to simulate (default: 1000)
+    \\  -depth N                 max steps per behaviour (default: 100)
+    \\  -seed N                  PRNG seed for reproducible runs
+    \\  -workers N | auto        worker threads (default: all cores)
+    \\  -timeout SECS            stop after SECS seconds (exit 98)
+    \\  -deadlock                do not check for deadlock
+    \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
+    \\  -const NAME=VALUE        override CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
+    \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
+    \\  -interp                  interpreter only (do not compile)
+    \\  -compiled                compiled only (build or use cache)
+    \\  -progress                report progress once a second
+    \\  -json[=stream]           schema-2 JSON result (with =stream, emit NDJSON progress lines first)
+    \\  -trace-diff              print only changed variables/fields in counterexample traces
+    \\  -v                       show execution path
     \\
 ;
 
@@ -134,8 +156,6 @@ const Opts = struct {
     cfg_content: ?[]const u8 = null,
     const_overrides: []const []const u8 = &.{},
     spec: ?[]const u8 = null,
-    parse_only: bool = false,
-    stats: bool = false,
     emit_dir: ?[]const u8 = null,
     budget: ?f64 = null,
     json: bool = false,
@@ -169,6 +189,7 @@ const Opts = struct {
     dump_trace_fmt: ?[]const u8 = null,
     dump_trace_path: ?[]const u8 = null,
     simulate: bool = false,
+    sim_cmd: bool = false,
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
     seed: ?u64 = null,
@@ -247,7 +268,6 @@ fn runInterp(
         .threads = eff_workers,
         .check_deadlock = pr.check_deadlock,
         .io = io,
-        .stats = o.stats,
         .budget_s = ro.budget,
         .live = live,
         .coverage = o.coverage,
@@ -633,9 +653,35 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "auto-canonicalize", "auto-reduce", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
+const known_options = [_][]const u8{ "config", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "emit-zig", "simulate", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
-const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
+const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
+
+fn applyReduceList(o: *Opts, list: []const u8) ?[]const u8 {
+    if (list.len == 0) return "";
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |raw| {
+        const part = std.mem.trim(u8, raw, " \t");
+        if (std.mem.eql(u8, part, "all")) {
+            o.auto_symmetry = true;
+            o.auto_canonicalize = true;
+            o.por = true;
+        } else if (std.mem.eql(u8, part, "none")) {
+            o.auto_symmetry = false;
+            o.auto_canonicalize = false;
+            o.por = false;
+        } else if (std.mem.eql(u8, part, "sym") or std.mem.eql(u8, part, "symmetry")) {
+            o.auto_symmetry = true;
+        } else if (std.mem.eql(u8, part, "dead") or std.mem.eql(u8, part, "canonicalize")) {
+            o.auto_canonicalize = true;
+        } else if (std.mem.eql(u8, part, "por")) {
+            o.por = true;
+        } else {
+            return part;
+        }
+    }
+    return null;
+}
 
 pub fn main(init: std.process.Init) !u8 {
     return realMain(init) catch |e| {
@@ -663,7 +709,11 @@ fn realMain(init: std.process.Init) !u8 {
         while (it.next()) |dir| if (dir.len > 0) try inc_paths.append(a, dir);
     }
     var i: usize = 1;
-    if (i < args.len and std.mem.eql(u8, args[i], "check")) i += 1 else if (i < args.len and std.mem.eql(u8, args[i], "conform")) {
+    if (i < args.len and std.mem.eql(u8, args[i], "check")) i += 1 else if (i < args.len and std.mem.eql(u8, args[i], "sim")) {
+        o.simulate = true;
+        o.sim_cmd = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "conform")) {
         o.conform = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "eval")) {
@@ -805,6 +855,16 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             o.eval_state = args[i];
+        } else if (o.sim_cmd and eq(u8, name, "num")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-num needs a number";
+                break;
+            }
+            o.sim_num = std.fmt.parseInt(u64, args[i], 10) catch {
+                bad = "-num needs a non-negative number";
+                break;
+            };
         } else if (eq(u8, name, "simulate")) {
             o.simulate = true;
             if (i + 1 < args.len and (std.mem.startsWith(u8, args[i + 1], "num=") or std.mem.startsWith(u8, args[i + 1], "file="))) {
@@ -876,10 +936,6 @@ fn realMain(init: std.process.Init) !u8 {
             o.behavior = true;
         } else if (o.conform and eq(u8, name, "noconstraints")) {
             o.noconstraints = true;
-        } else if (eq(u8, name, "stats")) {
-            o.stats = true;
-        } else if (eq(u8, name, "parse")) {
-            o.parse_only = true;
         } else if (eq(u8, name, "json")) {
             o.json = true;
         } else if (eq(u8, name, "deadlock")) {
@@ -893,13 +949,21 @@ fn realMain(init: std.process.Init) !u8 {
             o.mode = .interp;
         } else if (eq(u8, name, "compiled")) {
             o.mode = .compiled;
-        } else if (eq(u8, name, "fast")) {
-            o.fast = true;
         } else if (eq(u8, name, "deterministic")) {
             o.fast = false;
+        } else if (eq(u8, name, "reduce")) {
+            o.auto_symmetry = true;
+            o.auto_canonicalize = true;
+            o.por = true;
+        } else if (std.mem.startsWith(u8, name, "reduce=")) {
+            if (applyReduceList(&o, name[7..])) |unk| {
+                bad = try std.fmt.allocPrint(a, "unknown -reduce mode '{s}'", .{unk});
+                bad_hint = "use -reduce (all), or -reduce=LIST with comma-separated values from: all, none, sym, dead, por";
+                break;
+            }
         } else if (eq(u8, name, "auto-symmetry")) {
             o.auto_symmetry = true;
-        } else if (eq(u8, name, "auto-canonicalize") or eq(u8, name, "auto-reduce")) {
+        } else if (eq(u8, name, "auto-canonicalize")) {
             o.auto_canonicalize = true;
         } else if (eq(u8, name, "por")) {
             o.por = true;
@@ -908,7 +972,7 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
             var hb: [4096]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &hb);
-            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else usage);
+            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else usage);
             try fw.interface.flush();
             return 0;
         } else {
@@ -993,6 +1057,7 @@ fn realMain(init: std.process.Init) !u8 {
         if (cfg_val != null) {
             var po = o.toPrep();
             po.auto_canonicalize = true;
+            po.por = true;
             const ipr = try a.create(Prep);
             // Quiet best-effort prepare so inspect reports dead-var / POR rules without failing on incomplete cfgs
             const silent_rep = Rep{ .a = a, .io = io, .json = false, .quiet = true };
@@ -1016,8 +1081,8 @@ fn realMain(init: std.process.Init) !u8 {
         return lint.run(a, io, .{ .spec = o.spec.?, .cfg_path = o.cfg_path, .cfg_content = o.cfg_content, .const_overrides = o.const_overrides, .search_paths = o.search_paths, .json = o.json });
     }
     if (o.spec == null) {
-        if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});
-        std.debug.print("{s}", .{usage});
+        if (o.json) return rep.failAt("config", 2, .{ .hint = if (o.sim_cmd) "tlz sim [options] SPEC.tla (see tlz sim -help)" else "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});
+        std.debug.print("{s}", .{if (o.sim_cmd) sim_usage else usage});
         return 2;
     }
 
@@ -1029,28 +1094,7 @@ fn realMain(init: std.process.Init) !u8 {
         o.mode = .interp;
     }
 
-    if (o.parse_only) {
-        var failed: u8 = 0;
-        for (paths.items) |path| {
-            const src = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 26)) catch {
-                std.debug.print("FAIL {s}: file not found\n", .{path});
-                failed = 150;
-                continue;
-            };
-            var diag: parser.Diag = .{};
-            if (parser.parse(a, src, &diag)) |m| {
-                var pb: [512]u8 = undefined;
-                var fw = std.Io.File.stdout().writer(io, &pb);
-                try fw.interface.print("ok   {s}: {d} definitions\n", .{ path, m.defs.len });
-                try fw.interface.flush();
-            } else |_| {
-                std.debug.print("FAIL {s}:{d}:{d}: {s} (near '{s}')\n", .{ path, diag.line, diag.col, diag.msg, diag.near });
-                failed = 150;
-            }
-        }
-        return failed;
-    }
-    if (paths.items.len > 1) return rep.failAt("config", 151, .{ .hint = "pass one SPEC file (or use --parse for several)" }, "unexpected extra spec argument '{s}'", .{paths.items[1]});
+    if (paths.items.len > 1) return rep.failAt("config", 151, .{ .hint = "pass one SPEC file" }, "unexpected extra spec argument '{s}'", .{paths.items[1]});
     if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
 
     if (o.emit_dir) |dir| {

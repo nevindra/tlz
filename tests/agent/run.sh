@@ -538,7 +538,8 @@ jcheck "issue #72: inspect reports deadVarRules in JSON" 'r["status"] == "ok" an
 dead_raw=$("$T" -json -interp "$ASDIR/DeadProto.tla" | tail -n 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["distinct"])')
 jcheck "issue #72: -auto-canonicalize reduces states (interp)" "r['status'] == 'ok' and r['distinct'] < $dead_raw and code == 0" "$T" -json -interp -auto-canonicalize "$ASDIR/DeadProto.tla"
 dead_can=$("$T" -json -interp -auto-canonicalize "$ASDIR/DeadProto.tla" | tail -n 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["distinct"])')
-jcheck "issue #72: -auto-reduce alias matches compiled == interp" "r['status'] == 'ok' and r['distinct'] == $dead_can and r['path'] == 'compiled' and code == 0" "$T" -json -compiled -auto-reduce "$ASDIR/DeadProto.tla"
+jcheck "issue #72: -reduce=dead matches compiled == interp" "r['status'] == 'ok' and r['distinct'] == $dead_can and r['path'] == 'compiled' and code == 0" "$T" -json -compiled -reduce=dead "$ASDIR/DeadProto.tla"
+jcheck "cli: -reduce (all) enables dead-var canonicalization cleanly" "r['status'] == 'ok' and r['distinct'] == $dead_can and code == 0" "$T" -json -interp -reduce "$ASDIR/DeadProto.tla"
 jcheck "issue #72: soundness negative - invariant reading dead var is NOT canonicalized (interp)" 'r["status"] == "invariant" and r["name"] == "InvReadsDead" and code == 12' "$T" -json -interp -auto-canonicalize -config "$ASDIR/DeadProtoBad.cfg" "$ASDIR/DeadProto.tla"
 jcheck "issue #72: soundness negative - invariant reading dead var is NOT canonicalized (compiled)" 'r["status"] == "invariant" and r["name"] == "InvReadsDead" and code == 12' "$T" -json -compiled -auto-canonicalize -config "$ASDIR/DeadProtoBad.cfg" "$ASDIR/DeadProto.tla"
 
@@ -572,17 +573,26 @@ jcheck "issue #54: soundness negative - catches interleaving-only bug (compiled)
 printf 'CONSTANTS N = 2\nINIT Init\nNEXT Next\nINVARIANT InvAll\nCHECK_DEADLOCK TRUE\n' > "$ASDIR/PorCountersDL.cfg"
 jcheck "issue #54: soundness - detects terminal deadlock under -por (compiled)" 'r["status"] == "deadlock" and len(r["trace"]) == 9 and code == 11' "$T" -json -compiled -por -config "$ASDIR/PorCountersDL.cfg" "$ASDIR/PorCounters.tla"
 
-# MCP autoCanonicalize + por
-mcp_red=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","mode":"interp","autoCanonicalize":true}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","config":"%s","mode":"interp","por":true}}}\n' "$ASDIR/DeadProto.tla" "$ASDIR/PorCounters.tla" "$ASDIR/PorCountersD.cfg" | "$T" mcp)
+# MCP reduce (unified) + legacy autoCanonicalize/por compat + tlz sim + removed legacy flags
+mcp_red=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","mode":"interp","reduce":true}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","config":"%s","mode":"interp","reduce":"por"}}}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","mode":"interp","autoCanonicalize":true}}}\n' "$ASDIR/DeadProto.tla" "$ASDIR/PorCounters.tla" "$ASDIR/PorCountersD.cfg" "$ASDIR/DeadProto.tla" | "$T" mcp)
 if echo "$mcp_red" | python3 -c "
 import sys, json
 lines = [json.loads(l) for l in sys.stdin if l.strip()]
-assert len(lines) == 2
+assert len(lines) == 3
 c1 = lines[0]['result']['structuredContent']
 c2 = lines[1]['result']['structuredContent']
+c3 = lines[2]['result']['structuredContent']
 assert c1['status'] == 'ok' and c1['distinct'] == $dead_can
 assert c2['status'] == 'ok' and c2['distinct'] == 21
-"; then ok "MCP autoCanonicalize and por"; else bad "MCP autoCanonicalize/por: $mcp_red"; fi
+assert c3['status'] == 'ok' and c3['distinct'] == $dead_can
+"; then ok "MCP reduce (unified + legacy compat)"; else bad "MCP reduce: $mcp_red"; fi
+
+jcheck "cli: -reduce (all) applies sym on symmetric spec" 'r["status"] == "invariant" and r["distinct"] == 3 and code == 12' "$T" -json -interp -reduce "$ASDIR/Sym.tla"
+jcheck "cli: -reduce (all) applies por when no sym/dead" 'r["status"] == "ok" and r["distinct"] == 21 and r["generated"] == 21 and code == 0' "$T" -json -interp -reduce -config "$ASDIR/PorCountersD.cfg" "$ASDIR/PorCounters.tla"
+jcheck "cli: unknown -reduce=bogus fails with exit 151 and hint" 'r["status"] == "setup-error" and r["kind"] == "config" and "hint" in r and code == 151' "$T" -json -reduce=bogus "$ASDIR/PorCounters.tla"
+jcheck "cli: tlz sim subcommand works with -num/-depth/-seed" 'r["status"] == "ok" and r["mode"] == "simulate" and r["traces"] == 5 and r["seed"] == 42 and code == 0' "$T" sim -json -num 5 -depth 10 -seed 42 "$ASDIR/PorCounters.tla"
+jcheck "cli: removed --parse flag rejected with exit 151" 'r["status"] == "setup-error" and r["kind"] == "config" and code == 151' "$T" -json --parse "$ASDIR/PorCounters.tla"
+jcheck "cli: removed -stats flag rejected with exit 151" 'r["status"] == "setup-error" and r["kind"] == "config" and code == 151' "$T" -json -stats "$ASDIR/PorCounters.tla"
 
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail
