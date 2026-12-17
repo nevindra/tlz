@@ -61,6 +61,8 @@ const usage =
     \\  -fast                    parallel safety BFS (default; kept for compatibility)
     \\  -deterministic           match 1-worker violation tie-breaking across -workers N
     \\  -auto-symmetry           auto-detect symmetric model-value CONSTANT sets (safety)
+    \\  -auto-canonicalize       collapse provably dead variables under mode guards (safety)
+    \\  -por                     sound Partial Order Reduction via Sleep-Set / Ample-Set (safety)
     \\  -budget SECS             interpreter time before compiling (default: 2)
     \\  -v                       show the path taken (interp / compiled)
     \\  --parse SPEC...          parse only
@@ -141,6 +143,8 @@ const Opts = struct {
     mode: Mode = .auto,
     fast: bool = true,
     auto_symmetry: bool = false,
+    auto_canonicalize: bool = false,
+    por: bool = false,
     verbose: bool = false,
     coverage: bool = false,
     conform: bool = false,
@@ -185,6 +189,8 @@ const Opts = struct {
             .eval_state = o.eval_state,
             .search_paths = o.search_paths,
             .auto_symmetry = o.auto_symmetry,
+            .auto_canonicalize = o.auto_canonicalize,
+            .por = o.por,
         };
     }
 };
@@ -477,7 +483,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const cache_dir = try cache.cacheDir(a, io, init.environ_map);
     var fast_key: ?[32]u8 = null;
     if (o.spec) |sp| {
-        if (cache.lookupFastCache(a, io, cache_dir, sp, o.cfg_path, o.cfg_content, o.no_deadlock, o.auto_symmetry, o.search_paths, o.const_overrides, &fast_key)) |hit| {
+        if (cache.lookupFastCache(a, io, cache_dir, sp, o.cfg_path, o.cfg_content, o.no_deadlock, o.auto_symmetry, o.auto_canonicalize, o.por, o.search_paths, o.const_overrides, &fast_key)) |hit| {
             note(o, "path=compiled (fast-cached)", .{});
             const sim_seed = o.seed orelse blk: {
                 var sb: [8]u8 = undefined;
@@ -507,6 +513,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     if (pc != 0) return pc;
     defer epr.deinit();
     if (epr.auto_sym_orbits > 0) note(o, "auto-symmetry: {d} orbit(s)", .{epr.auto_sym_orbits});
+    logReductionNotes(o, epr);
     if (epr.p.init.data == .boolean and !epr.p.init.data.boolean) return runInterp(a, io, o, epr, .{});
 
     var why: []const u8 = "";
@@ -626,7 +633,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
+const known_options = [_][]const u8{ "config", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "auto-canonicalize", "auto-reduce", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -892,6 +899,10 @@ fn realMain(init: std.process.Init) !u8 {
             o.fast = false;
         } else if (eq(u8, name, "auto-symmetry")) {
             o.auto_symmetry = true;
+        } else if (eq(u8, name, "auto-canonicalize") or eq(u8, name, "auto-reduce")) {
+            o.auto_canonicalize = true;
+        } else if (eq(u8, name, "por")) {
+            o.por = true;
         } else if (eq(u8, name, "v") or eq(u8, name, "verbose")) {
             o.verbose = true;
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
@@ -977,9 +988,25 @@ fn realMain(init: std.process.Init) !u8 {
             cfgp.applyOverrides(a, &cfg_val.?, o.const_overrides, &odiag) catch
                 return rep.failAt("config", 151, .{ .hint = "use -const NAME=VALUE or -const NAME<-Def" }, "-const: {s}", .{odiag.msg});
         }
+        var dead_rules: []const @import("reduce.zig").DeadRule = &.{};
+        var por_plan: ?@import("reduce.zig").PorPlan = null;
+        if (cfg_val != null) {
+            var po = o.toPrep();
+            po.auto_canonicalize = true;
+            const ipr = try a.create(Prep);
+            // Quiet best-effort prepare so inspect reports dead-var / POR rules without failing on incomplete cfgs
+            const silent_rep = Rep{ .a = a, .io = io, .json = false, .quiet = true };
+            if (prep.prepare(a, io, po, silent_rep, ipr)) |prc| {
+                if (prc == 0) {
+                    dead_rules = ipr.p.dead_rules;
+                    por_plan = ipr.p.por;
+                    ipr.deinit();
+                }
+            } else |_| {}
+        }
         var buf: [4096]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &buf);
-        try format.writeInspect(&fw.interface, &m, if (cfg_val) |*cv| cv else null, spath, o.json);
+        try format.writeInspect(&fw.interface, &m, if (cfg_val) |*cv| cv else null, spath, o.json, dead_rules, por_plan);
         try fw.interface.flush();
         return 0;
     }
@@ -1074,7 +1101,25 @@ fn realMain(init: std.process.Init) !u8 {
         if (pc != 0) return pc;
         defer pr.deinit();
         if (pr.auto_sym_orbits > 0) note(&o, "auto-symmetry: {d} orbit(s)", .{pr.auto_sym_orbits});
+        logReductionNotes(&o, pr);
         return runInterp(a, io, &o, pr, .{ .budget = o.budget });
     }
     return hybrid(init, &o);
+}
+
+fn logReductionNotes(o: *const Opts, pr: *const Prep) void {
+    if (!o.verbose) return;
+    if (pr.p.dead_rules.len > 0) {
+        note(o, "auto-canonicalize: {d} rule(s)", .{pr.p.dead_rules.len});
+        for (pr.p.dead_rules) |r| {
+            note(o, "  dead-var: {s} when {s}", .{ pr.p.var_names[r.var_idx], r.guard_text });
+        }
+    }
+    if (pr.p.por) |pp| {
+        note(o, "por: {d} action(s), {d} independent pair(s), {d} ample-eligible", .{
+            pp.actions.len,
+            pp.indep_pairs,
+            @popCount(pp.ample_ok),
+        });
+    }
 }

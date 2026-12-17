@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const ast = @import("ast.zig");
+const reduce = @import("reduce.zig");
 const E = @import("eval.zig");
 const V = @import("value.zig");
 const check = @import("check.zig");
@@ -57,6 +58,7 @@ pub const Rep = struct {
     a: std.mem.Allocator,
     io: std.Io,
     json: bool,
+    quiet: bool = false,
 
     /// kind: "parse", "config", "semantic", or "unsupported" (valid TLA+ tlz
     /// does not handle yet).
@@ -65,6 +67,7 @@ pub const Rep = struct {
     }
 
     pub fn failAt(r: Rep, kind: []const u8, code: u8, loc: Loc, comptime fmt: []const u8, args: anytype) u8 {
+        if (r.quiet) return code;
         const msg = std.fmt.allocPrint(r.a, fmt, args) catch "out of memory";
         if (r.json) {
             var buf: [4096]u8 = undefined;
@@ -653,7 +656,15 @@ pub fn dumpTraceFile(
 }
 
 /// Writes structured specification metadata for `tlz inspect`.
-pub fn writeInspect(w: *std.Io.Writer, m: *const ast.Module, cfg_opt: ?*const @import("cfg.zig").Config, spath: []const u8, json: bool) !void {
+pub fn writeInspect(
+    w: *std.Io.Writer,
+    m: *const ast.Module,
+    cfg_opt: ?*const @import("cfg.zig").Config,
+    spath: []const u8,
+    json: bool,
+    dead_rules: []const reduce.DeadRule,
+    por: ?reduce.PorPlan,
+) !void {
     if (json) {
         try w.writeAll("{\"status\":\"ok\",\"file\":");
         try rt.jsonStr(w, spath);
@@ -715,6 +726,25 @@ pub fn writeInspect(w: *std.Io.Writer, m: *const ast.Module, cfg_opt: ?*const @i
             }
             try w.print("],\"checkDeadlock\":{s}}}", .{if (c.check_deadlock) "true" else "false"});
         }
+        if (dead_rules.len > 0) {
+            try w.writeAll(",\"deadVarRules\":[");
+            for (dead_rules, 0..) |r, k| {
+                if (k > 0) try w.writeByte(',');
+                try w.writeAll("{\"variable\":");
+                try rt.jsonStr(w, m.variables[r.var_idx]);
+                try w.writeAll(",\"when\":");
+                try rt.jsonStr(w, r.guard_text);
+                try w.writeByte('}');
+            }
+            try w.writeByte(']');
+        }
+        if (por) |pp| {
+            try w.print(",\"por\":{{\"actions\":{d},\"independentPairs\":{d},\"ampleEligible\":{d}}}", .{
+                pp.actions.len,
+                pp.indep_pairs,
+                @popCount(pp.ample_ok),
+            });
+        }
         try jsonTail(w);
         try w.writeAll("}\n");
         return;
@@ -744,4 +774,17 @@ pub fn writeInspect(w: *std.Io.Writer, m: *const ast.Module, cfg_opt: ?*const @i
     }
     if (m.assumes.len > 0) try w.print("Assumes: {d}\n", .{m.assumes.len});
     if (m.instances.len > 0) try w.print("Instances: {d}\n", .{m.instances.len});
+    if (dead_rules.len > 0) {
+        try w.print("Dead-variable canonicalization rules ({d}):\n", .{dead_rules.len});
+        for (dead_rules) |r| {
+            try w.print("  {s} dead when {s}\n", .{ m.variables[r.var_idx], r.guard_text });
+        }
+    }
+    if (por) |pp| {
+        try w.print("Partial Order Reduction: {d} action(s), {d} independent pair(s), {d} ample-eligible\n", .{
+            pp.actions.len,
+            pp.indep_pairs,
+            @popCount(pp.ample_ok),
+        });
+    }
 }

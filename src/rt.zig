@@ -2542,7 +2542,7 @@ pub fn canonicalVal(comptime T: type, comptime sh: []const u8, a: std.mem.Alloca
 }
 
 /// The canonical orbit representative of a state under the SYMMETRY group.
-fn canonical(comptime S: type, a: std.mem.Allocator, st: S.State) !S.State {
+pub fn canonical(comptime S: type, a: std.mem.Allocator, st: S.State) !S.State {
     const fields = @typeInfo(S.State).@"struct";
     if (S.sym_orbits.len > 0) {
         const Ops = struct {
@@ -5196,6 +5196,9 @@ pub fn Search(comptime S: type) type {
         }
 
         pub fn run(opts: RunOpts) !Result(S) {
+            if (comptime @hasDecl(S, "has_por") and S.has_por and !S.has_live) {
+                return runPor(opts);
+            }
             const can_dense = (comptime has_dense) and
                 S.sym_orbits.len == 0 and S.sym_maps.len == 0 and
                 S.cactive.len == 0 and S.aactive.len == 0 and
@@ -5211,6 +5214,403 @@ pub fn Search(comptime S: type) type {
                 return runMode(replay_opts, false, true);
             }
             return runVisited(opts);
+        }
+
+        /// Compiled Partial Order Reduction BFS (Peled C0-C3 singleton Ample-Set +
+        /// Godefroid Sleep-Set) for safety & deadlock checking (#54).
+        fn runPor(opts: RunOpts) !Result(S) {
+            const nacts = S.por_nactions;
+            const all_mask: u64 = if (nacts == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(nacts)) - 1;
+            const fixed = comptime isFixedState(S.State);
+            const PorEntry = if (fixed)
+                struct { st: S.State, sleep: u64, todo: u64 }
+            else
+                struct { off: usize, end: usize, sleep: u64, todo: u64 };
+
+            var res = Result(S){};
+            var visited = try Visited.initOpts(1 << 16, true);
+            defer if (res.outcome != .ok and res.outcome != .bound) visited.deinit();
+            var sleep_map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+            defer sleep_map.deinit(pa);
+
+            var cur_q: std.ArrayList(PorEntry) = .empty;
+            defer cur_q.deinit(pa);
+            var next_q: std.ArrayList(PorEntry) = .empty;
+            defer next_q.deinit(pa);
+            var cur_buf: std.ArrayList(u8) = .empty;
+            defer cur_buf.deinit(pa);
+            var next_buf: std.ArrayList(u8) = .empty;
+            defer next_buf.deinit(pa);
+
+            var arena = std.heap.ArenaAllocator.init(pa);
+            defer arena.deinit();
+            var last_progress: f64 = 0;
+
+            const PorWorker = struct {
+                visited: *Visited,
+                sleep_map: *std.AutoHashMapUnmanaged(u64, u64),
+                next_q: *std.ArrayList(PorEntry),
+                next_buf: *std.ArrayList(u8),
+                res: *Result(S),
+                ctx: *Ctx = undefined,
+                cur_h: [nvars]u64 = undefined,
+                cur_fp: u64 = 0,
+                from_next: bool = false,
+                constrained: bool = false,
+                child_sleep: u64 = 0,
+                probe_only: bool = false,
+                generated: u64 = 0,
+                action_succs: u64 = 0,
+                action_fresh: u64 = 0,
+                distinct_added: u64 = 0,
+                stop: bool = false,
+
+                inline fn fpOf(w: *@This(), st: *const S.State, comptime same: comptime_int) u64 {
+                    var fp: u64 = fp_seed;
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                        const h = if (((same >> i) & 1) != 0) w.cur_h[i] else hash(FT, var_seed, @field(st.*, f));
+                        fp = mix(fp, h);
+                    }
+                    return normFp(fp);
+                }
+
+                fn copyState(st: *const S.State) ?S.State {
+                    if (comptime fixed) return st.*;
+                    var buf: std.ArrayList(u8) = .empty;
+                    defer buf.deinit(pa);
+                    var n: usize = 0;
+                    inline for (fields.field_names, fields.field_types) |f, FT| n += encodedLen(FT, @field(st.*, f));
+                    buf.ensureUnusedCapacity(pa, n) catch return null;
+                    inline for (fields.field_names, fields.field_types) |f, FT| write(FT, &buf, @field(st.*, f));
+                    var rd = Reader{ .b = buf.items };
+                    return rd.read(S.State, pa) catch null;
+                }
+
+                fn enqueue(w: *@This(), st: *const S.State, sleep: u64, todo: u64) !void {
+                    if (comptime fixed) {
+                        try w.next_q.append(pa, .{ .st = st.*, .sleep = sleep, .todo = todo });
+                    } else {
+                        const off = w.next_buf.items.len;
+                        var n: usize = 0;
+                        inline for (fields.field_names, fields.field_types) |f, FT| n += stateLen(FT, @field(st.*, f));
+                        try w.next_buf.ensureUnusedCapacity(pa, n);
+                        inline for (fields.field_names, fields.field_types) |f, FT| writeState(FT, w.next_buf, @field(st.*, f));
+                        try w.next_q.append(pa, .{ .off = off, .end = w.next_buf.items.len, .sleep = sleep, .todo = todo });
+                    }
+                }
+
+                pub fn emit(w: *@This(), st: S.State, comptime same: comptime_int, comptime _: u32) !void {
+                    if (w.stop) return;
+                    if (w.probe_only) {
+                        if (w.constrained and !try S.constraintOk(w.ctx, &st)) return;
+                        w.action_succs += 1;
+                        return;
+                    }
+                    w.generated += 1;
+                    w.action_succs += 1;
+                    const cmask: u64 = comptime changedMask(same);
+                    const fp = w.fpOf(&st, same);
+                    if (w.constrained and !try S.constraintOk(w.ctx, &st)) {
+                        if (try checkInv(w.ctx, &st, w.from_next, cmask)) |name| {
+                            w.res.outcome = .invariant;
+                            w.res.bad_invariant = name;
+                            w.res.bad_fp = fp;
+                            w.res.bad_parent = w.cur_fp;
+                            w.res.bad_out = true;
+                            w.res.bad_state = copyState(&st);
+                            w.stop = true;
+                        }
+                        return;
+                    }
+                    if (w.visited.needsGrow(fp, 1)) try w.visited.growOverloaded(1);
+                    if (w.visited.insert(fp, w.cur_fp)) {
+                        w.action_fresh += 1;
+                        w.distinct_added += 1;
+                        if (checkInv(w.ctx, &st, w.from_next, cmask) catch |e| {
+                            if (e == error.EvalFailed) {
+                                w.res.outcome = .eval_error;
+                                w.res.err_msg = pa.dupe(u8, w.ctx.err_msg) catch "";
+                                w.res.err_line = w.ctx.err_line;
+                                w.res.err_fp = w.cur_fp;
+                                w.stop = true;
+                                return e;
+                            }
+                            return e;
+                        }) |name| {
+                            w.res.outcome = .invariant;
+                            w.res.bad_invariant = name;
+                            w.res.bad_fp = fp;
+                            w.res.bad_parent = w.cur_fp;
+                            w.res.bad_out = false;
+                            w.res.bad_state = copyState(&st);
+                            w.stop = true;
+                            return;
+                        }
+                        if (w.child_sleep != 0) try w.sleep_map.put(pa, fp, w.child_sleep);
+                        try w.enqueue(&st, w.child_sleep, all_mask & ~w.child_sleep);
+                    } else if (w.sleep_map.getPtr(fp)) |old_ptr| {
+                        const old_s = old_ptr.*;
+                        const merged = old_s & w.child_sleep;
+                        if (merged != old_s) {
+                            const awaken = old_s & ~merged;
+                            old_ptr.* = merged;
+                            try w.enqueue(&st, merged, awaken);
+                        }
+                    }
+                }
+            };
+
+            var w = PorWorker{
+                .visited = &visited,
+                .sleep_map = &sleep_map,
+                .next_q = &next_q,
+                .next_buf = &next_buf,
+                .res = &res,
+                .constrained = S.cactive.len > 0,
+            };
+
+            // 1. Initial states
+            {
+                var c = Ctx{ .a = arena.allocator() };
+                w.ctx = &c;
+                S.init(&c, &w) catch |e| {
+                    if (e == error.EvalFailed) {
+                        if (res.outcome == .ok) {
+                            res.outcome = .eval_error;
+                            res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                            res.err_line = c.err_line;
+                        }
+                    } else return e;
+                };
+                res.generated += w.generated;
+                res.distinct += w.distinct_added;
+                w.generated = 0;
+                w.distinct_added = 0;
+                if (res.outcome != .ok) {
+                    if (res.outcome == .invariant and res.bad_state != null) {
+                        const one = try pa.alloc(S.State, 1);
+                        one[0] = res.bad_state.?;
+                        res.trace = one;
+                    }
+                    return res;
+                }
+            }
+
+            // 2. Level-by-level POR BFS
+            w.from_next = true;
+            var arena_states: usize = 0;
+            while (true) {
+                std.mem.swap(std.ArrayList(PorEntry), &cur_q, &next_q);
+                next_q.clearRetainingCapacity();
+                if (comptime !fixed) {
+                    std.mem.swap(std.ArrayList(u8), &cur_buf, &next_buf);
+                    next_buf.clearRetainingCapacity();
+                }
+
+                const level_count = cur_q.items.len;
+                if (level_count > 0) res.depth += 1;
+                if (res.outcome != .ok or level_count == 0) {
+                    res.queue_left = level_count;
+                    break;
+                }
+                if (opts.progress) progress(opts, &last_progress, &res, level_count);
+                const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
+                    .maxdepth
+                else if (opts.max_states != null and res.distinct >= opts.max_states.?)
+                    .maxstates
+                else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
+                    .timeout
+                else
+                    .none;
+                if (stop_at != .none) {
+                    res.outcome = .bound;
+                    res.bound = stop_at;
+                    res.queue_left = level_count;
+                    break;
+                }
+
+                for (cur_q.items, 0..) |*entry, qi| {
+                    if ((qi & 255) == 0 and (opts.max_states != null or opts.deadline_ns != null)) {
+                        const b: Bound = if (opts.max_states != null and res.distinct + w.distinct_added >= opts.max_states.?)
+                            .maxstates
+                        else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
+                            .timeout
+                        else
+                            .none;
+                        if (b != .none) {
+                            res.outcome = .bound;
+                            res.bound = b;
+                            res.generated += w.generated;
+                            res.distinct += w.distinct_added;
+                            res.queue_left = (level_count - qi) + next_q.items.len;
+                            return res;
+                        }
+                    }
+
+                    arena_states += 1;
+                    if (arena_states >= 32) {
+                        arena_states = 0;
+                        _ = arena.reset(.retain_capacity);
+                    }
+                    var c = Ctx{ .a = arena.allocator() };
+                    w.ctx = &c;
+
+                    var dyn_st: S.State = undefined;
+                    const s_ptr: *const S.State = if (comptime fixed) &entry.st else blk: {
+                        var rd = Reader{ .b = cur_buf.items[entry.off..entry.end] };
+                        dyn_st = try rd.readState(S.State, c.a);
+                        break :blk &dyn_st;
+                    };
+
+                    var cfp: u64 = fp_seed;
+                    inline for (fields.field_names, fields.field_types, 0..) |f, FT, i| {
+                        w.cur_h[i] = hash(FT, var_seed, @field(s_ptr.*, f));
+                        cfp = mix(cfp, w.cur_h[i]);
+                    }
+                    w.cur_fp = normFp(cfp);
+
+                    const is_full = (entry.todo == (all_mask & ~entry.sleep));
+                    var any_enabled = false;
+                    var todo = entry.todo;
+                    var ample_hit = false;
+
+                    // Phase A: Singleton Ample-Set (Peled C0-C3)
+                    if (is_full and entry.sleep == 0 and S.por_ample_ok != 0) {
+                        var cand_bits = S.por_ample_ok & todo;
+                        while (cand_bits != 0) : (cand_bits &= cand_bits - 1) {
+                            const k: usize = @ctz(cand_bits);
+                            const kbit: u64 = @as(u64, 1) << @intCast(k);
+                            w.child_sleep = 0;
+                            w.action_succs = 0;
+                            w.action_fresh = 0;
+                            w.probe_only = false;
+                            S.nextAction(&c, s_ptr, &w, k) catch |e| {
+                                if (e == error.EvalFailed) {
+                                    if (res.outcome == .ok) {
+                                        res.outcome = .eval_error;
+                                        res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                                        res.err_line = c.err_line;
+                                        res.err_fp = w.cur_fp;
+                                    }
+                                    w.stop = true;
+                                    break;
+                                }
+                                return e;
+                            };
+                            if (w.stop) break;
+                            todo &= ~kbit;
+                            if (w.action_succs > 0) {
+                                any_enabled = true;
+                                if (w.action_fresh > 0) {
+                                    ample_hit = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Phase B: Sleep-Set expansion
+                    if (!w.stop and !ample_hit) {
+                        var cur_sleep = entry.sleep | (entry.todo & ~todo);
+                        var rem = todo;
+                        while (rem != 0) : (rem &= rem - 1) {
+                            const k: usize = @ctz(rem);
+                            const kbit: u64 = @as(u64, 1) << @intCast(k);
+                            w.child_sleep = if (is_full) (cur_sleep & S.por_indep[k]) else 0;
+                            w.action_succs = 0;
+                            w.action_fresh = 0;
+                            w.probe_only = false;
+                            S.nextAction(&c, s_ptr, &w, k) catch |e| {
+                                if (e == error.EvalFailed) {
+                                    if (res.outcome == .ok) {
+                                        res.outcome = .eval_error;
+                                        res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                                        res.err_line = c.err_line;
+                                        res.err_fp = w.cur_fp;
+                                    }
+                                    w.stop = true;
+                                    break;
+                                }
+                                return e;
+                            };
+                            if (w.stop) break;
+                            if (w.action_succs > 0) any_enabled = true;
+                            if (is_full) cur_sleep |= kbit;
+                        }
+                    }
+
+                    // Phase C: Sound deadlock verification
+                    if (!w.stop and S.check_deadlock and is_full and !any_enabled) {
+                        var slept_enabled = false;
+                        var sm = entry.sleep;
+                        while (sm != 0 and !slept_enabled) : (sm &= sm - 1) {
+                            const k: usize = @ctz(sm);
+                            w.action_succs = 0;
+                            w.probe_only = true;
+                            S.nextAction(&c, s_ptr, &w, k) catch |e| {
+                                if (e == error.EvalFailed) {
+                                    if (res.outcome == .ok) {
+                                        res.outcome = .eval_error;
+                                        res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                                        res.err_line = c.err_line;
+                                        res.err_fp = w.cur_fp;
+                                    }
+                                    w.stop = true;
+                                    break;
+                                }
+                                return e;
+                            };
+                            if (w.action_succs > 0) slept_enabled = true;
+                        }
+                        w.probe_only = false;
+                        if (!w.stop and !slept_enabled) {
+                            res.outcome = .deadlock;
+                            res.bad_fp = w.cur_fp;
+                            res.bad_parent = w.cur_fp;
+                            res.bad_state = PorWorker.copyState(s_ptr);
+                            w.stop = true;
+                        }
+                    }
+
+                    if (w.stop) break;
+                }
+
+                res.generated += w.generated;
+                res.distinct += w.distinct_added;
+                w.generated = 0;
+                w.distinct_added = 0;
+                if (w.stop) break;
+            }
+
+            // 3. Rebuild counterexample trace
+            if (res.bad_out and res.outcome == .invariant) {
+                if (res.bad_parent == 0) {
+                    if (pa.alloc(S.State, 1)) |one| {
+                        one[0] = res.bad_state.?;
+                        res.trace = one;
+                    } else |_| {}
+                } else if (visited.path(pa, res.bad_parent)) |fps| {
+                    const all = try pa.alloc(u64, fps.len + 1);
+                    @memcpy(all[0..fps.len], fps);
+                    all[fps.len] = normFp(res.bad_fp);
+                    var labs: []u32 = &.{};
+                    res.trace = replayL(all, pa, &labs) catch null;
+                    if (res.trace != null) res.trace_labels = labs;
+                } else |_| {}
+            } else if (res.outcome == .invariant or res.outcome == .deadlock) {
+                if (visited.path(pa, res.bad_fp)) |fps| {
+                    var labs: []u32 = &.{};
+                    res.trace = replayL(fps, pa, &labs) catch null;
+                    if (res.trace != null) res.trace_labels = labs;
+                } else |_| {}
+            } else if (res.outcome == .eval_error and res.err_fp != 0) {
+                if (visited.path(pa, res.err_fp)) |fps| {
+                    var labs: []u32 = &.{};
+                    res.trace = replayL(fps, pa, &labs) catch null;
+                    if (res.trace != null) res.trace_labels = labs;
+                } else |_| {}
+            }
+            return res;
         }
 
         fn runVisited(opts: RunOpts) !Result(S) {

@@ -15,6 +15,7 @@ const ast = @import("ast.zig");
 const E = @import("eval.zig");
 const V = @import("value.zig");
 const L = @import("liveness.zig");
+const reduce = @import("reduce.zig");
 const rt = @import("rt.zig");
 const Node = ast.Node;
 const Value = V.Value;
@@ -4475,6 +4476,8 @@ pub const Compiler = struct {
         acts: []const []const u8 = &.{},
         /// the cfg's VIEW, over s
         view: ?Ex = null,
+        /// #54 (-por): compiled per-action bodies for top-level Next disjuncts
+        por_acts: []const []const u8 = &.{},
     };
 
     /// An interpreter environment (values bound by \A over constant sets) as
@@ -4624,6 +4627,23 @@ pub const Compiler = struct {
             code.* = e.code;
         }
         var parts = Parts{ .init = init, .next = next, .invs = invs, .acs = acs };
+        if (c.final) if (c.p.por) |pp| {
+            const pacts = try c.a.alloc([]const u8, pp.actions.len);
+            for (pp.actions, pacts) |anode, *code| {
+                var pa = try c.freshPath();
+                c.lab_on = true;
+                c.lab = 0;
+                c.lab_branch = false;
+                c.lab_fixed = false;
+                c.lab_root = E.coverageRoot(c.p);
+                code.* = c.act(anode, null, null, &pa) catch |e| {
+                    c.lab_on = false;
+                    return e;
+                };
+                c.lab_on = false;
+            }
+            parts.por_acts = pacts;
+        };
         if (c.p.view) |vn| {
             parts.view = try c.expr(vn, null, null, null);
             if (c.final and !known(parts.view.?.ty)) return c.fail(vn.line, "cannot infer the type of the VIEW", .{});
@@ -5860,9 +5880,20 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.appendSlice(a, c.globals.items);
     try out.print(a, "\npub fn loadConsts(r: *rt.Reader, al: std.mem.Allocator) !void {{\n    rt.touch(r);\n    rt.touch(al);\n{s}}}\n", .{load.items});
     try out.print(a, "\npub fn setup(c: *rt.Ctx) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n{s}{s}}}\n", .{ wide_setup.items, c.setup.items });
-    try emitDensePack(c, &out, parts.view != null);
+    try emitDensePack(c, &out, parts.view != null or c.p.dead_rules.len > 0 or c.p.por != null);
     try out.print(a, "\npub fn init(c: *rt.Ctx, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.init});
     try out.print(a, "pub fn next(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.next});
+    if (c.p.por) |pp| {
+        try out.print(a, "pub const has_por = true;\npub const por_nactions: usize = {d};\npub const por_ample_ok: u64 = 0x{x};\npub const por_indep = [_]u64{{ ", .{ pp.actions.len, pp.ample_ok });
+        for (pp.indep) |m| try out.print(a, "0x{x}, ", .{m});
+        try out.appendSlice(a, "};\npub fn nextAction(c: *rt.Ctx, s: *const State, w: anytype, act: usize) anyerror!void {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    switch (act) {\n");
+        for (parts.por_acts, 0..) |code, ai| {
+            try out.print(a, "        {d} => {{ {s} }},\n", .{ ai, code });
+        }
+        try out.appendSlice(a, "        else => unreachable,\n    }\n}\n\n");
+    } else {
+        try out.appendSlice(a, "pub const has_por = false;\n\n");
+    }
     // the names of Next's actions, for traces
     try out.appendSlice(a, "pub fn labelName(l: u32) []const u8 {\n    return switch (l) {\n");
     for (c.labs_used.items) |l| try out.print(a, "        {d} => {s},\n", .{ l, try quoted(a, E.labelName(c.p, l, a)) });
@@ -5917,13 +5948,46 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.appendSlice(a, "        else => return error.NotAnActionConstraint,\n    }\n}\n\n");
     try out.appendSlice(a, "pub fn actionOk(c: *rt.Ctx, s: *const State, t: *const State) anyerror!bool {\n    for (aactive) |i| if (!try aholds(c, s, t, i)) return false;\n    return true;\n}\n\n");
     // VIEW (its value's hash) and SYMMETRY (the group's permutations, from the cfg)
-    try out.print(a, "pub const has_view = {};\n", .{parts.view != null});
+    const has_dead_view = parts.view == null and c.p.dead_rules.len > 0;
+    try out.print(a, "pub const has_view = {};\n", .{parts.view != null or has_dead_view});
     try out.appendSlice(a, "pub fn view(c: *rt.Ctx, s: *const State, h: u64) anyerror!u64 {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n");
     if (parts.view) |v| {
         var vsh: std.ArrayList(u8) = .empty;
         try c.shape(&vsh, v.ty);
         const vt = try c.zt(v.ty);
         try out.print(a, "    const vv = {s};\n    const cv = if (sym_orbits.len > 0 or sym_maps.len > 0) try rt.canonicalVal({s}, \"{s}\", c.a, vv, sym_orbits, sym_maps) else vv;\n    return rt.hash({s}, h, cv);\n}}\n\n", .{ v.code, vt, vsh.items, vt });
+    } else if (has_dead_view) {
+        try out.appendSlice(a, "    const cs = if (sym_orbits.len > 0 or sym_maps.len > 0) try rt.canonical(@This(), c.a, s.*) else s.*;\n    var fp: u64 = 0x5eed_7a1a;\n");
+        for (c.p.var_names, 0..) |vname, vi| {
+            const fzt = try c.varFieldZt(vi);
+            var has_rule = false;
+            var cond_buf: std.ArrayList(u8) = .empty;
+            for (c.p.dead_rules) |r| {
+                if (r.var_idx != vi) continue;
+                const gv_ty = c.vty[r.guard_var];
+                const compat = switch (gv_ty.*) {
+                    .boolean => r.guard_val == .boolean,
+                    .int => r.guard_val == .int,
+                    .str => r.guard_val == .str or r.guard_val == .model,
+                    .model => r.guard_val == .model,
+                    .any => true,
+                    else => false,
+                };
+                if (!compat) continue;
+                if (has_rule) try cond_buf.appendSlice(a, " or ");
+                has_rule = true;
+                const gv_expr = try c.readVarExpr("(&cs)", r.guard_var);
+                const gv_zt = try c.zt(gv_ty);
+                const gv_lit = try c.lit(r.guard_val, gv_ty);
+                try cond_buf.print(a, "rt.eql({s}, {s}, {s})", .{ gv_zt, gv_expr, gv_lit });
+            }
+            if (has_rule) {
+                try out.print(a, "    fp = rt.mix(fp, if ({s}) @as(u64, 0x{x}) else rt.hash({s}, h, cs.@\"{s}\"));\n", .{ cond_buf.items, reduce.deadSentinel(vi), fzt, vname });
+            } else {
+                try out.print(a, "    fp = rt.mix(fp, rt.hash({s}, h, cs.@\"{s}\"));\n", .{ fzt, vname });
+            }
+        }
+        try out.appendSlice(a, "    return fp;\n}\n\n");
     } else try out.appendSlice(a, "    return h;\n}\n\n");
     try out.appendSlice(a, "pub var sym_orbits: []const []const u32 = &.{};\npub var sym_maps: []const []const u32 = &.{};\n\n");
     try out.appendSlice(a, c.fn_decls.items);

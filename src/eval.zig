@@ -11,6 +11,7 @@ const std = @import("std");
 const hint = @import("hint.zig");
 const ast = @import("ast.zig");
 const Sym = @import("symmetry.zig");
+const reduce = @import("reduce.zig");
 const V = @import("value.zig");
 const Value = V.Value;
 const Node = ast.Node;
@@ -95,6 +96,10 @@ pub const Program = struct {
     postcondition_name: []const u8 = "",
     /// SYMMETRY (cfg): the permutation group (see symmetry.zig)
     sym: Sym.Group = .{},
+    /// #72 (-auto-canonicalize): provably sound dead-variable canonicalization rules
+    dead_rules: []const reduce.DeadRule = &.{},
+    /// #54 (-por): sound static Partial Order Reduction plan (Sleep-Set + Ample-Set)
+    por: ?reduce.PorPlan = null,
     /// RandomElement's generator (-seed)
     seed: u64 = 0,
     /// TLCGet("config"): how the run searches

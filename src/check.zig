@@ -8,6 +8,7 @@
 const std = @import("std");
 const V = @import("value.zig");
 const Sym = @import("symmetry.zig");
+const reduce = @import("reduce.zig");
 const ast = @import("ast.zig");
 const E = @import("eval.zig");
 const L = @import("liveness.zig");
@@ -369,14 +370,12 @@ fn settle(workers: []Worker, res: *Result) Won {
 const fp_seed: u64 = 0x5eed_7a1a;
 const var_seed: u64 = 0x7a1a_5eed;
 
-/// VIEW or SYMMETRY in the cfg: a state's fingerprint is not that of its values.
+/// VIEW, SYMMETRY, or dead-variable canonicalization: a state's fingerprint is not raw values.
 fn reduced(p: *const E.Program) bool {
-    return p.view != null or !p.sym.isEmpty();
+    return p.view != null or !p.sym.isEmpty() or p.dead_rules.len > 0;
 }
 
-/// The fingerprint under VIEW / SYMMETRY: when VIEW is set, evaluate VIEW first
-/// and then canonicalize the view value under SYMMETRY (so variables projected out
-/// by VIEW cannot split symmetric view-orbits).
+/// The fingerprint under VIEW / SYMMETRY / dead-variable canonicalization.
 fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, level: u32, err: *E.Ctx) !u64 {
     if (p.view) |vn| {
         err.* = E.Ctx{ .p = p, .a = a, .cur = vals, .next = &.{}, .level = level };
@@ -386,7 +385,20 @@ fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, lev
     }
     const s = if (!p.sym.isEmpty()) try Sym.canonicalGroup(a, vals, p.sym) else vals;
     var fp: u64 = fp_seed;
-    for (s) |v| fp = V.mix(fp, V.hash(var_seed, v));
+    if (p.dead_rules.len > 0) {
+        for (s, 0..) |v, i| {
+            var dead = false;
+            for (p.dead_rules) |r| {
+                if (r.var_idx == i and V.eql(s[r.guard_var], r.guard_val)) {
+                    dead = true;
+                    break;
+                }
+            }
+            fp = V.mix(fp, if (dead) reduce.deadSentinel(i) else V.hash(var_seed, v));
+        }
+    } else {
+        for (s) |v| fp = V.mix(fp, V.hash(var_seed, v));
+    }
     return fp;
 }
 
@@ -1134,12 +1146,446 @@ const Worker = struct {
 };
 
 pub fn run(p: *const E.Program, opts: Options) !Result {
+    if (p.por != null and opts.live == null and !opts.coverage) {
+        return runPor(p, opts);
+    }
     return runOnce(p, opts, false) catch |e| switch (e) {
         // a fairness action assigns only some variables (WF_x(A)): rare, and
         // matching its steps needs each successor's variable hashes
         error.NeedVarHashes => runOnce(p, opts, true),
         else => e,
     };
+}
+
+/// Sound Partial Order Reduction BFS (Peled C0-C3 singleton Ample-Set +
+/// Godefroid Sleep-Set) for safety & deadlock checking (#54).
+fn runPor(p: *const E.Program, opts: Options) !Result {
+    const por = p.por.?;
+    const nacts = por.actions.len;
+    const all_mask: u64 = if (nacts == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(nacts)) - 1;
+    const nvars = p.m.variables.len;
+    const pa = std.heap.page_allocator;
+    const t_start = nowNs(opts.io);
+
+    var res = Result{};
+    var visited = try Visited.init(1 << 16);
+    defer visited.deinit();
+    var sleep_map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    defer sleep_map.deinit(pa);
+    defer E.deinitThreadScratch();
+
+    const PorEntry = struct { off: usize, end: usize, sleep: u64, todo: u64 };
+    var cur_buf: std.ArrayList(u8) = .empty;
+    defer cur_buf.deinit(pa);
+    var next_buf: std.ArrayList(u8) = .empty;
+    defer next_buf.deinit(pa);
+    var cur_q: std.ArrayList(PorEntry) = .empty;
+    defer cur_q.deinit(pa);
+    var next_q: std.ArrayList(PorEntry) = .empty;
+    defer next_q.deinit(pa);
+
+    var arena = std.heap.ArenaAllocator.init(pa);
+    defer arena.deinit();
+    const cur_h = try pa.alloc(u64, nvars);
+    defer pa.free(cur_h);
+    const trail = try pa.alloc(u32, nvars + 1);
+    defer pa.free(trail);
+    const same = try pa.alloc(bool, nvars);
+    defer pa.free(same);
+
+    const PorSink = struct {
+        p: *const E.Program,
+        visited: *Visited,
+        sleep_map: *std.AutoHashMapUnmanaged(u64, u64),
+        next_buf: *std.ArrayList(u8),
+        next_q: *std.ArrayList(PorEntry),
+        cur_h: []const u64,
+        cur_fp: u64 = 0,
+        child_sleep: u64 = 0,
+        all_mask: u64,
+        probe_only: bool = false,
+        generated: u64 = 0,
+        action_succs: u64 = 0,
+        action_fresh: u64 = 0,
+        distinct_added: u64 = 0,
+        stop: bool = false,
+        res: *Result,
+
+        fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.stop) return;
+            if (s.probe_only) {
+                // Only testing whether a sleeping action is enabled (for deadlock check)
+                if (s.p.constraints.len > 0) {
+                    const vals = try c.a.alloc(Value, c.next.len);
+                    for (vals, c.next) |*v, nv| v.* = nv orelse return error.EvalFailed;
+                    for (s.p.constraints) |cn| {
+                        var ic = E.Ctx{ .p = s.p, .a = c.a, .cur = vals, .next = &.{}, .level = c.level };
+                        if (!try ic.evalBool(cn, null)) return;
+                    }
+                }
+                s.action_succs += 1;
+                return;
+            }
+            s.generated += 1;
+            s.action_succs += 1;
+            const nvs = c.next.len;
+            const vals = try c.a.alloc(Value, nvs);
+            var fp: u64 = fp_seed;
+            for (c.next, vals, 0..) |nv, *dst, i| {
+                const v = nv orelse {
+                    c.err_msg = std.fmt.allocPrint(c.a, "variable {s} not assigned", .{s.p.var_names[i]}) catch "";
+                    return error.EvalFailed;
+                };
+                dst.* = v;
+                const h = if (!c.init_mode and c.same[i]) s.cur_h[i] else V.hash(var_seed, v);
+                fp = V.mix(fp, h);
+            }
+            fp = normFp(fp);
+
+            // Check CONSTRAINT
+            var in_model = true;
+            for (s.p.constraints) |cn| {
+                var ic = E.Ctx{ .p = s.p, .a = c.a, .cur = vals, .next = &.{}, .level = c.level };
+                if (!try ic.evalBool(cn, null)) {
+                    in_model = false;
+                    break;
+                }
+            }
+            if (!in_model) {
+                for (s.p.invariants, s.p.invariant_names) |inv, name| {
+                    var ic = E.Ctx{ .p = s.p, .a = c.a, .cur = vals, .next = &.{}, .level = c.level };
+                    if (!try ic.evalBool(inv, null)) {
+                        s.recordFail(.invariant, vals, name, fp, true);
+                        return;
+                    }
+                }
+                return;
+            }
+
+            if (s.visited.needsGrow(fp, 1)) try s.visited.growOverloaded(1);
+            if (s.visited.insert(fp, s.cur_fp)) {
+                s.action_fresh += 1;
+                s.distinct_added += 1;
+                for (s.p.invariants, s.p.invariant_names) |inv, name| {
+                    var ic = E.Ctx{ .p = s.p, .a = c.a, .cur = vals, .next = &.{}, .level = c.level };
+                    if (!(ic.evalBool(inv, null) catch |e| {
+                        if (e == error.EvalFailed) {
+                            s.res.outcome = .eval_error;
+                            s.res.err_msg = pa.dupe(u8, ic.err_msg) catch "";
+                            s.res.err_line = ic.err_line;
+                            s.res.err_fp = s.cur_fp;
+                            s.stop = true;
+                            return e;
+                        }
+                        return e;
+                    })) {
+                        s.recordFail(.invariant, vals, name, fp, false);
+                        return;
+                    }
+                }
+                if (s.child_sleep != 0) try s.sleep_map.put(pa, fp, s.child_sleep);
+                const off = s.next_buf.items.len;
+                for (vals) |v| try V.serialize(s.next_buf, pa, v);
+                try s.next_q.append(pa, .{
+                    .off = off,
+                    .end = s.next_buf.items.len,
+                    .sleep = s.child_sleep,
+                    .todo = s.all_mask & ~s.child_sleep,
+                });
+            } else {
+                // Sleep-set revisit check: if this path wakes up any action that was
+                // sleeping on the previous visit, enqueue a partial re-expansion.
+                if (s.sleep_map.getPtr(fp)) |old_ptr| {
+                    const old_s = old_ptr.*;
+                    const merged = old_s & s.child_sleep;
+                    if (merged != old_s) {
+                        const awaken = old_s & ~merged;
+                        old_ptr.* = merged;
+                        const off = s.next_buf.items.len;
+                        for (vals) |v| try V.serialize(s.next_buf, pa, v);
+                        try s.next_q.append(pa, .{
+                            .off = off,
+                            .end = s.next_buf.items.len,
+                            .sleep = merged,
+                            .todo = awaken,
+                        });
+                    }
+                }
+            }
+        }
+
+        fn recordFail(s: *@This(), what: Outcome, vals: []const Value, name: []const u8, fp: u64, outside: bool) void {
+            const alloc = std.heap.smp_allocator;
+            const copy: ?[]Value = blk: {
+                const out = alloc.alloc(Value, vals.len) catch break :blk null;
+                for (vals, out) |v, *o| o.* = V.copyTo(alloc, v) catch break :blk null;
+                break :blk out;
+            };
+            s.res.outcome = what;
+            s.res.bad_invariant = name;
+            s.res.bad_fp = fp;
+            s.res.bad_parent = s.cur_fp;
+            s.res.bad_out = outside;
+            s.res.bad_state = copy;
+            s.stop = true;
+        }
+    };
+
+    var sink = PorSink{
+        .p = p,
+        .visited = &visited,
+        .sleep_map = &sleep_map,
+        .next_buf = &next_buf,
+        .next_q = &next_q,
+        .cur_h = cur_h,
+        .all_mask = all_mask,
+        .res = &res,
+    };
+
+    // 1. Initial states
+    {
+        const a = arena.allocator();
+        const next = try a.alloc(?Value, nvars);
+        @memset(next, null);
+        var c = E.Ctx{ .p = p, .a = a, .next = next, .init_mode = true, .trail = trail, .same = same, .level = 1 };
+        c.act(p.init, null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+            if (e == error.EvalFailed) {
+                if (res.outcome == .ok) {
+                    res.outcome = .eval_error;
+                    res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                    res.err_line = c.err_line;
+                }
+            } else return e;
+        };
+        res.generated += sink.generated;
+        res.distinct += sink.distinct_added;
+        sink.generated = 0;
+        sink.distinct_added = 0;
+        if (res.outcome != .ok) {
+            if (res.outcome == .invariant and res.bad_state != null) {
+                const one = try pa.alloc([]const Value, 1);
+                one[0] = res.bad_state.?;
+                res.trace = one;
+            }
+            return res;
+        }
+    }
+
+    // 2. Level-by-level POR BFS
+    while (true) {
+        std.mem.swap(std.ArrayList(u8), &cur_buf, &next_buf);
+        next_buf.clearRetainingCapacity();
+        std.mem.swap(std.ArrayList(PorEntry), &cur_q, &next_q);
+        next_q.clearRetainingCapacity();
+
+        const level_count = cur_q.items.len;
+        if (level_count > 0) res.depth += 1;
+        if (res.outcome != .ok or level_count == 0) {
+            res.queue_left = level_count;
+            break;
+        }
+        if (opts.progress) |pr| pr.f(pr.ctx, .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = level_count });
+        if (opts.budget_s) |bs| {
+            const elapsed_s = @as(f64, @floatFromInt(nowNs(opts.io) - t_start)) / 1e9;
+            if (elapsed_s >= bs) {
+                res.outcome = .budget;
+                res.queue_left = level_count;
+                break;
+            }
+        }
+        const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
+            .maxdepth
+        else if (opts.max_states != null and res.distinct >= opts.max_states.?)
+            .maxstates
+        else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
+            .timeout
+        else
+            .none;
+        if (stop_at != .none) {
+            res.outcome = .bound;
+            res.bound = stop_at;
+            res.queue_left = level_count;
+            break;
+        }
+
+        const level_u32: u32 = @intCast(res.depth);
+        for (cur_q.items, 0..) |entry, qi| {
+            if ((qi & 255) == 0 and (opts.max_states != null or opts.deadline_ns != null)) {
+                const b: Bound = if (opts.max_states != null and res.distinct + sink.distinct_added >= opts.max_states.?)
+                    .maxstates
+                else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
+                    .timeout
+                else
+                    .none;
+                if (b != .none) {
+                    res.outcome = .bound;
+                    res.bound = b;
+                    res.generated += sink.generated;
+                    res.distinct += sink.distinct_added;
+                    res.queue_left = (level_count - qi) + next_q.items.len;
+                    return res;
+                }
+            }
+
+            _ = arena.reset(.retain_capacity);
+            const a = arena.allocator();
+            const cur = try a.alloc(Value, nvars);
+            var rd = V.Reader{ .b = cur_buf.items[entry.off..entry.end] };
+            for (cur) |*v| v.* = try rd.read(a);
+            var cfp: u64 = fp_seed;
+            for (cur, cur_h) |v, *h| {
+                h.* = V.hash(var_seed, v);
+                cfp = V.mix(cfp, h.*);
+            }
+            sink.cur_fp = normFp(cfp);
+
+            const next = try a.alloc(?Value, nvars);
+            const is_full = (entry.todo == (all_mask & ~entry.sleep));
+            var any_enabled = false;
+            var todo = entry.todo;
+            var ample_hit = false;
+
+            // Phase A: Singleton Ample-Set (Peled C0-C3) when fresh un-slept state
+            if (is_full and entry.sleep == 0 and por.ample_ok != 0) {
+                var cand_bits = por.ample_ok & todo;
+                while (cand_bits != 0) : (cand_bits &= cand_bits - 1) {
+                    const k: usize = @ctz(cand_bits);
+                    const kbit: u64 = @as(u64, 1) << @intCast(k);
+                    @memset(next, null);
+                    sink.child_sleep = 0;
+                    sink.action_succs = 0;
+                    sink.action_fresh = 0;
+                    sink.probe_only = false;
+                    var c = E.Ctx{ .p = p, .a = a, .cur = cur, .next = next, .trail = trail, .same = same, .level = level_u32 };
+                    c.act(por.actions[k], null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+                        if (e == error.EvalFailed) {
+                            if (res.outcome == .ok) {
+                                res.outcome = .eval_error;
+                                res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                                res.err_line = c.err_line;
+                                res.err_fp = sink.cur_fp;
+                            }
+                            sink.stop = true;
+                            break;
+                        }
+                        return e;
+                    };
+                    if (sink.stop) break;
+                    todo &= ~kbit;
+                    if (sink.action_succs > 0) {
+                        any_enabled = true;
+                        // C3 satisfied: at least one fresh state outside Visited
+                        if (sink.action_fresh > 0) {
+                            ample_hit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Phase B: Sleep-Set expansion of remaining `todo` actions
+            if (!sink.stop and !ample_hit) {
+                var cur_sleep = entry.sleep | (entry.todo & ~todo);
+                var rem = todo;
+                while (rem != 0) : (rem &= rem - 1) {
+                    const k: usize = @ctz(rem);
+                    const kbit: u64 = @as(u64, 1) << @intCast(k);
+                    @memset(next, null);
+                    sink.child_sleep = if (is_full) (cur_sleep & por.indep[k]) else 0;
+                    sink.action_succs = 0;
+                    sink.action_fresh = 0;
+                    sink.probe_only = false;
+                    var c = E.Ctx{ .p = p, .a = a, .cur = cur, .next = next, .trail = trail, .same = same, .level = level_u32 };
+                    c.act(por.actions[k], null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+                        if (e == error.EvalFailed) {
+                            if (res.outcome == .ok) {
+                                res.outcome = .eval_error;
+                                res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                                res.err_line = c.err_line;
+                                res.err_fp = sink.cur_fp;
+                            }
+                            sink.stop = true;
+                            break;
+                        }
+                        return e;
+                    };
+                    if (sink.stop) break;
+                    if (sink.action_succs > 0) any_enabled = true;
+                    if (is_full) cur_sleep |= kbit;
+                }
+            }
+
+            // Phase C: Sound deadlock verification (probe sleeping actions only if none enabled)
+            if (!sink.stop and opts.check_deadlock and is_full and !any_enabled) {
+                var slept_enabled = false;
+                var sm = entry.sleep;
+                while (sm != 0 and !slept_enabled) : (sm &= sm - 1) {
+                    const k: usize = @ctz(sm);
+                    @memset(next, null);
+                    sink.action_succs = 0;
+                    sink.probe_only = true;
+                    var c = E.Ctx{ .p = p, .a = a, .cur = cur, .next = next, .trail = trail, .same = same, .level = level_u32 };
+                    c.act(por.actions[k], null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+                        if (e == error.EvalFailed) {
+                            if (res.outcome == .ok) {
+                                res.outcome = .eval_error;
+                                res.err_msg = pa.dupe(u8, c.err_msg) catch "";
+                                res.err_line = c.err_line;
+                                res.err_fp = sink.cur_fp;
+                            }
+                            sink.stop = true;
+                            break;
+                        }
+                        return e;
+                    };
+                    if (sink.action_succs > 0) slept_enabled = true;
+                }
+                sink.probe_only = false;
+                if (!sink.stop and !slept_enabled) {
+                    sink.recordFail(.deadlock, cur, "", sink.cur_fp, false);
+                }
+            }
+
+            if (sink.stop) break;
+        }
+
+        res.generated += sink.generated;
+        res.distinct += sink.distinct_added;
+        sink.generated = 0;
+        sink.distinct_added = 0;
+        if (sink.stop) break;
+    }
+
+    // 3. Rebuild counterexample trace via existing replayL
+    if (res.bad_out and res.outcome == .invariant) {
+        if (res.bad_parent == 0) {
+            if (pa.alloc([]const Value, 1)) |one| {
+                one[0] = res.bad_state.?;
+                res.trace = one;
+            } else |_| {}
+        } else if (visited.path(pa, res.bad_parent)) |fps| {
+            const all = try pa.alloc(u64, fps.len + 1);
+            @memcpy(all[0..fps.len], fps);
+            all[fps.len] = normFp(res.bad_fp);
+            var labs: []u32 = &.{};
+            res.trace = replayLOut(p, all, pa, &labs) catch null;
+            if (res.trace != null) res.trace_labels = labs;
+        } else |_| {}
+    } else if (res.outcome == .invariant or res.outcome == .deadlock) {
+        if (visited.path(pa, res.bad_fp)) |fps| {
+            var labs: []u32 = &.{};
+            res.trace = replayL(p, fps, pa, &labs) catch null;
+            if (res.trace != null) res.trace_labels = labs;
+        } else |_| {}
+    } else if (res.outcome == .eval_error and res.err_fp != 0) {
+        if (visited.path(pa, res.err_fp)) |fps| {
+            var labs: []u32 = &.{};
+            res.trace = replayL(p, fps, pa, &labs) catch null;
+            if (res.trace != null) res.trace_labels = labs;
+        } else |_| {}
+    }
+    return res;
 }
 
 fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
