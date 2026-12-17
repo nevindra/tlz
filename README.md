@@ -120,8 +120,10 @@ tlz [check] [options] SPEC[.tla]
   -fast               parallel safety BFS (default; kept for compatibility)
   -deterministic      match 1-worker violation tie-breaking across -workers N
   -auto-symmetry      auto-detect symmetric model-value CONSTANT sets (sound for safety/deadlock)
+  -auto-canonicalize  collapse provably dead variables under mode guards (alias -auto-reduce; safety)
+  -por                sound Partial Order Reduction via Sleep-Set / Ample-Set (safety/deadlock)
   -coverage           report states found per action and warn on disabled actions (interpreter)
-  -v                  print execution path (and detected symmetry orbits)
+  -v                  print execution path (and detected symmetry / dead-var / POR reductions)
   -version            print the version (also `tlz version`)
 
   tlz conform [options] -trace FILE|- SPEC    check a JSON Lines log (or stdin) against the spec
@@ -146,6 +148,8 @@ Compiled binaries are cached in `$TLZ_CACHE` (default `~/.cache/tlz`).
 | Parameter sweeps / planted-bug overrides | `tlz -const Guard=FALSE -const N=4 Spec.tla` |
 | Parallel test suite (`t.Parallel()`, `pytest -n`) | `tlz -json -interp -workers 1 Spec.tla` |
 | Symmetric model-value `CONSTANTS` | `tlz -auto-symmetry Spec.tla` |
+| Phase-based protocol with stale dead variables | `tlz -auto-canonicalize Spec.tla` |
+| Concurrent independent actions (non-symmetric) | `tlz -por Spec.tla` |
 | Bit-for-bit identical violation order (CI) | `tlz -deterministic Spec.tla` |
 | Huge / unbounded state space | `tlz -simulate num=20000 -depth 200 -seed 1 Spec.tla` |
 | Coding agents / automation | `tlz -json -timeout 120 Spec.tla` |

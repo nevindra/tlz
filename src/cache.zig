@@ -143,6 +143,8 @@ pub fn fastCacheKey(
     cfg_src: []const u8,
     no_deadlock: bool,
     auto_symmetry: bool,
+    auto_canonicalize: bool,
+    por: bool,
     search_paths: []const []const u8,
     const_overrides: []const []const u8,
 ) ?[32]u8 {
@@ -153,7 +155,7 @@ pub fn fastCacheKey(
     sha.update(spec_src);
     sha.update("\x00");
     sha.update(cfg_src);
-    sha.update(&.{ @intFromBool(no_deadlock), @intFromBool(auto_symmetry) });
+    sha.update(&.{ @intFromBool(no_deadlock), @intFromBool(auto_symmetry), @intFromBool(auto_canonicalize), @intFromBool(por) });
     for (search_paths) |sp| {
         sha.update("\x00");
         sha.update(sp);
@@ -181,6 +183,8 @@ pub fn lookupFastCache(
     cfg_content: ?[]const u8,
     no_deadlock: bool,
     auto_symmetry: bool,
+    auto_canonicalize: bool,
+    por: bool,
     search_paths: []const []const u8,
     const_overrides: []const []const u8,
     fast_key_out: *?[32]u8,
@@ -199,7 +203,7 @@ pub fn lookupFastCache(
         const cpath = cfg_arg orelse (std.fmt.allocPrint(a, "{s}.cfg", .{base}) catch return null);
         break :blk cwd.readFileAlloc(io, cpath, a, .limited(1 << 22)) catch return null;
     };
-    const fk = fastCacheKey(a, io, spec_src, cfg_src, no_deadlock, auto_symmetry, search_paths, const_overrides) orelse return null;
+    const fk = fastCacheKey(a, io, spec_src, cfg_src, no_deadlock, auto_symmetry, auto_canonicalize, por, search_paths, const_overrides) orelse return null;
     fast_key_out.* = fk;
 
     const meta_path = std.fmt.allocPrint(a, "{s}/fast/{s}.meta", .{ cache_dir, &fk }) catch return null;

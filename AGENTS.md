@@ -23,6 +23,8 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 | Calibration / planted-bug / parameter sweeps | `tlz -json -const Guard=FALSE -const N=4 Spec.tla` | Repeatable `-const NAME=VALUE` (alias `-D`, or `NAME<-Def`) overrides `.cfg` without temp files; `-config -` reads cfg from stdin |
 | Parallel test suite (`t.Parallel()`, `pytest -n`) | `tlz -json -interp -workers 1 -timeout 30 Spec.tla` | Avoids `N × N` thread oversubscription when the outer test runner already runs specs concurrently |
 | Safety check with symmetric model-value `CONSTANTS` | `tlz -json -auto-symmetry -timeout 120 Spec.tla` | Soundly reduces state space & RAM by 10×–40,000× (automatically skipped if `PROPERTIES` or non-scalar `CHOOSE` is present) |
+| Safety check with phase-guarded dead variables | `tlz -json -auto-canonicalize -timeout 120 Spec.tla` | Static liveness analysis collapses stale dead variables under mode guards (alias `-auto-reduce`; reported in `tlz inspect` & `-v`) |
+| Safety check with independent concurrent actions | `tlz -json -por -timeout 120 Spec.tla` | Sound Partial Order Reduction (Sleep-Set + Peled C0–C3 Ample-Set; disabled under `PROPERTIES` or `VIEW`) |
 | Need exact 1-worker counterexample tie-breaking | `tlz -json -deterministic -timeout 120 Spec.tla` | Keyed multi-worker BFS matches 1-worker violation order identically |
 | Huge / unbounded spec (bug hunting) | `tlz -json -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets; check `mode` and `propertiesNotChecked` |
 | Inspect structure before editing | `tlz inspect -json Spec.tla` | Lists constants, variables, definitions, and cfg directives without searching |
@@ -188,7 +190,7 @@ States outside the model are still checked against the invariants.
 tlz with `-json` and returns its result object, both as text and as `structuredContent` (all six
 support `constants` overrides without editing `.cfg` files):
 
-- `tlz_check`: bounded by `timeout` (120 s default); supports `constants`, `autoSymmetry`, `deterministic`;
+- `tlz_check`: bounded by `timeout` (120 s default); supports `constants`, `autoSymmetry`, `autoCanonicalize`, `por`, `deterministic`;
 - `tlz_eval`: supports `whyNot: true` for guard failure breakdown and `constants`;
 - `tlz_simulate`: supports `constants`;
 - `tlz_conform`: supports `constants`;
@@ -222,6 +224,11 @@ claude mcp add tlz -- tlz mcp
   other constants (e.g. a distinguished `Leader`) or non-scalar `CHOOSE`, and is disabled when
   `PROPERTIES` are checked. Expect `distinct` to be the number of symmetry orbits rather than raw
   states.
+- `-auto-canonicalize` (alias `-auto-reduce`) and `-por` are opt-in and 100% sound for
+  safety/deadlock: `-auto-canonicalize` collapses only variables provably never read before
+  overwrite under a mode guard (inspected via `tlz inspect` or `-v`), and `-por` combines
+  Godefroid Sleep-Set transition reduction with Peled C0–C3 Ample-Set state reduction (cleanly
+  disabled when `PROPERTIES` or `VIEW` are active).
 - `-coverage` and `-dumpTrace` run in the interpreter and cannot be combined with `-compiled`.
 - `-maxstates` is checked between chunks of states, so the count can go a little past N.
 - An `error` trace ends at the state that was being expanded. The failing expression was

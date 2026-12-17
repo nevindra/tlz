@@ -517,5 +517,72 @@ for pw in 1 2 4 8 16; do
     jcheck "issue #70: partitioned BFS deadlock replay shortest trace (workers=$pw)" 'r["status"] == "deadlock" and len(r["trace"]) == 4 and r["trace"][-1]["state"]["y"] == 3 and code == 11' "$T" -json -compiled -workers "$pw" -const Lim=3 "$ASDIR/PartBFS.tla"
 done
 
+# --- Issue #72: sound dead-variable canonicalization (-auto-canonicalize / -auto-reduce)
+cat > "$ASDIR/DeadProto.tla" <<'EOF'
+---- MODULE DeadProto ----
+EXTENDS Naturals
+CONSTANT K
+VARIABLES phase, step, payload, retry
+Init == phase = "IDLE" /\ step = 0 /\ payload = 0 /\ retry = 0
+IdleWork == phase = "IDLE" /\ step < 4 /\ step' = step + 1 /\ UNCHANGED <<phase, payload, retry>>
+Start == phase = "IDLE" /\ \E p \in 1..K, r \in 1..3 : phase' = "ACTIVE" /\ payload' = p /\ retry' = r /\ UNCHANGED step
+Finish == phase = "ACTIVE" /\ phase' = "IDLE" /\ UNCHANGED <<step, payload, retry>>
+Next == IdleWork \/ Start \/ Finish
+Inv == (phase = "ACTIVE") => (payload \in 1..K /\ retry \in 1..3)
+InvReadsDead == (phase = "IDLE") => (payload = 0)
+====
+EOF
+printf 'CONSTANTS K = 4\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/DeadProto.cfg"
+printf 'CONSTANTS K = 4\nINIT Init\nNEXT Next\nINVARIANT InvReadsDead\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/DeadProtoBad.cfg"
+jcheck "issue #72: inspect reports deadVarRules in JSON" 'r["status"] == "ok" and len(r.get("deadVarRules", [])) == 2 and {x["variable"] for x in r["deadVarRules"]} == {"payload", "retry"} and code == 0' "$T" inspect -json "$ASDIR/DeadProto.tla"
+dead_raw=$("$T" -json -interp "$ASDIR/DeadProto.tla" | tail -n 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["distinct"])')
+jcheck "issue #72: -auto-canonicalize reduces states (interp)" "r['status'] == 'ok' and r['distinct'] < $dead_raw and code == 0" "$T" -json -interp -auto-canonicalize "$ASDIR/DeadProto.tla"
+dead_can=$("$T" -json -interp -auto-canonicalize "$ASDIR/DeadProto.tla" | tail -n 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["distinct"])')
+jcheck "issue #72: -auto-reduce alias matches compiled == interp" "r['status'] == 'ok' and r['distinct'] == $dead_can and r['path'] == 'compiled' and code == 0" "$T" -json -compiled -auto-reduce "$ASDIR/DeadProto.tla"
+jcheck "issue #72: soundness negative - invariant reading dead var is NOT canonicalized (interp)" 'r["status"] == "invariant" and r["name"] == "InvReadsDead" and code == 12' "$T" -json -interp -auto-canonicalize -config "$ASDIR/DeadProtoBad.cfg" "$ASDIR/DeadProto.tla"
+jcheck "issue #72: soundness negative - invariant reading dead var is NOT canonicalized (compiled)" 'r["status"] == "invariant" and r["name"] == "InvReadsDead" and code == 12' "$T" -json -compiled -auto-canonicalize -config "$ASDIR/DeadProtoBad.cfg" "$ASDIR/DeadProto.tla"
+
+# --- Issue #54: sound Partial Order Reduction (-por: Sleep-Set + Ample-Set)
+cat > "$ASDIR/PorCounters.tla" <<'EOF'
+---- MODULE PorCounters ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLES a, b, c, d
+Init == a = 0 /\ b = 0 /\ c = 0 /\ d = 0
+Next ==
+  \/ (a < N /\ a' = a + 1 /\ UNCHANGED <<b, c, d>>)
+  \/ (b < N /\ b' = b + 1 /\ UNCHANGED <<a, c, d>>)
+  \/ (c < N /\ c' = c + 1 /\ UNCHANGED <<a, b, d>>)
+  \/ (d < N /\ d' = d + 1 /\ UNCHANGED <<a, b, c>>)
+InvAll == a + b + c + d <= 4 * N
+InvD == d <= N
+InvInterleavingBug == ~(a = 2 /\ b = 0 /\ c = 0 /\ d = 0)
+====
+EOF
+printf 'CONSTANTS N = 5\nINIT Init\nNEXT Next\nINVARIANT InvAll\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/PorCounters.cfg"
+printf 'CONSTANTS N = 5\nINIT Init\nNEXT Next\nINVARIANT InvD\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/PorCountersD.cfg"
+printf 'CONSTANTS N = 5\nINIT Init\nNEXT Next\nINVARIANT InvInterleavingBug\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/PorCountersBug.cfg"
+por_base_gen=$("$T" -json -compiled "$ASDIR/PorCounters.tla" | tail -n 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["generated"])')
+jcheck "issue #54: -por Sleep-Set cuts transitions >= 3x (interp)" "r['status'] == 'ok' and r['distinct'] == 1296 and r['generated'] * 3 <= $por_base_gen and code == 0" "$T" -json -interp -por "$ASDIR/PorCounters.tla"
+jcheck "issue #54: -por Sleep-Set cuts transitions >= 3x (compiled)" "r['status'] == 'ok' and r['distinct'] == 1296 and r['generated'] * 3 <= $por_base_gen and r['path'] == 'compiled' and code == 0" "$T" -json -compiled -por "$ASDIR/PorCounters.tla"
+jcheck "issue #54: -por Ample-Set collapses invisible counters (interp)" 'r["status"] == "ok" and r["distinct"] == 21 and r["generated"] == 21 and code == 0' "$T" -json -interp -por -config "$ASDIR/PorCountersD.cfg" "$ASDIR/PorCounters.tla"
+jcheck "issue #54: -por Ample-Set collapses invisible counters (compiled)" 'r["status"] == "ok" and r["distinct"] == 21 and r["generated"] == 21 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -por -config "$ASDIR/PorCountersD.cfg" "$ASDIR/PorCounters.tla"
+jcheck "issue #54: soundness negative - catches interleaving-only bug (interp)" 'r["status"] == "invariant" and r["name"] == "InvInterleavingBug" and len(r["trace"]) == 3 and code == 12' "$T" -json -interp -por -config "$ASDIR/PorCountersBug.cfg" "$ASDIR/PorCounters.tla"
+jcheck "issue #54: soundness negative - catches interleaving-only bug (compiled)" 'r["status"] == "invariant" and r["name"] == "InvInterleavingBug" and len(r["trace"]) == 3 and code == 12' "$T" -json -compiled -por -config "$ASDIR/PorCountersBug.cfg" "$ASDIR/PorCounters.tla"
+printf 'CONSTANTS N = 2\nINIT Init\nNEXT Next\nINVARIANT InvAll\nCHECK_DEADLOCK TRUE\n' > "$ASDIR/PorCountersDL.cfg"
+jcheck "issue #54: soundness - detects terminal deadlock under -por (compiled)" 'r["status"] == "deadlock" and len(r["trace"]) == 9 and code == 11' "$T" -json -compiled -por -config "$ASDIR/PorCountersDL.cfg" "$ASDIR/PorCounters.tla"
+
+# MCP autoCanonicalize + por
+mcp_red=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","mode":"interp","autoCanonicalize":true}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","config":"%s","mode":"interp","por":true}}}\n' "$ASDIR/DeadProto.tla" "$ASDIR/PorCounters.tla" "$ASDIR/PorCountersD.cfg" | "$T" mcp)
+if echo "$mcp_red" | python3 -c "
+import sys, json
+lines = [json.loads(l) for l in sys.stdin if l.strip()]
+assert len(lines) == 2
+c1 = lines[0]['result']['structuredContent']
+c2 = lines[1]['result']['structuredContent']
+assert c1['status'] == 'ok' and c1['distinct'] == $dead_can
+assert c2['status'] == 'ok' and c2['distinct'] == 21
+"; then ok "MCP autoCanonicalize and por"; else bad "MCP autoCanonicalize/por: $mcp_red"; fi
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

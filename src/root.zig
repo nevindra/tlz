@@ -19,6 +19,7 @@ pub const liveness = @import("liveness.zig");
 pub const sim = @import("sim.zig");
 pub const conform = @import("conform.zig");
 pub const symmetry = @import("symmetry.zig");
+pub const reduce = @import("reduce.zig");
 pub const graph = @import("graph.zig");
 pub const rt = @import("rt.zig");
 pub const format = @import("format.zig");
@@ -37,6 +38,9 @@ pub const LoadOpts = struct {
     no_deadlock: bool = false,
     simulate: bool = false,
     seed: ?u64 = null,
+    auto_symmetry: bool = false,
+    auto_canonicalize: bool = false,
+    por: bool = false,
 };
 
 pub const CheckOpts = struct {
@@ -88,6 +92,9 @@ pub const Spec = struct {
             .no_deadlock = opts.no_deadlock,
             .simulate = opts.simulate,
             .seed = opts.seed,
+            .auto_symmetry = opts.auto_symmetry,
+            .auto_canonicalize = opts.auto_canonicalize,
+            .por = opts.por,
         }, rep, "<memory>.tla", "<memory>.cfg", tla_src, cfg_src, pr) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SetupFailed,
@@ -117,6 +124,9 @@ pub const Spec = struct {
             .no_deadlock = opts.no_deadlock,
             .simulate = opts.simulate,
             .seed = opts.seed,
+            .auto_symmetry = opts.auto_symmetry,
+            .auto_canonicalize = opts.auto_canonicalize,
+            .por = opts.por,
         }, rep, pr) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.SetupFailed,
@@ -388,4 +398,168 @@ test "liveness, symmetry+view, simulation, and Zig code emission" {
     const em = sp.emitZig(sp.arena.allocator(), &why);
     try std.testing.expect(em != null);
     try std.testing.expect(em.?.code.len > 100);
+}
+
+test "issue #72: dead-variable canonicalization reduces states soundly" {
+    const io = std.testing.io;
+    // Protocol with stale payload when returning to IDLE:
+    // Without canonicalization: 1 (init) + 5 (ACTIVE) + 5 (IDLE with stale payload 1..5) + ... = 11 distinct states
+    // With -auto-canonicalize: payload is provably dead when phase = "IDLE" -> collapses all IDLE states into 1 -> 6 distinct states!
+    const proto_tla =
+        \\---- MODULE DeadProto ----
+        \\EXTENDS Naturals
+        \\VARIABLES phase, payload
+        \\Init == phase = "IDLE" /\ payload = 0
+        \\Start == phase = "IDLE" /\ \E x \in 1..5 : phase' = "ACTIVE" /\ payload' = x
+        \\Finish == phase = "ACTIVE" /\ phase' = "IDLE" /\ UNCHANGED payload
+        \\Next == Start \/ Finish
+        \\Inv == (phase = "ACTIVE") => (payload \in 1..5)
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    var sp_raw = try Spec.loadSource(std.testing.allocator, io, proto_tla, cfg_src, .{});
+    defer sp_raw.deinit();
+    const r_raw = try sp_raw.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, r_raw.outcome);
+    try std.testing.expectEqual(@as(u64, 11), r_raw.distinct);
+
+    var sp_can = try Spec.loadSource(std.testing.allocator, io, proto_tla, cfg_src, .{ .auto_canonicalize = true });
+    defer sp_can.deinit();
+    try std.testing.expectEqual(@as(usize, 1), sp_can.prepared.p.dead_rules.len);
+    const r_can = try sp_can.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, r_can.outcome);
+    try std.testing.expectEqual(@as(u64, 6), r_can.distinct);
+
+    // Soundness negative 1: invariant reads payload when phase = "IDLE" -> MUST NOT canonicalize!
+    const bad_inv_tla =
+        \\---- MODULE DeadBadInv ----
+        \\EXTENDS Naturals
+        \\VARIABLES phase, payload
+        \\Init == phase = "IDLE" /\ payload = 0
+        \\Start == phase = "IDLE" /\ \E x \in 1..5 : phase' = "ACTIVE" /\ payload' = x
+        \\Finish == phase = "ACTIVE" /\ phase' = "IDLE" /\ UNCHANGED payload
+        \\Next == Start \/ Finish
+        \\Inv == (phase = "IDLE") => (payload = 0)
+        \\====
+    ;
+    var sp_bad = try Spec.loadSource(std.testing.allocator, io, bad_inv_tla, cfg_src, .{ .auto_canonicalize = true });
+    defer sp_bad.deinit();
+    try std.testing.expectEqual(@as(usize, 0), sp_bad.prepared.p.dead_rules.len);
+    const r_bad = try sp_bad.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.invariant, r_bad.outcome);
+
+    // Soundness negative 2: Start keeps payload UNCHANGED when leaving IDLE -> MUST NOT canonicalize!
+    const leak_tla =
+        \\---- MODULE DeadLeak ----
+        \\EXTENDS Naturals
+        \\VARIABLES phase, payload
+        \\Init == phase = "IDLE" /\ payload = 0
+        \\Start == phase = "IDLE" /\ phase' = "ACTIVE" /\ UNCHANGED payload
+        \\Bump == phase = "ACTIVE" /\ payload < 2 /\ payload' = payload + 1 /\ UNCHANGED phase
+        \\Finish == phase = "ACTIVE" /\ phase' = "IDLE" /\ UNCHANGED payload
+        \\Next == Start \/ Bump \/ Finish
+        \\Inv == (phase = "ACTIVE") => (payload < 2)
+        \\====
+    ;
+    var sp_leak = try Spec.loadSource(std.testing.allocator, io, leak_tla, cfg_src, .{ .auto_canonicalize = true });
+    defer sp_leak.deinit();
+    try std.testing.expectEqual(@as(usize, 0), sp_leak.prepared.p.dead_rules.len);
+    const r_leak = try sp_leak.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.invariant, r_leak.outcome);
+}
+
+test "issue #54: Partial Order Reduction (Sleep-Set + Ample-Set) soundness" {
+    const io = std.testing.io;
+    // 1. Sleep-Set on independent counters with visible invariant: preserves all distinct states
+    //    and cuts generated transitions by >3x (4*4*4*4 = 256 states).
+    const cnt_tla =
+        \\---- MODULE PorCnt ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, c, d
+        \\Init == a = 0 /\ b = 0 /\ c = 0 /\ d = 0
+        \\Next ==
+        \\  \/ (a < 3 /\ a' = a + 1 /\ UNCHANGED <<b, c, d>>)
+        \\  \/ (b < 3 /\ b' = b + 1 /\ UNCHANGED <<a, c, d>>)
+        \\  \/ (c < 3 /\ c' = c + 1 /\ UNCHANGED <<a, b, d>>)
+        \\  \/ (d < 3 /\ d' = d + 1 /\ UNCHANGED <<a, b, c>>)
+        \\Inv == a + b + c + d <= 12
+        \\====
+    ;
+    const cnt_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    var sp_plain = try Spec.loadSource(std.testing.allocator, io, cnt_tla, cnt_cfg, .{});
+    defer sp_plain.deinit();
+    const rp = try sp_plain.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, rp.outcome);
+    try std.testing.expectEqual(@as(u64, 256), rp.distinct);
+
+    var sp_por = try Spec.loadSource(std.testing.allocator, io, cnt_tla, cnt_cfg, .{ .por = true });
+    defer sp_por.deinit();
+    try std.testing.expect(sp_por.prepared.p.por != null);
+    const rpor = try sp_por.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, rpor.outcome);
+    try std.testing.expectEqual(@as(u64, 256), rpor.distinct);
+    // Sleep-Set cuts generated transitions from 769 down to 256 (3.00x reduction!)
+    try std.testing.expect(rpor.generated * 2 < rp.generated);
+
+    // 2. Soundness negative: invariant violated ONLY on a specific interleaving (a=2 /\ b=0)
+    //    MUST still be caught under -por!
+    const bug_tla =
+        \\---- MODULE PorBug ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b
+        \\Init == a = 0 /\ b = 0
+        \\Next ==
+        \\  \/ (a < 3 /\ a' = a + 1 /\ UNCHANGED b)
+        \\  \/ (b < 3 /\ b' = b + 1 /\ UNCHANGED a)
+        \\Inv == ~(a = 2 /\ b = 0)
+        \\====
+    ;
+    var sp_bug = try Spec.loadSource(std.testing.allocator, io, bug_tla, cnt_cfg, .{ .por = true });
+    defer sp_bug.deinit();
+    const rbug = try sp_bug.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.invariant, rbug.outcome);
+    try std.testing.expect(rbug.trace != null and rbug.trace.?.len == 3);
+
+    // 3. Ample-Set (C0-C3): invariant only observes `d`, so a/b/c are invisible -> dramatic state reduction!
+    const amp_tla =
+        \\---- MODULE PorAmple ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b, c, d
+        \\Init == a = 0 /\ b = 0 /\ c = 0 /\ d = 0
+        \\Next ==
+        \\  \/ (a < 4 /\ a' = a + 1 /\ UNCHANGED <<b, c, d>>)
+        \\  \/ (b < 4 /\ b' = b + 1 /\ UNCHANGED <<a, c, d>>)
+        \\  \/ (c < 4 /\ c' = c + 1 /\ UNCHANGED <<a, b, d>>)
+        \\  \/ (d < 4 /\ d' = d + 1 /\ UNCHANGED <<a, b, c>>)
+        \\Inv == d <= 4
+        \\====
+    ;
+    var sp_amp = try Spec.loadSource(std.testing.allocator, io, amp_tla, cnt_cfg, .{ .por = true });
+    defer sp_amp.deinit();
+    try std.testing.expect(sp_amp.prepared.p.por != null);
+    try std.testing.expect(@popCount(sp_amp.prepared.p.por.?.ample_ok) == 3);
+    const ramp = try sp_amp.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, ramp.outcome);
+    // Without POR: 5^4 = 625 states. With Ample-Set: only 17 states!
+    try std.testing.expect(ramp.distinct < 30);
+
+    // 4. Deadlock detection under -por (must still detect terminal deadlock at a=2, b=2!)
+    const dl_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK TRUE\n";
+    const dl_tla =
+        \\---- MODULE PorDeadlock ----
+        \\EXTENDS Naturals
+        \\VARIABLES a, b
+        \\Init == a = 0 /\ b = 0
+        \\Next ==
+        \\  \/ (a < 2 /\ a' = a + 1 /\ UNCHANGED b)
+        \\  \/ (b < 2 /\ b' = b + 1 /\ UNCHANGED a)
+        \\Inv == a + b <= 4
+        \\====
+    ;
+    var sp_dl = try Spec.loadSource(std.testing.allocator, io, dl_tla, dl_cfg, .{ .por = true });
+    defer sp_dl.deinit();
+    const rdl = try sp_dl.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.deadlock, rdl.outcome);
+    try std.testing.expect(rdl.trace != null and rdl.trace.?.len == 5);
 }

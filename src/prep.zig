@@ -11,6 +11,7 @@ const E = @import("eval.zig");
 const V = @import("value.zig");
 const L = @import("liveness.zig");
 const Sym = @import("symmetry.zig");
+const reduce = @import("reduce.zig");
 const compile = @import("compile.zig");
 const evalcmd = @import("evalcmd.zig");
 const hint = @import("hint.zig");
@@ -35,6 +36,8 @@ pub const Opts = struct {
     eval_state: ?[]const u8 = null,
     search_paths: []const []const u8 = &.{},
     auto_symmetry: bool = false,
+    auto_canonicalize: bool = false,
+    por: bool = false,
 };
 
 /// Everything the interpreter and the compiler need, built from a spec and its cfg.
@@ -651,6 +654,12 @@ pub fn prepareBuffers(
         }
     }
     pr.order_dep_builtin = try findOrderDependentBuiltin(p, prop_nodes);
+    if (o.auto_canonicalize and pr.order_dep_builtin == null) {
+        p.dead_rules = try reduce.analyzeDeadVars(a, p, prop_nodes);
+    }
+    if (o.por and pr.order_dep_builtin == null and p.dead_rules.len == 0) {
+        p.por = try reduce.analyzePor(a, p, prop_nodes);
+    }
     return 0;
 }
 
