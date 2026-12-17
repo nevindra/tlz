@@ -182,4 +182,12 @@ jcheck "hoisted \\E guards: the same steps as one test per binding" 'r["status"]
 jcheck "hoisted \\E guards, with coverage" 'r["status"] == "ok" and r["distinct"] == 112 and r["generated"] == 557' "$T" -json -interp -coverage Hoist.tla
 cmp_paths "hoisted \\E guards" Hoist.tla
 
+# --- SANY ASCII user-definable operators, radix literals, call-by-name actions, deferred primed reads (#75)
+both "SANY ASCII ops, radix literals, deferred primed reads" 'r["status"] == "ok" and r["distinct"] == 9 and r["generated"] == 11' SanyOps.tla
+cmp_paths "SANY ASCII ops, radix literals, deferred primed reads" SanyOps.tla
+
+# --- action composition (\cdot) in interpreter and compiler (#76)
+both "action composition (\\cdot)" 'r["status"] == "ok" and r["distinct"] == 10 and r["generated"] == 14' Cdot.tla
+cmp_paths "action composition (\\cdot)" Cdot.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

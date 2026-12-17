@@ -181,7 +181,7 @@ Matches TLC, plus `98`/`99` for bounded runs:
 - **Modules:** `Naturals`, `Integers`, `Sequences`, `FiniteSets`, `TLC` (`:>`, `@@`, `Print`, `PrintT`, `Assert`, `ToString`, `Permutations`, `SortSeq`, `RandomElement`, `TLCGet`/`TLCSet`), plus pure-TLA+ CommunityModules (`FiniteSetsExt`, `Functions`, `SequencesExt`, `Bags`, `Bitwise`, `UndirectedGraphs`, `Folds`, `Json`, `SVG`, `TLCExt`), local `EXTENDS`, and named/unnamed `INSTANCE ... WITH` / `LOCAL`.
 - **Config:** `INIT`/`NEXT`, `SPECIFICATION`, `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CHECK_DEADLOCK`, `CONSTANTS` (model values, `Def = val`, `N <- Def`, `[M]`), `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)` (also combined with `PROPERTY`), `SYMMETRY`, `VIEW`, `ALIAS`, `ASSUME`/`AXIOM`.
 - **Temporal & Fairness:** `[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` with `WF_v` / `SF_v` (compiled & interpreted); general temporal formulas and `WF`/`SF` inside properties via GPVW Büchi product (interpreter).
-- **Not yet:** Java-backed CommunityModules (`IOUtils`, `CSV`), action composition (`\cdot`), general temporal formulas in the compiled path. Untyped/heterogeneous variables that cannot be statically typed fall back cleanly to the interpreter.
+- **Not yet:** Java-backed CommunityModules (`IOUtils`, `CSV`), general temporal formulas in the compiled path. Untyped/heterogeneous variables that cannot be statically typed fall back cleanly to the interpreter.
 
 ## Conformance checking
 

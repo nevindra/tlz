@@ -354,6 +354,10 @@ const Linter = struct {
                 try out.append(self.a, cur.*);
             },
             .app => |ap| {
+                if (ap.ref == .builtin and ap.ref.builtin == .cdot and ap.args.len == 2) {
+                    try self.collectBranches(ap.args[1], cur, out, depth + 1);
+                    return;
+                }
                 // Any primed variable passed by name as an argument counts as assigned.
                 for (ap.args) |arg| markPrimesIn(arg, cur.assigned);
                 switch (ap.ref) {

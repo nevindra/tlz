@@ -269,6 +269,34 @@ pub const Lexer = struct {
         }
         if (c == '\\') {
             if (std.mem.startsWith(u8, rest, "\\/")) return tok(l, .lor, 2, start, line, c0);
+            if (l.i + 2 < s.len) {
+                const rad = s[l.i + 1];
+                if (rad == 'b' or rad == 'B') {
+                    if (s[l.i + 2] == '0' or s[l.i + 2] == '1') {
+                        var j = l.i + 2;
+                        while (j < s.len and isIdentChar(s[j])) j += 1;
+                        for (s[l.i + 2 .. j]) |ch| if (ch != '0' and ch != '1') return l.fail("invalid binary literal");
+                        return tok(l, .number, j - l.i, start, line, c0);
+                    }
+                } else if (rad == 'o' or rad == 'O') {
+                    if (s[l.i + 2] >= '0' and s[l.i + 2] <= '7') {
+                        var j = l.i + 2;
+                        while (j < s.len and isIdentChar(s[j])) j += 1;
+                        for (s[l.i + 2 .. j]) |ch| if (ch < '0' or ch > '7') return l.fail("invalid octal literal");
+                        return tok(l, .number, j - l.i, start, line, c0);
+                    }
+                } else if (rad == 'h' or rad == 'H') {
+                    if (std.ascii.isHex(s[l.i + 2])) {
+                        var j = l.i + 2;
+                        while (j < s.len and isIdentChar(s[j])) j += 1;
+                        const all_hex = for (s[l.i + 2 .. j]) |ch| {
+                            if (!std.ascii.isHex(ch)) break false;
+                        } else true;
+                        if (all_hex) return tok(l, .number, j - l.i, start, line, c0);
+                        if (std.ascii.isDigit(s[l.i + 2])) return l.fail("invalid hexadecimal literal");
+                    }
+                }
+            }
             var j = l.i + 1;
             while (j < s.len and std.ascii.isAlphabetic(s[j])) j += 1;
             if (j > l.i + 1) {
@@ -280,19 +308,24 @@ pub const Lexer = struct {
 
         const Multi = struct { s: []const u8, t: Tag };
         const multis = [_]Multi{
+            .{ .s = "-+->", .t = .infix_op },
+            .{ .s = "(\\X)", .t = .infix_op }, // \otimes
             .{ .s = "<=>", .t = .equiv },
-            .{ .s = "(+)", .t = .infix_op }, // bags: \oplus
-            .{ .s = "(-)", .t = .infix_op }, // bags: \ominus
-            .{ .s = "^^", .t = .infix_op },
-            .{ .s = "**", .t = .infix_op },
-            .{ .s = "&", .t = .infix_op },
+            .{ .s = "(+)", .t = .infix_op }, // \oplus
+            .{ .s = "(-)", .t = .infix_op }, // \ominus
+            .{ .s = "(.)", .t = .infix_op }, // \odot
+            .{ .s = "(/)", .t = .infix_op }, // \oslash
             .{ .s = "|->", .t = .mapsto },
+            .{ .s = "::=", .t = .infix_op },
+            .{ .s = "...", .t = .infix_op },
             .{ .s = "==", .t = .def_eq },
             .{ .s = "/\\", .t = .land },
             .{ .s = "/=", .t = .neq },
+            .{ .s = "//", .t = .infix_op },
             .{ .s = "=>", .t = .implies },
             .{ .s = "=<", .t = .le },
             .{ .s = "<=", .t = .le },
+            .{ .s = "<:", .t = .infix_op },
             .{ .s = ">=", .t = .ge },
             .{ .s = "<<", .t = .langle },
             .{ .s = ">>", .t = .rangle },
@@ -304,6 +337,23 @@ pub const Lexer = struct {
             .{ .s = "@@", .t = .at_at },
             .{ .s = ":>", .t = .colon_gt },
             .{ .s = "::", .t = .colon_colon },
+            .{ .s = ":=", .t = .infix_op },
+            .{ .s = "++", .t = .infix_op },
+            .{ .s = "--", .t = .infix_op },
+            .{ .s = "%%", .t = .infix_op },
+            .{ .s = "&&", .t = .infix_op },
+            .{ .s = "||", .t = .infix_op },
+            .{ .s = "|-", .t = .infix_op },
+            .{ .s = "|=", .t = .infix_op },
+            .{ .s = "-|", .t = .infix_op },
+            .{ .s = "=|", .t = .infix_op },
+            .{ .s = "!!", .t = .infix_op },
+            .{ .s = "##", .t = .infix_op },
+            .{ .s = "$$", .t = .infix_op },
+            .{ .s = "??", .t = .infix_op },
+            .{ .s = "^^", .t = .infix_op },
+            .{ .s = "**", .t = .infix_op },
+            .{ .s = "&", .t = .infix_op },
         };
         for (multis) |m| if (std.mem.startsWith(u8, rest, m.s)) return tok(l, m.t, m.s.len, start, line, c0);
 
@@ -331,12 +381,30 @@ pub const Lexer = struct {
             '*' => .star,
             '%' => .percent,
             '~' => .lnot,
+            '/' => .infix_op,
+            '|' => .infix_op,
+            '$' => .infix_op,
+            '?' => .infix_op,
             else => null,
         };
         if (single) |t| return tok(l, t, 1, start, line, c0);
         return l.fail("unexpected character");
     }
 };
+
+/// Parses a TLA+ integer literal: decimal or radix (\b, \o, \h, case-insensitive).
+pub fn parseNumber(comptime T: type, text: []const u8) std.fmt.ParseIntError!T {
+    if (text.len > 2 and text[0] == '\\') {
+        const base: u8 = switch (text[1]) {
+            'b', 'B' => 2,
+            'o', 'O' => 8,
+            'h', 'H' => 16,
+            else => return error.InvalidCharacter,
+        };
+        return std.fmt.parseInt(T, text[2..], base);
+    }
+    return std.fmt.parseInt(T, text, 10);
+}
 
 /// Unescapes a quoted TLA+ string literal (`"a\"b\nc"` -> `a"b<LF>c`).
 pub fn unescapeString(a: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]const u8 {
@@ -444,6 +512,49 @@ test "lexer: rejects unterminated string and preserves unknown escapes" {
     var line: u32 = 0;
     var col: u32 = 0;
     try std.testing.expectError(error.LexError, tokenize(a, "---- MODULE T ----\nA == \"unterminated\n====\n", &msg, &line, &col));
+}
+
+test "lexer: radix integer literals and SANY ASCII user-definable operators" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var msg: []const u8 = "";
+    var line: u32 = 0;
+    var col: u32 = 0;
+
+    const src =
+        \\---- MODULE Ops ----
+        \\N == <<\b1010, \B11, \o77, \O10, \hFF, \H1a>>
+        \\S == <<1>> \o <<2>>
+        \\A == a ++ b -- c // d %% e && f || g | h
+        \\B == a !! b ## c $$ d ?? e ::= f := g |- h |= i -| j =| k
+        \\C == a ... b (/) c (\X) d (.) e / f $ g ? h <: i -+-> j
+        \\====
+    ;
+    const toks = try tokenize(a, src, &msg, &line, &col);
+    var nums: std.ArrayList(i64) = .empty;
+    var saw_concat = false;
+    var ops: std.ArrayList([]const u8) = .empty;
+    for (toks) |t| {
+        if (t.tag == .number and t.text.len > 2 and t.text[0] == '\\') {
+            try nums.append(a, try parseNumber(i64, t.text));
+        } else if (t.tag == .infix_op) {
+            if (std.mem.eql(u8, t.text, "\\o")) saw_concat = true else try ops.append(a, t.text);
+        }
+    }
+    try std.testing.expectEqualSlices(i64, &.{ 10, 3, 63, 8, 255, 26 }, nums.items);
+    try std.testing.expect(saw_concat);
+    const expected = [_][]const u8{
+        "++", "--", "//", "%%",  "&&",   "||",    "|",
+        "!!", "##", "$$", "??",  "::=",  ":=",    "|-",
+        "|=", "-|", "=|", "...", "(/)",  "(\\X)", "(.)",
+        "/",  "$",  "?",  "<:",  "-+->",
+    };
+    try std.testing.expectEqual(expected.len, ops.items.len);
+    for (expected, ops.items) |want, got| try std.testing.expectEqualStrings(want, got);
+
+    try std.testing.expectError(error.LexError, tokenize(a, "---- MODULE T ----\nX == \\b102\n====\n", &msg, &line, &col));
+    try std.testing.expectError(error.LexError, tokenize(a, "---- MODULE T ----\nX == \\o79\n====\n", &msg, &line, &col));
 }
 
 test "fuzz lexer never panics" {

@@ -46,7 +46,7 @@ cmp_paths() { # spec
   if A="$a" B="$b" python3 -c '
 import json, os
 def key(r):
-    return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"],
+    return (r["status"], r.get("name"), r["generated"], r["distinct"], r["depth"], r.get("loopTo"),
             [(s["action"], s.get("changed"), s["state"], s["stateText"]) for s in r.get("trace", [])])
 a, b = json.loads(os.environ["A"]), json.loads(os.environ["B"])
 assert key(a) == key(b), (key(a), key(b))'; then ok "interp = compiled: $1"; else bad "interp != compiled: $1"; fi
@@ -55,6 +55,7 @@ cmp_paths Viol
 cmp_paths EvalErr
 cmp_paths Vals
 cmp_paths Labels
+cmp_paths Cyc
 
 # --- several workers report what one worker does: counts, error and trace (#4)
 cmp_workers() { # spec cfg path [flag]

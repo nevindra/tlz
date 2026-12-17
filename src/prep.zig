@@ -436,11 +436,7 @@ pub fn prepareBuffers(
     for (p.m.defs) |d| r.def(d) catch {
         if (pr.line_base > 0 and p.err_line >= pr.line_base)
             return rep.failAt("semantic", 150, .{ .file = if (p.err_line == pr.line_base) "<state>" else "<expr>", .hint = p.err_hint }, "in the {s}: {s}", .{ if (p.err_line == pr.line_base) "-state" else "expression", p.err_msg });
-        var sl = specLoc(src, spath, p);
-        if (std.mem.eql(u8, p.err_name, "\\cdot")) {
-            sl.hint = "action composition (A \\cdot B) is not supported by tlz yet";
-            return rep.failAt("unsupported", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
-        }
+        const sl = specLoc(src, spath, p);
         return rep.failAt("semantic", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
     };
     for (p.m.assumes) |as| r.node(as.node) catch {
@@ -456,8 +452,11 @@ pub fn prepareBuffers(
         slot.* = try toValue(p, cv);
     }
 
+    pr.auto_sym_orbits = 0;
+    pr.order_dep_builtin = null;
     var init_node: *ast.Node = undefined;
     var next_node: *ast.Node = undefined;
+    var spec_temps: std.ArrayList(*ast.Node) = .empty;
     if (o.eval_mode and cfg.specification == null and (cfg.init == null or cfg.next == null)) {
         init_node = try a.create(ast.Node);
         init_node.* = .{ .line = 0, .data = .{ .boolean = false } };
@@ -472,9 +471,13 @@ pub fn prepareBuffers(
             .unop => |u| if (u.op == .box and u.e.data == .action_sq) {
                 next_node = u.e.data.action_sq.a;
                 found_next = true;
+            } else if (try L.isTemporal(a, part)) {
+                try spec_temps.append(a, part);
             } else try inits.append(a, part),
             .fairness => {},
-            else => if (!isFairnessPart(part)) try inits.append(a, part),
+            else => if (isFairnessPart(part)) {} else if (try L.isTemporal(a, part)) {
+                try spec_temps.append(a, part);
+            } else try inits.append(a, part),
         };
         if (!found_next or inits.items.len == 0) return rep.failAt("config", 151, cfgLoc(a, csrc, cpath, spec_name, p), "{s} is not of the form Init /\\ [][Next]_vars", .{spec_name});
         if (inits.items.len == 1) init_node = inits.items[0] else {
@@ -558,6 +561,7 @@ pub fn prepareBuffers(
     for (acons) |n| E.markUsed(n);
     for (p.m.assumes) |as| E.markUsed(as.node);
     if (cfg.specification) |sn| if (p.m.findDef(sn)) |sd| E.markDef(sd);
+    for (p.m.defs) |d| _ = E.defNoAction(d);
     for (p.m.defs) |d| if (E.readsState(d.body)) E.markDef(d);
     if (pr.line_base > 0) for (p.m.defs) |d| {
         if (d.line >= pr.line_base) E.markDef(d);
@@ -615,9 +619,23 @@ pub fn prepareBuffers(
             };
         }
         if (lc.fair.items.len > L.max_fair) return rep.fail("config", 151, "{s}: more than {d} fairness conditions", .{ cpath, L.max_fair });
+        var extra_temp: ?*ast.Node = null;
+        if (spec_temps.items.len == 1) {
+            extra_temp = spec_temps.items[0];
+        } else if (spec_temps.items.len > 1) {
+            const tn = try a.create(ast.Node);
+            tn.* = .{ .line = spec_temps.items[0].line, .data = .{ .conj = try spec_temps.toOwnedSlice(a) } };
+            extra_temp = tn;
+        }
         for (prop_nodes, cfg.properties.items) |n, name| {
             lc.name = name;
-            lc.prop(n, null) catch |e| switch (e) {
+            var target = n;
+            if (extra_temp) |et| {
+                const imp = try a.create(ast.Node);
+                imp.* = .{ .line = n.line, .data = .{ .binop = .{ .op = .implies, .l = et, .r = n } } };
+                target = imp;
+            }
+            lc.prop(target, null) catch |e| switch (e) {
                 error.Unsupported => return rep.failAt("unsupported", 151, .{ .file = cpath }, "{s}: {s}", .{ cpath, lc.err }),
                 else => return e,
             };

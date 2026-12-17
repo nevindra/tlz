@@ -28,6 +28,7 @@ pub const Builtin = enum {
     select_seq, // SelectSeq(s, Test)
     unbounded, // the set of \A x : P (evaluating it is an error, as in TLC)
     concat, // s \o t
+    cdot, // A \cdot B (action composition)
     none_of, // CHOOSE x : x \notin S (unbounded): a value not in S
 };
 

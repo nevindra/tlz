@@ -337,7 +337,7 @@ fn value(a: std.mem.Allocator, ts: []const lx.Token, i: *usize, err: *[]const u8
     i.* += 1;
     switch (t.tag) {
         .number => {
-            const v = std.fmt.parseInt(i64, t.text, 10) catch {
+            const v = lx.parseNumber(i64, t.text) catch {
                 err.* = "invalid integer in cfg";
                 return error.CfgError;
             };
@@ -350,7 +350,7 @@ fn value(a: std.mem.Allocator, ts: []const lx.Token, i: *usize, err: *[]const u8
                 return error.CfgError;
             }
             i.* += 1;
-            const mag = std.fmt.parseInt(i128, n.text, 10) catch {
+            const mag = lx.parseNumber(i128, n.text) catch {
                 err.* = "invalid integer in cfg";
                 return error.CfgError;
             };
