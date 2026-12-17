@@ -48,6 +48,21 @@ pub fn haveZig(io: std.Io) bool {
     return childCode(term) == 0;
 }
 
+/// Fast check (no subprocess spawn) for a `zig` file in `$PATH`.
+pub fn zigInPath(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) bool {
+    const path_env = env.get("PATH") orelse return false;
+    const sep: u8 = if (builtin.os.tag == .windows) ';' else ':';
+    const exe_name = if (builtin.os.tag == .windows) "zig.exe" else "zig";
+    var it = std.mem.splitScalar(u8, path_env, sep);
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const cand = std.fs.path.join(a, &.{ dir, exe_name }) catch continue;
+        const st = std.Io.Dir.cwd().statFile(io, cand, .{}) catch continue;
+        if (st.kind == .file) return true;
+    }
+    return false;
+}
+
 /// Resolves the cache directory (TLZ_CACHE > XDG_CACHE_HOME/tlz > HOME/.cache/tlz > user-scoped tmp).
 pub fn cacheDir(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ![]const u8 {
     var cache: []const u8 = undefined;
@@ -120,8 +135,17 @@ fn selfExeFingerprint(a: std.mem.Allocator, io: std.Io) ?[16]u8 {
     return buf;
 }
 
-/// Computes a fast front-end cache key from `(tlz exe stat, spec_src, cfg_src, flags, search_paths)`.
-pub fn fastCacheKey(a: std.mem.Allocator, io: std.Io, spec_src: []const u8, cfg_src: []const u8, no_deadlock: bool, auto_symmetry: bool, search_paths: []const []const u8) ?[32]u8 {
+/// Computes a fast front-end cache key from `(tlz exe stat, spec_src, cfg_src, flags, search_paths, const_overrides)`.
+pub fn fastCacheKey(
+    a: std.mem.Allocator,
+    io: std.Io,
+    spec_src: []const u8,
+    cfg_src: []const u8,
+    no_deadlock: bool,
+    auto_symmetry: bool,
+    search_paths: []const []const u8,
+    const_overrides: []const []const u8,
+) ?[32]u8 {
     const exe_fp = selfExeFingerprint(a, io) orelse return null;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
     sha.update(&exe_fp);
@@ -133,6 +157,11 @@ pub fn fastCacheKey(a: std.mem.Allocator, io: std.Io, spec_src: []const u8, cfg_
     for (search_paths) |sp| {
         sha.update("\x00");
         sha.update(sp);
+    }
+    sha.update("\x01");
+    for (const_overrides) |co| {
+        sha.update("\x00");
+        sha.update(co);
     }
     var dg: [32]u8 = undefined;
     sha.final(&dg);
@@ -149,9 +178,11 @@ pub fn lookupFastCache(
     cache_dir: []const u8,
     spec_arg: []const u8,
     cfg_arg: ?[]const u8,
+    cfg_content: ?[]const u8,
     no_deadlock: bool,
     auto_symmetry: bool,
     search_paths: []const []const u8,
+    const_overrides: []const []const u8,
     fast_key_out: *?[32]u8,
 ) ?FastHit {
     var base = spec_arg;
@@ -162,11 +193,13 @@ pub fn lookupFastCache(
         const t = std.fmt.allocPrint(a, "{s}.tla", .{spec_arg}) catch return null;
         if (exists(io, t) or !exists(io, spec_arg)) spath = t;
     }
-    const cpath = cfg_arg orelse (std.fmt.allocPrint(a, "{s}.cfg", .{base}) catch return null);
     const cwd = std.Io.Dir.cwd();
     const spec_src = cwd.readFileAlloc(io, spath, a, .limited(1 << 26)) catch return null;
-    const cfg_src = cwd.readFileAlloc(io, cpath, a, .limited(1 << 22)) catch return null;
-    const fk = fastCacheKey(a, io, spec_src, cfg_src, no_deadlock, auto_symmetry, search_paths) orelse return null;
+    const cfg_src = cfg_content orelse blk: {
+        const cpath = cfg_arg orelse (std.fmt.allocPrint(a, "{s}.cfg", .{base}) catch return null);
+        break :blk cwd.readFileAlloc(io, cpath, a, .limited(1 << 22)) catch return null;
+    };
+    const fk = fastCacheKey(a, io, spec_src, cfg_src, no_deadlock, auto_symmetry, search_paths, const_overrides) orelse return null;
     fast_key_out.* = fk;
 
     const meta_path = std.fmt.allocPrint(a, "{s}/fast/{s}.meta", .{ cache_dir, &fk }) catch return null;

@@ -30,18 +30,19 @@ const Prep = prep.Prep;
 const usage =
     \\Usage:
     \\  tlz [check] [options] SPEC
-    \\  tlz eval [-config FILE] [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
+    \\  tlz eval [-config FILE|-] [-const K=V]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\  tlz conform -trace FILE|- [options] SPEC
-    \\  tlz inspect [-config FILE] [-I DIR] [-json] SPEC
-    \\  tlz lint [-config FILE] [-I DIR] [-json] SPEC
+    \\  tlz inspect [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
+    \\  tlz lint [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
     \\  tlz cache [path | size | list | clean] [-json]
     \\  tlz mcp                                  MCP server over stdio
     \\  tlz version                              print the version
     \\
     \\Options:
-    \\  -config FILE             cfg file (default: SPEC.cfg)
+    \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
+    \\  -const NAME=VALUE        override a CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
     \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
-    \\  -workers N | auto        worker threads (default: all cores)
+    \\  -workers N | auto        worker threads (default: all cores; interp stays 1-thread until >=256 frontier)
     \\  -deadlock                do not check for deadlock
     \\  -coverage                report distinct/generated counts per action
     \\  -trace-diff              print only changed variables/fields in counterexample traces
@@ -88,7 +89,8 @@ const conform_usage =
     \\
     \\Options:
     \\  -trace FILE              JSON Lines log of observations, or '-' for streaming stdin (required)
-    \\  -config FILE             cfg file (default: SPEC.cfg)
+    \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
+    \\  -const NAME=VALUE        override a CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
     \\  -hidden N                allow up to N unobserved steps between entries (default: 0)
     \\  -stutter                 allow an observation to repeat the state
     \\  -behavior                include one matching behaviour in the output
@@ -108,7 +110,7 @@ const conform_usage =
 
 const eval_usage =
     \\Usage:
-    \\  tlz eval [-config FILE] [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
+    \\  tlz eval [-config FILE|-] [-const NAME=VALUE]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\
     \\Evaluate a TLA+ expression using SPEC's definitions and its cfg's constants.
     \\
@@ -127,6 +129,8 @@ const Mode = enum { auto, interp, compiled };
 const Opts = struct {
     workers: usize,
     cfg_path: ?[]const u8 = null,
+    cfg_content: ?[]const u8 = null,
+    const_overrides: []const []const u8 = &.{},
     spec: ?[]const u8 = null,
     parse_only: bool = false,
     stats: bool = false,
@@ -170,6 +174,8 @@ const Opts = struct {
         return .{
             .spec = o.spec,
             .cfg_path = o.cfg_path,
+            .cfg_content = o.cfg_content,
+            .const_overrides = o.const_overrides,
             .workers = o.workers,
             .no_deadlock = o.no_deadlock,
             .simulate = o.simulate,
@@ -183,6 +189,28 @@ const Opts = struct {
     }
 };
 
+fn loadStdinCfg(a: std.mem.Allocator, io: std.Io, o: *Opts, rep: Rep) !?u8 {
+    const cp = o.cfg_path orelse return null;
+    if (!std.mem.eql(u8, cp, "-")) return null;
+    if (o.conform and o.trace != null and std.mem.eql(u8, o.trace.?, "-")) {
+        return rep.failAt("config", 151, .{ .hint = "pass a file path for either -config or -trace when streaming the other from stdin" }, "cannot read both -config and -trace from stdin", .{});
+    }
+    var inbuf: [16 * 1024]u8 = undefined;
+    var stdin_r = std.Io.File.stdin().reader(io, &inbuf);
+    o.cfg_content = stdin_r.interface.allocRemaining(a, .limited(1 << 22)) catch |e|
+        return rep.failAt("config", 151, .{ .file = "<stdin>" }, "cannot read configuration from stdin ({s})", .{@errorName(e)});
+    return null;
+}
+
+const InterpRunOpts = struct {
+    budget: ?f64 = null,
+    over: ?*bool = null,
+    budget_stats: ?*check.Stats = null,
+    path_note: ?[]const u8 = null,
+    fallback_reason: ?[]const u8 = null,
+    no_zig_budget: ?f64 = null,
+};
+
 fn note(o: *const Opts, comptime fmt: []const u8, args: anytype) void {
     if (!o.json or o.verbose) std.debug.print("tlz: " ++ fmt ++ "\n", args);
 }
@@ -192,10 +220,7 @@ fn runInterp(
     io: std.Io,
     o: *const Opts,
     pr: *Prep,
-    budget: ?f64,
-    over: ?*bool,
-    budget_stats: ?*check.Stats,
-    path_note: ?[]const u8,
+    ro: InterpRunOpts,
 ) !u8 {
     const t0 = std.Io.Timestamp.now(io, .awake);
     const p = &pr.p;
@@ -207,17 +232,17 @@ fn runInterp(
             eff_workers = 1;
             p.workers = 1;
             sw_reason = bname;
-            if (over == null) note(o, "{s} depends on exploration order; using 1 worker", .{bname});
+            if (ro.over == null) note(o, "{s} depends on exploration order; using 1 worker", .{bname});
         }
     }
-    if (over == null and !o.json) std.debug.print("tlz: checking {s} with {s} on {d} worker(s)\n", .{ pr.spath, pr.cpath, eff_workers });
+    if (ro.over == null and !o.json) std.debug.print("tlz: checking {s} with {s} on {d} worker(s)\n", .{ pr.spath, pr.cpath, eff_workers });
     var pp = format.ProgressPrinter{ .io = io, .json = o.json, .t0 = t0 };
     const res = check.run(p, .{
         .threads = eff_workers,
         .check_deadlock = pr.check_deadlock,
         .io = io,
         .stats = o.stats,
-        .budget_s = budget,
+        .budget_s = ro.budget,
         .live = live,
         .coverage = o.coverage,
         .max_states = o.max_states,
@@ -228,14 +253,21 @@ fn runInterp(
         const rep = Rep{ .a = a, .io = io, .json = o.json };
         return rep.fail("semantic", 255, "{s}", .{@errorName(e)});
     };
-    if (res.outcome == .budget) if (over) |f| {
+    if (res.outcome == .budget) if (ro.over) |f| {
         f.* = true;
-        if (budget_stats) |bs| bs.* = .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = res.queue_left };
+        if (ro.budget_stats) |bs| bs.* = .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = res.queue_left };
         return 99;
     };
     const secs = format.secsSince(io, t0);
     const code = format.exitCode(res);
-    if (path_note) |n| note(o, "{s}", .{n});
+    var fb_reason = ro.fallback_reason;
+    if (fb_reason == null) if (ro.no_zig_budget) |nb| {
+        if (secs >= nb * 0.95) {
+            fb_reason = "zig-not-found";
+            note(o, "zig not found in PATH: ran in interpreter only (install Zig to compile large specs)", .{});
+        }
+    };
+    if (ro.path_note) |n| note(o, "{s}", .{n});
     if (o.dump_trace_fmt) |dfmt| if (o.dump_trace_path) |dpath| {
         const tr_opt: ?[]const []const V.Value = res.trace orelse if (res.bad_state) |b| blk: {
             const one = try a.alloc([]const V.Value, 1);
@@ -254,7 +286,13 @@ fn runInterp(
     var fw = std.Io.File.stdout().writer(io, &buf);
     const w = &fw.interface;
     if (o.json) {
-        try format.jsonResult(a, w, p, res, o.coverage, .{ .path = "interp", .secs = secs, .spath = pr.spath, .single_worker_reason = sw_reason });
+        try format.jsonResult(a, w, p, res, o.coverage, .{
+            .path = "interp",
+            .secs = secs,
+            .spath = pr.spath,
+            .single_worker_reason = sw_reason,
+            .fallback_reason = fb_reason,
+        });
         try w.flush();
         return code;
     }
@@ -335,7 +373,7 @@ fn runInterp(
     return code;
 }
 
-fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
+fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_reason: ?[]const u8) !u8 {
     const t0 = std.Io.Timestamp.now(io, .awake);
     const p = &pr.p;
     const seed = o.seed orelse blk: {
@@ -398,6 +436,10 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !u8 {
             try w.writeByte(']');
         }
         if (res.trace) |tr| try format.writeTrace(a, w, p, tr, res.labels);
+        if (fallback_reason) |reason| {
+            try w.writeAll(",\"fallbackReason\":");
+            try rt.jsonStr(w, reason);
+        }
         try w.print(",\"path\":\"interp\",\"elapsed\":{d:.3}", .{secs});
         try format.jsonTail(w);
         try w.writeAll("}\n");
@@ -435,7 +477,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const cache_dir = try cache.cacheDir(a, io, init.environ_map);
     var fast_key: ?[32]u8 = null;
     if (o.spec) |sp| {
-        if (cache.lookupFastCache(a, io, cache_dir, sp, o.cfg_path, o.no_deadlock, o.auto_symmetry, o.search_paths, &fast_key)) |hit| {
+        if (cache.lookupFastCache(a, io, cache_dir, sp, o.cfg_path, o.cfg_content, o.no_deadlock, o.auto_symmetry, o.search_paths, o.const_overrides, &fast_key)) |hit| {
             note(o, "path=compiled (fast-cached)", .{});
             const sim_seed = o.seed orelse blk: {
                 var sb: [8]u8 = undefined;
@@ -465,15 +507,15 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     if (pc != 0) return pc;
     defer epr.deinit();
     if (epr.auto_sym_orbits > 0) note(o, "auto-symmetry: {d} orbit(s)", .{epr.auto_sym_orbits});
-    if (epr.p.init.data == .boolean and !epr.p.init.data.boolean) return runInterp(a, io, o, epr, null, null, null, null);
+    if (epr.p.init.data == .boolean and !epr.p.init.data.boolean) return runInterp(a, io, o, epr, .{});
 
     var why: []const u8 = "";
     const em = prep.emitZig(a, epr, &why);
     if (em == null) {
         if (o.mode == .compiled) return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ epr.spath, why });
         note(o, "path=interp (not compiled: {s})", .{why[0..@min(why.len, 120)]});
-        if (o.simulate) return runSim(a, io, o, epr);
-        return runInterp(a, io, o, epr, null, null, null, null);
+        if (o.simulate) return runSim(a, io, o, epr, null);
+        return runInterp(a, io, o, epr, .{});
     }
     const e = em.?;
 
@@ -488,6 +530,16 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     if (cache.exists(io, cached_bin)) {
         bin = cached_bin;
     } else {
+        if (!cache.zigInPath(a, io, init.environ_map)) {
+            if (o.mode == .compiled) return rep.failAt("semantic", 150, .{
+                .hint = "install Zig (https://ziglang.org/download/) in PATH, or rerun with -interp",
+            }, "zig was not found in PATH; cannot build the compiled checker", .{});
+            if (o.simulate) {
+                note(o, "zig not found in PATH: running simulation in interpreter only (install Zig to compile large specs)", .{});
+                return runSim(a, io, o, epr, "zig-not-found");
+            }
+            return runInterp(a, io, o, epr, .{ .no_zig_budget = o.budget orelse 2.0 });
+        }
         var build_s: f64 = 0;
         if (o.mode == .auto and !o.simulate) {
             var arena2 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -499,14 +551,21 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             defer ipr.deinit();
             var over = false;
             const budget = o.budget orelse 2.0;
-            const code = try runInterp(a2, io, o, ipr, budget, &over, &budget_stats, "path=interp");
+            const code = try runInterp(a2, io, o, ipr, .{
+                .budget = budget,
+                .over = &over,
+                .budget_stats = &budget_stats,
+                .path_note = "path=interp",
+            });
             if (!over) return code;
         }
         if (!cache.haveZig(io)) {
-            if (o.mode == .compiled) return rep.fail("semantic", 150, "zig was not found in PATH; cannot build the compiled checker", .{});
-            std.debug.print("tlz: zig not found in PATH: using the interpreter only\n", .{});
-            if (o.simulate) return runSim(a, io, o, epr);
-            return runInterp(a, io, o, epr, null, null, null, null);
+            if (o.mode == .compiled) return rep.failAt("semantic", 150, .{
+                .hint = "install Zig (https://ziglang.org/download/) in PATH, or rerun with -interp",
+            }, "zig was not found in PATH; cannot build the compiled checker", .{});
+            note(o, "zig not found in PATH: using the interpreter only (install Zig to compile large specs)", .{});
+            if (o.simulate) return runSim(a, io, o, epr, "zig-not-found");
+            return runInterp(a, io, o, epr, .{ .fallback_reason = "zig-not-found" });
         }
         const t0 = std.Io.Timestamp.now(io, .awake);
         cwd.createDirPath(io, cache_dir) catch {};
@@ -525,8 +584,8 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             const pc3 = try prep.prepare(a3, io, o.toPrep(), rep, ipr);
             if (pc3 != 0) return pc3;
             defer ipr.deinit();
-            if (o.simulate) return runSim(a3, io, o, ipr);
-            return runInterp(a3, io, o, ipr, null, null, null, null);
+            if (o.simulate) return runSim(a3, io, o, ipr, "zig-build-failed");
+            return runInterp(a3, io, o, ipr, .{ .fallback_reason = "zig-build-failed" });
         }
         how = try std.fmt.allocPrint(a, "path={s}->compiled build={d:.2}s", .{ if (o.mode == .auto) "interp" else "compiled", build_s });
     }
@@ -561,13 +620,13 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     }, bin.?, cpath, epr.spath, epr.p.src_files);
     if (rc == 97) {
         note(o, "bitset domain exceeded -> interpreter", .{});
-        if (o.simulate) return runSim(a, io, o, epr);
-        return runInterp(a, io, o, epr, null, null, null, null);
+        if (o.simulate) return runSim(a, io, o, epr, null);
+        return runInterp(a, io, o, epr, .{});
     }
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
+const known_options = [_][]const u8{ "config", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "fast", "deterministic", "auto-symmetry", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "parse", "emit-zig", "stats", "simulate", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -591,6 +650,7 @@ fn realMain(init: std.process.Init) !u8 {
     var o = Opts{ .workers = std.Thread.getCpuCount() catch 1 };
     var paths: std.ArrayList([]const u8) = .empty;
     var inc_paths: std.ArrayList([]const u8) = .empty;
+    var const_overrides: std.ArrayList([]const u8) = .empty;
     if (init.environ_map.get("TLA_LIBRARY")) |lib_env| {
         var it = std.mem.splitScalar(u8, lib_env, ':');
         while (it.next()) |dir| if (dir.len > 0) try inc_paths.append(a, dir);
@@ -658,10 +718,17 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "config")) {
             i += 1;
             if (i >= args.len) {
-                bad = "-config needs a file";
+                bad = "-config needs a file (or '-' for stdin)";
                 break;
             }
             o.cfg_path = args[i];
+        } else if (eq(u8, name, "const") or eq(u8, name, "D")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = try std.fmt.allocPrint(a, "-{s} needs NAME=VALUE or NAME<-Def", .{name});
+                break;
+            }
+            try const_overrides.append(a, args[i]);
         } else if (eq(u8, name, "I")) {
             i += 1;
             if (i >= args.len) {
@@ -845,6 +912,7 @@ fn realMain(init: std.process.Init) !u8 {
         }
     }
     o.search_paths = inc_paths.items;
+    o.const_overrides = const_overrides.items;
     const rep = Rep{ .a = a, .io = io, .json = o.json };
     if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
     if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));
@@ -857,6 +925,7 @@ fn realMain(init: std.process.Init) !u8 {
             try fw.interface.flush();
             return 1;
         }
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
         const pr = try a.create(Prep);
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
@@ -869,6 +938,7 @@ fn realMain(init: std.process.Init) !u8 {
             std.debug.print("{s}", .{eval_usage});
             return 2;
         }
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
         const pr = try a.create(Prep);
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
@@ -877,6 +947,7 @@ fn realMain(init: std.process.Init) !u8 {
     }
     if (o.inspect) {
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz inspect [-config FILE] [-I DIR] [-json] SPEC" }, "no spec file given", .{});
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
         const arg = o.spec.?;
         var base = arg;
         var spath = arg;
@@ -893,10 +964,19 @@ fn realMain(init: std.process.Init) !u8 {
             return rep.failAt("parse", 150, .{ .file = spath, .line = diag.line, .col = diag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, diag.line, diag.col, diag.msg, diag.near });
         const cpath = o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
         var cfg_val: ?cfgp.Config = null;
-        if (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22))) |csrc| {
+        if (o.cfg_content) |csrc| {
+            var cdiag: cfgp.Diag = .{};
+            if (cfgp.parse(a, csrc, &cdiag)) |parsed| cfg_val = parsed else |_| {}
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22))) |csrc| {
             var cdiag: cfgp.Diag = .{};
             if (cfgp.parse(a, csrc, &cdiag)) |parsed| cfg_val = parsed else |_| {}
         } else |_| {}
+        if (o.const_overrides.len > 0) {
+            if (cfg_val == null) cfg_val = .{};
+            var odiag: cfgp.Diag = .{};
+            cfgp.applyOverrides(a, &cfg_val.?, o.const_overrides, &odiag) catch
+                return rep.failAt("config", 151, .{ .hint = "use -const NAME=VALUE or -const NAME<-Def" }, "-const: {s}", .{odiag.msg});
+        }
         var buf: [4096]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &buf);
         try format.writeInspect(&fw.interface, &m, if (cfg_val) |*cv| cv else null, spath, o.json);
@@ -905,7 +985,8 @@ fn realMain(init: std.process.Init) !u8 {
     }
     if (o.lint_mode) {
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz lint [-config FILE] [-I DIR] [-json] SPEC" }, "no spec file given", .{});
-        return lint.run(a, io, .{ .spec = o.spec.?, .cfg_path = o.cfg_path, .search_paths = o.search_paths, .json = o.json });
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
+        return lint.run(a, io, .{ .spec = o.spec.?, .cfg_path = o.cfg_path, .cfg_content = o.cfg_content, .const_overrides = o.const_overrides, .search_paths = o.search_paths, .json = o.json });
     }
     if (o.spec == null) {
         if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});
@@ -943,6 +1024,7 @@ fn realMain(init: std.process.Init) !u8 {
         return failed;
     }
     if (paths.items.len > 1) return rep.failAt("config", 151, .{ .hint = "pass one SPEC file (or use --parse for several)" }, "unexpected extra spec argument '{s}'", .{paths.items[1]});
+    if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
 
     if (o.emit_dir) |dir| {
         const pr = try a.create(Prep);
@@ -984,7 +1066,7 @@ fn realMain(init: std.process.Init) !u8 {
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
         defer pr.deinit();
-        return runSim(a, io, &o, pr);
+        return runSim(a, io, &o, pr, null);
     }
     if (o.mode == .interp) {
         const pr = try a.create(Prep);
@@ -992,7 +1074,7 @@ fn realMain(init: std.process.Init) !u8 {
         if (pc != 0) return pc;
         defer pr.deinit();
         if (pr.auto_sym_orbits > 0) note(&o, "auto-symmetry: {d} orbit(s)", .{pr.auto_sym_orbits});
-        return runInterp(a, io, &o, pr, o.budget, null, null, null);
+        return runInterp(a, io, &o, pr, .{ .budget = o.budget });
     }
     return hybrid(init, &o);
 }

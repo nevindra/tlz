@@ -214,7 +214,13 @@ pub fn coverageReport(a: std.mem.Allocator, p: *const E.Program, res: check.Resu
 }
 
 /// How a result came about, for the JSON tail.
-pub const RunInfo = struct { path: []const u8, secs: f64, spath: []const u8, single_worker_reason: ?[]const u8 = null };
+pub const RunInfo = struct {
+    path: []const u8,
+    secs: f64,
+    spath: []const u8,
+    single_worker_reason: ?[]const u8 = null,
+    fallback_reason: ?[]const u8 = null,
+};
 
 pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res: check.Result, coverage: bool, info: RunInfo) !void {
     const trace: ?[]const []const V.Value = res.trace orelse if (res.bad_state) |b| blk: {
@@ -274,6 +280,10 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
     }
     if (info.single_worker_reason) |reason| {
         try w.writeAll(",\"workers\":1,\"singleWorkerReason\":");
+        try rt.jsonStr(w, reason);
+    }
+    if (info.fallback_reason) |reason| {
+        try w.writeAll(",\"fallbackReason\":");
         try rt.jsonStr(w, reason);
     }
     try w.print(",\"path\":\"{s}\",\"elapsed\":{d:.3}", .{ info.path, info.secs });

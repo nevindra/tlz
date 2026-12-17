@@ -24,6 +24,8 @@ const Rep = format.Rep;
 pub const Opts = struct {
     spec: ?[]const u8 = null,
     cfg_path: ?[]const u8 = null,
+    cfg_content: ?[]const u8 = null,
+    const_overrides: []const []const u8 = &.{},
     workers: usize = 1,
     no_deadlock: bool = false,
     simulate: bool = false,
@@ -274,11 +276,11 @@ pub fn prepare(a: std.mem.Allocator, io: std.Io, o: Opts, rep: Rep, pr: *Prep) !
         const t = try std.fmt.allocPrint(a, "{s}.tla", .{arg});
         if (cache.exists(io, t) or !cache.exists(io, arg)) spath = t;
     }
-    const cpath = o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
+    const cpath = if (o.cfg_content != null) "<stdin>" else o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
 
     const src0 = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
         return rep.failAt("semantic", 150, .{ .file = spath, .hint = "tlz reads SPEC.tla (and SPEC.cfg next to it); check the path" }, "Cannot find source file for module {s} ({s}).", .{ std.fs.path.stem(spath), spath });
-    const csrc = std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22)) catch if (o.eval_mode) @as([]u8, @constCast("")) else return rep.failAt("config", 151, .{ .file = cpath, .hint = "write a cfg with INIT and NEXT (or SPECIFICATION) next to the spec, or pass -config FILE" }, "TLC encountered the following error reading the configuration file {s}:\nFile not found.", .{cpath});
+    const csrc = o.cfg_content orelse (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22)) catch if (o.eval_mode) @as([]const u8, "") else return rep.failAt("config", 151, .{ .file = cpath, .hint = "write a cfg with INIT and NEXT (or SPECIFICATION) next to the spec, or pass -config FILE" }, "TLC encountered the following error reading the configuration file {s}:\nFile not found.", .{cpath}));
 
     return prepareBuffers(a, io, o, rep, spath, cpath, src0, csrc, pr);
 }
@@ -333,10 +335,15 @@ pub fn prepareBuffers(
     const src_files = files.items;
 
     var cdiag: cfgp.Diag = .{};
-    const cfg = cfgp.parse(a, csrc, &cdiag) catch {
+    var cfg = cfgp.parse(a, csrc, &cdiag) catch {
         const unsup = std.mem.indexOf(u8, cdiag.msg, "not supported") != null;
         return rep.failAt(if (unsup) "unsupported" else "config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
     };
+    if (o.const_overrides.len > 0) {
+        var odiag: cfgp.Diag = .{};
+        cfgp.applyOverrides(a, &cfg, o.const_overrides, &odiag) catch
+            return rep.failAt("config", 151, .{ .hint = "use -const NAME=VALUE (e.g. -const N=3 -const Guard=FALSE -const S={a,b}) or -const NAME<-Def" }, "-const: {s}", .{odiag.msg});
+    }
     pr.cfg = cfg;
     pr.check_deadlock = cfg.check_deadlock and !o.no_deadlock;
 

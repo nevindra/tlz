@@ -7,7 +7,7 @@
 //! time: the first one must match an initial state, every next one a successor
 //! (by Next, by the named action if given) of a frontier state. Variables an
 //! observation leaves out are unconstrained, which is why there can be many
-//! candidates. Output, JSON shape and exit codes follow `everystate conform`.
+//! candidates. Exit codes follow `everystate conform`; `-json` emits schema-2 JSON.
 
 const std = @import("std");
 const V = @import("value.zig");

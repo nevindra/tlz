@@ -98,9 +98,10 @@ Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux) + **NVIDIA RTX 4070 SUPER** (f
 ```
 tlz [check] [options] SPEC[.tla]
 
-  -config FILE        configuration file (default: SPEC.cfg)
+  -config FILE|-      configuration file (default: SPEC.cfg; '-' reads cfg from stdin)
+  -const NAME=VALUE   override a CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
   -I DIR              add directory to module search path (repeatable; also TLA_LIBRARY)
-  -workers N|auto     threads (default: one per core)
+  -workers N|auto     threads (default: one per core; interp stays 1-thread until >=256 frontier)
   -deadlock           do not check for deadlock
   -json               print one schema-2 JSON object on the last line of stdout
   -json=stream        -json, with NDJSON progress events before the final result
@@ -141,11 +142,22 @@ Compiled binaries are cached in `$TLZ_CACHE` (default `~/.cache/tlz`).
 |---|---|
 | Everyday check / unknown size | `tlz check Spec.tla` |
 | Tiny spec / rapid edit loop | `tlz -interp Spec.tla` |
-| Re-running a large cached spec | `tlz -compiled Spec.tla` |
+| Re-running a large cached spec (or fail-fast CI) | `tlz -compiled Spec.tla` |
+| Parameter sweeps / planted-bug overrides | `tlz -const Guard=FALSE -const N=4 Spec.tla` |
+| Parallel test suite (`t.Parallel()`, `pytest -n`) | `tlz -json -interp -workers 1 Spec.tla` |
 | Symmetric model-value `CONSTANTS` | `tlz -auto-symmetry Spec.tla` |
 | Bit-for-bit identical violation order (CI) | `tlz -deterministic Spec.tla` |
 | Huge / unbounded state space | `tlz -simulate num=20000 -depth 200 -seed 1 Spec.tla` |
 | Coding agents / automation | `tlz -json -timeout 120 Spec.tla` |
+
+### Migrating from TLC / everystate & CI
+
+`tlz` works as a drop-in CLI, and unlocks extra wins when migrating a test harness or CI pipeline (see [AGENTS.md](AGENTS.md#migrating-from-tlc--everystate--running-test-suites-in-ci) for full details):
+
+- **No temp `.cfg` files:** use repeatable `-const Name=Value` (`-D Name=Value`) or `-config -` (stdin) instead of regex-mutating `.cfg` copies.
+- **No temp conformance logs:** pipe JSONL directly into `tlz conform -json -trace - Spec.tla`.
+- **Parallel test runners:** pass `-workers 1` under `t.Parallel()` / `pytest -n` to avoid `N × N` thread oversubscription on medium specs.
+- **CI with vs without Zig:** small specs run standalone with `-interp` (if `zig` is absent in default mode and a run exceeds `-budget`, `-json` emits `"fallbackReason":"zig-not-found"` without wasting `-budget`). For large specs, install Zig 0.17.1, cache `$TLZ_CACHE` (`tlz cache path`), and pass `-compiled` to fail fast if Zig is missing.
 
 ### Exit codes
 

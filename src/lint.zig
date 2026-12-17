@@ -18,6 +18,8 @@ const Def = ast.Def;
 pub const Opts = struct {
     spec: []const u8,
     cfg_path: ?[]const u8 = null,
+    cfg_content: ?[]const u8 = null,
+    const_overrides: []const []const u8 = &.{},
     search_paths: []const []const u8 = &.{},
     json: bool = false,
 };
@@ -644,7 +646,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
         const t = try std.fmt.allocPrint(a, "{s}.tla", .{o.spec});
         if (cache.exists(io, t) or !cache.exists(io, o.spec)) spath = t;
     }
-    const cpath = o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
+    const cpath = if (o.cfg_content != null) "<stdin>" else o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
 
     const src = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
         return rep.failAt("semantic", 150, .{ .file = spath }, "Cannot find source file {s}.", .{spath});
@@ -660,13 +662,23 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
 
     // Optional cfg: parse if present (or required when explicitly given via -config).
     var cfg_opt: ?cfgp.Config = null;
-    if (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22))) |csrc| {
+    if (o.cfg_content) |csrc| {
+        var cdiag: cfgp.Diag = .{};
+        cfg_opt = cfgp.parse(a, csrc, &cdiag) catch
+            return rep.failAt("config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
+    } else if (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22))) |csrc| {
         var cdiag: cfgp.Diag = .{};
         cfg_opt = cfgp.parse(a, csrc, &cdiag) catch
             return rep.failAt("config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
     } else |_| {
         if (o.cfg_path != null)
             return rep.failAt("config", 151, .{ .file = cpath }, "Cannot read configuration file {s}.", .{cpath});
+    }
+    if (o.const_overrides.len > 0) {
+        if (cfg_opt == null) cfg_opt = .{};
+        var odiag: cfgp.Diag = .{};
+        cfgp.applyOverrides(a, &cfg_opt.?, o.const_overrides, &odiag) catch
+            return rep.failAt("config", 151, .{ .hint = "use -const NAME=VALUE or -const NAME<-Def" }, "-const: {s}", .{odiag.msg});
     }
 
     var p = E.Program{

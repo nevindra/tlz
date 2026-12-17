@@ -19,7 +19,9 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 |---|---|---|
 | Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; ~1 ms / ~12 MB on tiny specs |
 | Default safety check (unknown size) | `tlz -json -timeout 120 Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with auto-packed compact `State` structs, 256-shard 64-byte quotiented visited table, batched `@prefetch`, delta invariants, and branchless BitSet/SIMD lowering |
-| Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips 2 s interpreter warm-up and hits the warm front-end cache (~2–6 ms startup) |
+| Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips 2 s interpreter warm-up and hits the warm front-end cache (~2–6 ms startup); fails fast if Zig is missing |
+| Calibration / planted-bug / parameter sweeps | `tlz -json -const Guard=FALSE -const N=4 Spec.tla` | Repeatable `-const NAME=VALUE` (alias `-D`, or `NAME<-Def`) overrides `.cfg` without temp files; `-config -` reads cfg from stdin |
+| Parallel test suite (`t.Parallel()`, `pytest -n`) | `tlz -json -interp -workers 1 -timeout 30 Spec.tla` | Avoids `N × N` thread oversubscription when the outer test runner already runs specs concurrently |
 | Safety check with symmetric model-value `CONSTANTS` | `tlz -json -auto-symmetry -timeout 120 Spec.tla` | Soundly reduces state space & RAM by 10×–40,000× (automatically skipped if `PROPERTIES` or non-scalar `CHOOSE` is present) |
 | Need exact 1-worker counterexample tie-breaking | `tlz -json -deterministic -timeout 120 Spec.tla` | Keyed multi-worker BFS matches 1-worker violation order identically |
 | Huge / unbounded spec (bug hunting) | `tlz -json -simulate num=20000 -depth 200 -seed 1 Spec.tla` | Parallel native simulation for large step budgets; check `mode` and `propertiesNotChecked` |
@@ -27,6 +29,7 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 | Catch common spec bugs before checking | `tlz lint -json Spec.tla` | Static check for unprimed updates (`x = x + 1`), missing assignments, unused declarations, and shadowed names |
 | Debug why an action is disabled | `tlz eval -json --why-not Spec.tla 'Act' -state '…'` | Lists exact failing guard conjuncts with file, line, expression, and value |
 | Human-readable counterexample diffs / diagrams | `tlz -trace-diff Spec.tla` / `tlz -dumpTrace mermaid out.mmd Spec.tla` | `-trace-diff` shows only changed fields/entries; `-dumpTrace` exports `itf`, `dot`, or `mermaid` (interpreter) |
+| Manage compiled-checker cache | `tlz cache [path\|size\|list\|clean] -json` | Inspect or clear `$TLZ_CACHE` (default `~/.cache/tlz`) |
 
 1. **Always bound the run.** A spec with an unbounded variable (a counter, a growing queue) never
    finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
@@ -46,12 +49,60 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
    `parse`, `config`, `semantic`, or `unsupported`. `unsupported` means valid TLA+ that tlz does
    not handle yet, so do not keep "fixing" the syntax.
 
+## Migrating from TLC / everystate & running test suites in CI
+
+`tlz` accepts TLC/everystate flags as a drop-in, **but do not stop at swapping the binary name**
+when migrating a spec harness (e.g., Go `go test` / `spectest.go`, pytest, or CI):
+
+1. **Delete `.cfg` temp-file & regex mutation code.** For planted-bug / calibration / parameter-sweep
+   matrices (flipping a guard `TRUE -> FALSE`, varying `N`), pass repeatable `-const NAME=VALUE`
+   (or `-D NAME=VALUE`, or `-const Op<-AltOp`) directly on the CLI, or pipe a generated cfg via
+   `-config -`. Later `-const` overrides earlier ones and replaces matching `.cfg` entries.
+2. **Stream conformance logs over `stdin`.** Use `tlz conform -json -trace - Spec.tla` instead of
+   writing temporary `.jsonl` files to disk; it validates incrementally and exits on the first
+   mismatch (`20`) or invariant violation (`12`).
+3. **Add `tlz lint -json` as a static gate.** Catches unprimed updates (`x = x + 1`), missing
+   assignments, unused declarations, and shadowed names before BFS runs.
+4. **Use schema 2 cleanly.** Both `tlz -json` and `tlz conform -json` emit schema-2 JSON with
+   `version`, `schema: 2`, native JSON `state`, and TLA+ text `stateText` (including
+   `behavior[].state` / `behavior[].stateText` in `tlz conform -behavior`). Read `version` from
+   the JSON result (or cache `tlz version` once) instead of spawning `tlz version` per test.
+5. **Avoid thread oversubscription in parallel test runners.**
+   - In interpreter mode, `tlz` stays single-threaded automatically until a BFS level reaches
+     `>= 256` states, then spawns `-workers` threads (default: all cores). Compiled mode spawns
+     `-workers` threads up front.
+   - When an outer test runner already runs specs concurrently (e.g., `t.Parallel()` in Go,
+     `pytest -n`, `xargs -P`), pass `-workers 1` (or `max(1, cores / concurrency)`) so medium specs
+     do not spawn `N × N` competing threads, and pass `-interp` for small specs to skip compilation
+     checks.
+6. **Be explicit about Zig in CI:**
+   - **Quick / small specs (no Zig needed):** install the binary via `install.sh` and run with
+     `-interp` (or default auto). If Zig is not in `PATH` in auto mode, `tlz` runs the interpreter
+     once without wasting `-budget` and adds `"fallbackReason":"zig-not-found"` to `-json` if the
+     run crosses `-budget`.
+   - **Large / full specs (compiled mode):** install Zig 0.17.1, cache `$TLZ_CACHE` across CI runs
+     (inspect with `tlz cache size` / `tlz cache path`), and pass `-compiled` if you want a missing
+     Zig toolchain to fail fast (exit `150`) instead of silently running in the interpreter.
+
+```yaml
+# Example CI snippet: small specs (no Zig) vs large compiled specs (with Zig + cache)
+- name: Install tlz
+  run: curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh
+- name: Lint & check quick specs (interp-only)
+  run: |
+    tlz lint -json Spec.tla
+    tlz -json -interp -workers 1 -timeout 60 Spec.tla
+# For large specs: install Zig 0.17.1, cache ~/.cache/tlz (TLZ_CACHE), and run with -compiled
+```
+
 ## Results (`schema` 2)
 
 Every result of a check, simulation, `tlz eval`, `tlz conform`, `tlz inspect`, `tlz lint`, or `tlz cache` has
 `status`, `version` and `schema` (2). Results of a search also have `generated`,
 `distinct`, `queue` and `depth`, the `path` taken (`interp` or `compiled`), and `elapsed` in
-seconds (plus `singleWorkerReason` when `RandomElement` forces 1 worker for determinism).
+seconds (plus `singleWorkerReason` when `RandomElement` forces 1 worker for determinism, and
+`fallbackReason` — e.g. `"zig-not-found"` or `"zig-build-failed"` — when `auto` mode stayed in
+the interpreter past `-budget` because compilation was unavailable).
 
 | status | exit | meaning | extra fields |
 |---|---:|---|---|
@@ -134,12 +185,13 @@ States outside the model are still checked against the invariants.
 ## MCP
 
 `tlz mcp` is a Model Context Protocol server over stdio. It offers six tools, each of which runs
-tlz with `-json` and returns its result object, both as text and as `structuredContent`:
+tlz with `-json` and returns its result object, both as text and as `structuredContent` (all six
+support `constants` overrides without editing `.cfg` files):
 
-- `tlz_check`: bounded by `timeout`, 120 s by default;
-- `tlz_eval`: supports `whyNot: true` for guard failure breakdown;
-- `tlz_simulate`;
-- `tlz_conform`;
+- `tlz_check`: bounded by `timeout` (120 s default); supports `constants`, `autoSymmetry`, `deterministic`;
+- `tlz_eval`: supports `whyNot: true` for guard failure breakdown and `constants`;
+- `tlz_simulate`: supports `constants`;
+- `tlz_conform`: supports `constants`;
 - `tlz_inspect`: inspect spec constants, variables, definitions, and cfg directives;
 - `tlz_lint`: static analysis for unprimed updates, missing assignments, unused declarations, and shadowed names.
 
@@ -154,9 +206,14 @@ claude mcp add tlz -- tlz mcp
 
 - `-deadlock` turns deadlock checking off. It does not turn it on.
 - Hybrid mode (the default) may spend up to `-budget` seconds (default 2) in the interpreter, then
-  build a native checker with `zig`. `-timeout` covers both. Use `-interp` for small specs (no
-  compile overhead), and `-compiled` when repeatedly checking a large spec whose binary is
-  already cached.
+  build a native checker with `zig`. `-timeout` covers both. If `zig` is not in `PATH`, hybrid mode
+  runs the interpreter once without wasting `-budget` and sets `"fallbackReason":"zig-not-found"` in
+  `-json` when the run exceeds `-budget`. Use `-interp` for small specs (no compile overhead), and
+  `-compiled` when repeatedly checking a large spec (or in CI when missing Zig should fail fast).
+- Under parallel test runners (`t.Parallel()`, `pytest -n`), pass `-workers 1` so medium specs do
+  not spawn `N × N` threads once a BFS level reaches 256 states.
+- `-config -` reads the `.cfg` from `stdin` (cannot be combined with `tlz conform -trace -`).
+  Prefer `-const NAME=VALUE` (or `-D NAME=VALUE`) over copying/mutating `.cfg` files.
 - Fast parallel safety BFS is the default (exact counts on passing runs, valid shortest
   counterexamples on violations, ~50% lower RAM via lazy parent replay; `-fast` is accepted for
   compatibility). Pass `-deterministic` only if you need bit-for-bit identical violation

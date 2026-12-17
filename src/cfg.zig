@@ -11,11 +11,18 @@ pub const CValue = union(enum) {
     set: []CValue,
 };
 
+pub const Constant = struct { name: []const u8, val: CValue, module: ?[]const u8 = null };
+
+pub const Override = union(enum) {
+    constant: Constant,
+    subst: Subst,
+};
+
 pub const Config = struct {
     specification: ?[]const u8 = null,
     init: ?[]const u8 = null,
     next: ?[]const u8 = null,
-    constants: std.ArrayList(struct { name: []const u8, val: CValue, module: ?[]const u8 = null }) = .empty,
+    constants: std.ArrayList(Constant) = .empty,
     /// CONSTANT N <- Def: N (a constant or a definition) means the spec's definition Def
     substs: std.ArrayList(Subst) = .empty,
     invariants: std.ArrayList([]const u8) = .empty,
@@ -204,6 +211,123 @@ fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
 
+fn sameModule(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+/// Parses a single CLI `-const` / `-D` assignment (`NAME=VALUE`, `NAME=[M] VALUE`,
+/// `NAME<-Def`, or `NAME<-[M] Def`) using the same constant syntax as `.cfg`.
+pub fn parseConstantOverride(a: std.mem.Allocator, src: []const u8, d: *Diag) !Override {
+    var l = lx.Lexer{ .src = src };
+    var toks: std.ArrayList(lx.Token) = .empty;
+    var msg: []const u8 = "";
+    const err = &msg;
+    errdefer d.msg = msg;
+    while (true) {
+        const t = l.next() catch {
+            err.* = l.err_msg;
+            d.line = l.err_line;
+            d.col = l.err_col;
+            return error.CfgError;
+        };
+        try toks.append(a, t);
+        if (t.tag == .eof) break;
+    }
+    const ts = toks.items;
+    const t = ts[0];
+    d.line = t.line;
+    d.col = t.col;
+    if (t.tag != .ident) {
+        err.* = "expected NAME=VALUE or NAME<-Def in -const";
+        return error.CfgError;
+    }
+    const word = t.text;
+    var i: usize = 0;
+    var ov: Override = undefined;
+    if (ts[1].tag == .lt and ts[2].tag == .minus and ts[2].line == ts[1].line and ts[2].col == ts[1].col + 1) {
+        i = 3;
+        var smod: ?[]const u8 = null;
+        if (ts[i].tag == .lbrack) {
+            if (ts[i + 1].tag != .ident or ts[i + 2].tag != .rbrack) {
+                err.* = "expected NAME <- [Module] Def in -const";
+                return error.CfgError;
+            }
+            smod = ts[i + 1].text;
+            i += 3;
+        }
+        const def_name = (try readName(a, ts, &i)) orelse {
+            err.* = "expected a definition's name after <- in -const";
+            return error.CfgError;
+        };
+        ov = .{ .subst = .{ .name = word, .def = def_name, .line = t.line, .col = t.col, .module = smod } };
+    } else if (ts[1].tag == .eq) {
+        i = 2;
+        var vmod: ?[]const u8 = null;
+        if (ts[i].tag == .lbrack and ts[i + 1].tag == .ident and ts[i + 2].tag == .rbrack) {
+            vmod = ts[i + 1].text;
+            i += 3;
+        }
+        const v = try value(a, ts, &i, err);
+        ov = .{ .constant = .{ .name = word, .val = v, .module = vmod } };
+    } else {
+        err.* = "expected NAME=VALUE or NAME<-Def in -const";
+        return error.CfgError;
+    }
+    if (ts[i].tag != .eof) {
+        d.line = ts[i].line;
+        d.col = ts[i].col;
+        err.* = std.fmt.allocPrint(a, "unexpected '{s}' after constant value in -const", .{ts[i].text}) catch "unexpected trailing token in -const";
+        return error.CfgError;
+    }
+    return ov;
+}
+
+/// Applies CLI `-const` / `-D` overrides on top of a parsed `Config`.
+/// Later overrides replace earlier ones and any matching entry from the `.cfg`.
+pub fn applyOverrides(a: std.mem.Allocator, c: *Config, overrides: []const []const u8, d: *Diag) !void {
+    for (overrides) |raw| {
+        const ov = try parseConstantOverride(a, raw, d);
+        switch (ov) {
+            .constant => |cv| {
+                var ci: usize = 0;
+                while (ci < c.constants.items.len) {
+                    const cur = c.constants.items[ci];
+                    if (eq(cur.name, cv.name) and (cv.module == null or sameModule(cur.module, cv.module))) {
+                        _ = c.constants.orderedRemove(ci);
+                    } else ci += 1;
+                }
+                var si: usize = 0;
+                while (si < c.substs.items.len) {
+                    const cur = c.substs.items[si];
+                    if (eq(cur.name, cv.name) and (cv.module == null or sameModule(cur.module, cv.module))) {
+                        _ = c.substs.orderedRemove(si);
+                    } else si += 1;
+                }
+                try c.constants.append(a, cv);
+            },
+            .subst => |sb| {
+                var ci: usize = 0;
+                while (ci < c.constants.items.len) {
+                    const cur = c.constants.items[ci];
+                    if (eq(cur.name, sb.name) and (sb.module == null or sameModule(cur.module, sb.module))) {
+                        _ = c.constants.orderedRemove(ci);
+                    } else ci += 1;
+                }
+                var si: usize = 0;
+                while (si < c.substs.items.len) {
+                    const cur = c.substs.items[si];
+                    if (eq(cur.name, sb.name) and (sb.module == null or sameModule(cur.module, sb.module))) {
+                        _ = c.substs.orderedRemove(si);
+                    } else si += 1;
+                }
+                try c.substs.append(a, sb);
+            },
+        }
+    }
+}
+
 fn value(a: std.mem.Allocator, ts: []const lx.Token, i: *usize, err: *[]const u8) !CValue {
     const t = ts[i.*];
     if (t.tag == .eof) {
@@ -296,6 +420,40 @@ test "cfg: parses standard directives, qualified names, and rejects truncated in
     const bads = [_][]const u8{ "INIT", "CONSTANTS X =", "CONSTANTS X = {1,", "CHECK_DEADLOCK MAYBE", "SYMMETRY" };
     for (bads) |src| {
         try std.testing.expectError(error.CfgError, parse(a, src, &diag));
+    }
+}
+
+test "cfg: constant overrides replace cfg values and substs cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag: Diag = .{};
+    var c = try parse(a,
+        \\INIT Init
+        \\NEXT Next
+        \\CONSTANTS
+        \\  Guard = TRUE
+        \\  N = 3
+        \\  Op <- OldOp
+    , &diag);
+    try applyOverrides(a, &c, &.{ "Guard=FALSE", "N=-5", "N=7", "Procs={p1,p2}", "Op<-NewOp" }, &diag);
+    try std.testing.expectEqual(@as(usize, 3), c.constants.items.len);
+    try std.testing.expectEqualStrings("Guard", c.constants.items[0].name);
+    try std.testing.expectEqual(false, c.constants.items[0].val.boolean);
+    try std.testing.expectEqualStrings("N", c.constants.items[1].name);
+    try std.testing.expectEqual(@as(i64, 7), c.constants.items[1].val.int);
+    try std.testing.expectEqualStrings("Procs", c.constants.items[2].name);
+    try std.testing.expectEqual(@as(usize, 2), c.constants.items[2].val.set.len);
+    try std.testing.expectEqual(@as(usize, 1), c.substs.items.len);
+    try std.testing.expectEqualStrings("NewOp", c.substs.items[0].def);
+
+    // Constant overriding a previous subst removes the subst
+    try applyOverrides(a, &c, &.{"Op=42"}, &diag);
+    try std.testing.expectEqual(@as(usize, 0), c.substs.items.len);
+
+    // Malformed overrides fail cleanly
+    for ([_][]const u8{ "", "X", "X=", "X=1 2", "X<-", "123=4" }) |bad_ov| {
+        try std.testing.expectError(error.CfgError, parseConstantOverride(a, bad_ov, &diag));
     }
 }
 

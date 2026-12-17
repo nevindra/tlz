@@ -436,5 +436,52 @@ EOF
 printf 'INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/PackOverflowEnum.cfg"
 jcheck "issue #66: EnumStr out-of-domain falls back cleanly and catches TypeOK violation" 'r["status"] == "invariant" and r["name"] == "TypeOK" and r["trace"][-1]["state"]["st"] == "error" and code == 12' "$T" -compiled -json "$ASDIR/PackOverflowEnum.tla"
 
+# --- -const / -D overrides, -config - (stdin), fast-cache isolation, and MCP constants
+cat > "$ASDIR/Plant.tla" <<'EOF'
+---- MODULE Plant ----
+EXTENDS Naturals
+CONSTANTS N, Guard, StepOp(_)
+VARIABLE x
+SafeStep(v) == v < N /\ x' = v + 1
+BugStep(v) == v < N + 1 /\ x' = v + 1
+Init == x = 0
+Next == (Guard => x < N) /\ StepOp(x)
+Inv == x <= N
+====
+EOF
+printf 'CONSTANTS\n  N = 3\n  Guard = TRUE\n  StepOp <- SafeStep\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$ASDIR/Plant.cfg"
+jcheck "-const baseline passes (interp)" 'r["status"] == "ok" and r["distinct"] == 4 and code == 0' "$T" -json -interp "$ASDIR/Plant.tla"
+jcheck "-const flips Guard=FALSE and subst StepOp<-BugStep catches violation (interp)" 'r["status"] == "invariant" and r["name"] == "Inv" and r["trace"][-1]["state"]["x"] == 4 and code == 12' "$T" -json -interp -const Guard=FALSE -const 'StepOp<-BugStep' "$ASDIR/Plant.tla"
+jcheck "-D alias and last-override-wins (compiled fast-cache isolation)" 'r["status"] == "ok" and r["distinct"] == 6 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -D N=2 -D N=5 "$ASDIR/Plant.tla"
+jcheck "-const different value on same spec/cfg does not hit stale fast cache" 'r["status"] == "ok" and r["distinct"] == 3 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -const N=2 "$ASDIR/Plant.tla"
+jcheck "-const in tlz eval" 'r["value"] == 10 and code == 0' "$T" eval -json -const N=10 "$ASDIR/Plant.tla" 'N'
+jcheck "-const malformed fails with exit 151 and hint" 'r["status"] == "setup-error" and r["kind"] == "config" and "hint" in r and code == 151' "$T" -json -interp -const 'N=' "$ASDIR/Plant.tla"
+
+# -config - (stdin) for check (interp & compiled), eval, lint, and conflict with conform -trace -
+cfg_in=$'CONSTANTS N = 2 Guard = TRUE StepOp <- SafeStep\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n'
+out_stdin=$(printf '%s' "$cfg_in" | "$T" -json -interp -config - "$ASDIR/Plant.tla" 2>/dev/null)
+if printf '%s' "$out_stdin" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read().splitlines()[-1]); assert r["status"]=="ok" and r["distinct"]==3'; then ok "-config - stdin (interp)"; else bad "-config - stdin (interp): $out_stdin"; fi
+out_stdin_c=$(printf '%s' "$cfg_in" | "$T" -json -compiled -config - "$ASDIR/Plant.tla" 2>/dev/null)
+if printf '%s' "$out_stdin_c" | python3 -c 'import json,sys; r=json.loads(sys.stdin.read().splitlines()[-1]); assert r["status"]=="ok" and r["distinct"]==3 and r["path"]=="compiled"'; then ok "-config - stdin (compiled)"; else bad "-config - stdin (compiled): $out_stdin_c"; fi
+jcheck "-config - with conform -trace - rejected cleanly" 'r["status"] == "setup-error" and r["kind"] == "config" and "stdin" in r["message"] and code == 151' "$T" conform -json -config - -trace - "$ASDIR/Plant.tla"
+
+# MCP constants + autoSymmetry
+mcp_const=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","mode":"interp","constants":{"Guard":false,"StepOp":"<- BugStep","N":2}}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"%s","mode":"interp","autoSymmetry":true}}}\n' "$ASDIR/Plant.tla" "$ASDIR/Sym.tla" | "$T" mcp)
+if echo "$mcp_const" | python3 -c '
+import sys, json
+lines = [json.loads(l) for l in sys.stdin if l.strip()]
+assert len(lines) == 2
+c1 = lines[0]["result"]["structuredContent"]
+c2 = lines[1]["result"]["structuredContent"]
+assert c1["status"] == "invariant" and c1["trace"][-1]["state"]["x"] == 3
+assert c2["status"] == "invariant" and c2["distinct"] == 3
+'; then ok "MCP constants and autoSymmetry"; else bad "MCP constants/autoSymmetry: $mcp_const"; fi
+
+# --- No-Zig CI fallback: fast fail on -compiled, clean fallbackReason past -budget, quiet on tiny specs
+NOZIG_CACHE="$ASDIR/nozig-cache"
+jcheck "no-zig: -compiled fails fast with hint" 'r["status"] == "setup-error" and r["kind"] == "semantic" and "hint" in r and code == 150' env PATH=/usr/bin:/bin TLZ_CACHE="$NOZIG_CACHE" "$T" -json -compiled Inf.tla
+jcheck "no-zig: tiny spec finishes without fallbackReason" 'r["status"] == "ok" and "fallbackReason" not in r and code == 0' env PATH=/usr/bin:/bin TLZ_CACHE="$NOZIG_CACHE" "$T" -json "$ASDIR/Plant.tla"
+jcheck "no-zig: auto run crossing -budget emits fallbackReason zig-not-found" 'r["status"] == "incomplete" and r["reason"] == "timeout" and r.get("fallbackReason") == "zig-not-found" and code == 98' env PATH=/usr/bin:/bin TLZ_CACHE="$NOZIG_CACHE" "$T" -json -budget 0.2 -timeout 0.6 Inf.tla
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail
