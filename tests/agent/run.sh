@@ -484,5 +484,38 @@ jcheck "no-zig: -compiled fails fast with hint" 'r["status"] == "setup-error" an
 jcheck "no-zig: tiny spec finishes without fallbackReason" 'r["status"] == "ok" and "fallbackReason" not in r and code == 0' env PATH=/usr/bin:/bin TLZ_CACHE="$NOZIG_CACHE" "$T" -json "$ASDIR/Plant.tla"
 jcheck "no-zig: auto run crossing -budget emits fallbackReason zig-not-found" 'r["status"] == "incomplete" and r["reason"] == "timeout" and r.get("fallbackReason") == "zig-not-found" and code == 98' env PATH=/usr/bin:/bin TLZ_CACHE="$NOZIG_CACHE" "$T" -json -budget 0.2 -timeout 0.6 Inf.tla
 
+# --- Issue #70: share-nothing partitioned-owner BFS exact counts & shortest traces across 1,2,4,8,16 workers
+cat > "$ASDIR/PartBFS.tla" <<'EOF'
+---- MODULE PartBFS ----
+EXTENDS Naturals
+CONSTANTS N, Lim, Bad, D
+VARIABLES x, y
+Init == x = [i \in D |-> 0] /\ y = 0
+Next ==
+  \E i \in D :
+    /\ x[i] < N
+    /\ y < Lim
+    /\ x' = [x EXCEPT ![i] = @ + 1]
+    /\ y' = y + 1
+Inv == \A i \in D : x[i] <= Bad
+====
+EOF
+printf 'CONSTANTS\n  N = 10\n  Lim = 5\n  Bad = 5\n  D = {d1, d2, d3, d4, d5, d6, d7}\nINIT Init\nNEXT Next\nINVARIANT Inv\n' > "$ASDIR/PartBFS.cfg"
+# Passing run (-deadlock, Lim=5, Bad=5 -> 792 distinct states across multiple PartBlocks & inbox drains)
+part_ref=$("$T" -json -compiled -deadlock -workers 1 "$ASDIR/PartBFS.tla" | tail -n 1)
+part_dist=$(printf '%s' "$part_ref" | python3 -c 'import json,sys; print(json.load(sys.stdin)["distinct"])')
+part_gen=$(printf '%s' "$part_ref" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generated"])')
+for pw in 1 2 4 8 16; do
+    jcheck "issue #70: partitioned BFS passing exact counts (workers=$pw)" "r['status'] == 'ok' and r['distinct'] == $part_dist and r['generated'] == $part_gen and code == 0" "$T" -json -compiled -deadlock -workers "$pw" "$ASDIR/PartBFS.tla"
+done
+# Invariant violation (Bad=3 -> x[i] reaches 4 at depth 4 -> shortest trace has 5 states)
+for pw in 1 2 4 8 16; do
+    jcheck "issue #70: partitioned BFS invariant replay shortest trace (workers=$pw)" 'r["status"] == "invariant" and r["name"] == "Inv" and len(r["trace"]) == 5 and code == 12' "$T" -json -compiled -deadlock -workers "$pw" -const Bad=3 "$ASDIR/PartBFS.tla"
+done
+# Deadlock detection (Lim=3, deadlock enabled -> deadlocks at y=3, shortest trace has 4 states)
+for pw in 1 2 4 8 16; do
+    jcheck "issue #70: partitioned BFS deadlock replay shortest trace (workers=$pw)" 'r["status"] == "deadlock" and len(r["trace"]) == 4 and r["trace"][-1]["state"]["y"] == 3 and code == 11' "$T" -json -compiled -workers "$pw" -const Lim=3 "$ASDIR/PartBFS.tla"
+done
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail
