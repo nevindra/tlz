@@ -274,6 +274,9 @@ const Shared = struct {
     /// keyed: the next frontier, which the workers merge from their sorted
     /// states (`lists`, by part), and how many states it has
     next: std.ArrayList([]const u8) = .empty,
+    next_fps: std.ArrayList(u64) = .empty,
+    /// liveness: fingerprints of all stored states in BFS discovery order (#17)
+    order: std.ArrayList(u64) = .empty,
     lists: [][]const rt.KeyedState = &.{},
     next_len: std.atomic.Value(usize) = .init(0),
     /// VIEW / SYMMETRY: states that differ can have one fingerprint. The one
@@ -710,9 +713,9 @@ const Worker = struct {
         if (try w.checkInv(vals, fp, scratch, false)) return;
         try w.offsets.append(std.heap.page_allocator, w.out.items.len);
         try w.out.appendSlice(std.heap.page_allocator, w.tmp.items);
-        if (w.sh.keyed) {
+        if (w.sh.keyed or (w.sh.live != null and w.sh.live.?.graph)) {
             try w.out_fps.append(std.heap.page_allocator, normFp(fp));
-            if (w.sh.merges) try w.out_keys.append(std.heap.page_allocator, w.emitKey());
+            if (w.sh.keyed and w.sh.merges) try w.out_keys.append(std.heap.page_allocator, w.emitKey());
         }
     }
 
@@ -1007,14 +1010,17 @@ const Worker = struct {
         sh.barrier.wait(sh.opts.io, n);
         w.sortKeys() catch |e| w.failed(e);
         sh.lists[w.part] = w.sorted.items;
+        const want_fps = sh.live != null and sh.live.?.graph;
         if (w.part == 0) {
-            sh.next.resize(std.heap.page_allocator, sh.next_len.load(.monotonic)) catch |e| w.failed(e);
+            const nl = sh.next_len.load(.monotonic);
+            sh.next.resize(std.heap.page_allocator, nl) catch |e| w.failed(e);
+            if (want_fps) sh.next_fps.resize(std.heap.page_allocator, nl) catch |e| w.failed(e);
         }
         sh.barrier.wait(sh.opts.io, n);
         sh.visited.fixLevel(sh.level_fps, w.part, n);
         // a level that ends the search is not merged
         if (sh.stop.load(.acquire) or sh.fail_key.load(.acquire) != Key.none) return;
-        rt.mergePart(sh.lists, sh.frontier.len, w.part, n, sh.next.items) catch |e| w.failed(e);
+        rt.mergePart(sh.lists, sh.frontier.len, w.part, n, sh.next.items, if (want_fps) sh.next_fps.items else &.{}) catch |e| w.failed(e);
         if (sh.cov_on) w.covLevel(Key.none) catch |e| w.failed(e);
     }
 
@@ -1054,7 +1060,7 @@ const Worker = struct {
             const key = v.keyOf(fp);
             if (w.sh.merges and key != w.out_keys.items[i]) continue;
             const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
-            w.sorted.appendAssumeCapacity(.{ .key = key, .bytes = w.out.items[w.offsets.items[i]..end] });
+            w.sorted.appendAssumeCapacity(.{ .key = key, .bytes = w.out.items[w.offsets.items[i]..end], .fp = fp });
         }
         _ = w.sh.next_len.fetchSub(w.out_fps.items.len - w.sorted.items.len, .monotonic);
         std.sort.pdq(rt.KeyedState, w.sorted.items, {}, rt.KeyedState.lessThan);
@@ -1192,12 +1198,17 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         _ = settle(workers, &res);
         res.generated += w.generated;
         w.generated = 0;
+        if (opts.live) |lv| if (lv.graph and res.outcome == .ok) {
+            try sh.order.appendSlice(pa, w.out_fps.items);
+        };
     }
     var frontier: std.ArrayList([]const u8) = .empty;
     var prev_bufs: std.ArrayList(std.ArrayList(u8)) = .empty;
     sh.lists = try pa.alloc([]const rt.KeyedState, opts.threads);
     defer E.deinitThreadScratch();
     defer sh.next.deinit(pa);
+    defer sh.next_fps.deinit(pa);
+    defer sh.order.deinit(pa);
     for (workers, 0..) |*w, i| w.part = i;
     // Lazily spawn persistent worker threads only once a level is wide enough
     // (>= 256 states) to amortize thread creation and keyed fresh bitmaps.
@@ -1360,6 +1371,13 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             break;
         }
         if (opts.live) |lv| {
+            if (lv.graph) {
+                if (sh.keyed) {
+                    try sh.order.appendSlice(pa, sh.next_fps.items[0..sh.next_len.load(.monotonic)]);
+                } else {
+                    for (workers) |*w| try sh.order.appendSlice(pa, w.out_fps.items);
+                }
+            }
             // a [][A]_v violation seen while expanding is a real one: stop now
             // (liveCheck reports it)
             const stored = visited.count.load(.monotonic);
@@ -1452,6 +1470,8 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         frontier = .empty;
         sh.next.deinit(pa);
         sh.next = .empty;
+        sh.next_fps.deinit(pa);
+        sh.next_fps = .empty;
         pa.free(sh.level_fps);
         sh.level_fps = &.{};
         pa.free(sh.gen_at);
@@ -1528,17 +1548,21 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
     }
     if (!lv.graph) return false;
     const n: usize = visited.count.load(.monotonic);
-    const recs = try pa.alloc(*const G.Records, workers.len);
+    const recs = try pa.alloc(*G.Records, workers.len);
     defer pa.free(recs);
     for (recs, workers) |*x, *w| x.* = &w.rec;
     var shard_views: [Visited.num_shards]G.ShardSlice = undefined;
-    var built = G.buildSharded(visited.shardViews(&shard_views), n, recs, npw, p.view != null) catch |e| {
+    const ord: ?[]const u64 = if (sh.order.items.len == n) sh.order.items else null;
+    var built = G.buildSharded(visited.shardViews(&shard_views), n, recs, npw, p.view != null, ord, !partial) catch |e| {
         if (partial and e == error.BrokenGraph) return false;
         return e;
     };
     defer if (partial) built.free();
     const g = &built.g;
-    if (!partial) for (workers) |*w| w.rec.deinit();
+    if (!partial) {
+        sh.order.deinit(pa);
+        sh.order = .empty;
+    }
 
     const strong = try pa.alloc(bool, lv.fair.len);
     defer pa.free(strong);

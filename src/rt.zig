@@ -2972,6 +2972,7 @@ pub const Key = struct {
 pub const KeyedState = struct {
     key: u64,
     bytes: []const u8,
+    fp: u64 = 0,
 
     pub fn lessThan(_: void, a: KeyedState, b: KeyedState) bool {
         return a.key < b.key;
@@ -2982,7 +2983,7 @@ pub const KeyedState = struct {
 /// key) into `out`, which has room for all their states: the states whose key
 /// has a frontier index in the part's share of `0..n`, in key order. The
 /// parts together give the order one worker finds the states in.
-pub fn mergePart(lists: []const []const KeyedState, n: usize, part: usize, parts: usize, out: [][]const u8) !void {
+pub fn mergePart(lists: []const []const KeyedState, n: usize, part: usize, parts: usize, out: [][]const u8, out_fps: []u64) !void {
     const Head = struct {
         key: u64,
         list: u32,
@@ -3007,6 +3008,7 @@ pub fn mergePart(lists: []const []const KeyedState, n: usize, part: usize, parts
     while (heap.pop()) |h| {
         const seg = &segs[h.list];
         out[at] = seg.*[0].bytes;
+        if (out_fps.len > 0) out_fps[at] = seg.*[0].fp;
         at += 1;
         seg.* = seg.*[1..];
         if (seg.len > 0) try heap.push(a, .{ .key = seg.*[0].key, .list = h.list });
@@ -3710,6 +3712,9 @@ pub fn Search(comptime S: type) type {
             /// keyed: the next frontier, which the workers merge from their
             /// sorted states (`lists`, by part), and how many states it has
             next: std.ArrayList([]const u8) = .empty,
+            next_fps: std.ArrayList(u64) = .empty,
+            /// liveness: fingerprints of all stored states in BFS discovery order (#17)
+            order: std.ArrayList(u64) = .empty,
             lists: [][]const KeyedState = &.{},
             next_len: std.atomic.Value(usize) = .init(0),
             /// set while one worker grows `visited` mid-level
@@ -3877,6 +3882,7 @@ pub fn Search(comptime S: type) type {
                 if (comptime isFixedState(S.State)) {
                     if (w.sh.use_fixed_shards) {
                         try w.out_states.append(pa, st.*);
+                        if (comptime S.has_graph) try w.out_fps.append(pa, normFp(fp));
                         return;
                     }
                 }
@@ -3889,9 +3895,9 @@ pub fn Search(comptime S: type) type {
                     try w.out.ensureUnusedCapacity(pa, n);
                     inline for (fields.field_names, fields.field_types) |f, FT| writeState(FT, &w.out, @field(st.*, f));
                 }
-                if (w.sh.keyed) {
+                if (w.sh.keyed or (comptime S.has_graph)) {
                     try w.out_fps.append(pa, normFp(fp));
-                    if (reduced()) try w.out_keys.append(pa, w.emitKey());
+                    if (w.sh.keyed and reduced()) try w.out_keys.append(pa, w.emitKey());
                 }
             }
 
@@ -4325,13 +4331,15 @@ pub fn Search(comptime S: type) type {
                 w.sortKeys() catch |e| w.failed(e);
                 sh.lists[w.part] = w.sorted.items;
                 if (w.part == 0) {
-                    sh.next.resize(pa, sh.next_len.load(.monotonic)) catch |e| w.failed(e);
+                    const nl = sh.next_len.load(.monotonic);
+                    sh.next.resize(pa, nl) catch |e| w.failed(e);
+                    if (comptime S.has_graph) sh.next_fps.resize(pa, nl) catch |e| w.failed(e);
                 }
                 sh.barrier.wait(sh.opts.io, sh.threads);
                 sh.visited.fixLevel(sh.level_fps, w.part, sh.threads);
                 // a level that ends the search is not merged
                 if (sh.stop.load(.acquire) or sh.fail_key.load(.acquire) != Key.none) return;
-                mergePart(sh.lists, sh.frontier.len, w.part, sh.threads, sh.next.items) catch |e| w.failed(e);
+                mergePart(sh.lists, sh.frontier.len, w.part, sh.threads, sh.next.items, if (comptime S.has_graph) sh.next_fps.items else &.{}) catch |e| w.failed(e);
             }
 
             fn failed(w: *Worker, e: anyerror) void {
@@ -4364,7 +4372,7 @@ pub fn Search(comptime S: type) type {
                     const key = v.keyOf(fp);
                     if (reduced() and key != w.out_keys.items[i]) continue;
                     const end = if (i + 1 < w.offsets.items.len) w.offsets.items[i + 1] else w.out.items.len;
-                    w.sorted.appendAssumeCapacity(.{ .key = key, .bytes = w.out.items[w.offsets.items[i]..end] });
+                    w.sorted.appendAssumeCapacity(.{ .key = key, .bytes = w.out.items[w.offsets.items[i]..end], .fp = fp });
                 }
                 _ = w.sh.next_len.fetchSub(w.out_fps.items.len - w.sorted.items.len, .monotonic);
                 std.sort.pdq(KeyedState, w.sorted.items, {}, KeyedState.lessThan);
@@ -4711,6 +4719,9 @@ pub fn Search(comptime S: type) type {
                 _ = settle(workers, &res);
                 res.generated += w.generated;
                 w.generated = 0;
+                if (comptime S.has_graph) if (res.outcome == .ok) {
+                    try sh.order.appendSlice(pa, w.out_fps.items);
+                };
             }
             if (!use_dense and will_keyed) try visited.keyed();
             sh.can_batch = !use_dense and opts.fast and !S.has_graph and S.nacts == 0;
@@ -4738,6 +4749,8 @@ pub fn Search(comptime S: type) type {
             sh.lists = try pa.alloc([]const KeyedState, threads);
             defer pa.free(sh.lists);
             defer sh.next.deinit(pa);
+            defer sh.next_fps.deinit(pa);
+            defer sh.order.deinit(pa);
             for (workers, 0..) |*w, i| w.part = i;
             sh.threads = threads;
             const pool: []std.Thread = if (threads > 1) try pa.alloc(std.Thread, threads - 1) else &.{};
@@ -4759,6 +4772,7 @@ pub fn Search(comptime S: type) type {
                         prev_states[i].deinit(pa);
                         prev_states[i] = w.out_states;
                         w.out_states = .empty;
+                        w.out_fps.clearRetainingCapacity();
                         sh.fixed_shards[i] = prev_states[i].items;
                         total_n += prev_states[i].items.len;
                         sh.fixed_ends[i] = total_n;
@@ -4880,6 +4894,13 @@ pub fn Search(comptime S: type) type {
                     for (workers) |*w| res.distinct += w.nStored();
                     break;
                 }
+                if (comptime S.has_graph) {
+                    if (sh.keyed) {
+                        try sh.order.appendSlice(pa, sh.next_fps.items[0..sh.next_len.load(.monotonic)]);
+                    } else {
+                        for (workers) |*w| try sh.order.appendSlice(pa, w.out_fps.items);
+                    }
+                }
                 if (comptime S.has_live) {
                     const stored = visited.count.load(.monotonic);
                     // a [][A]_v violation seen while expanding is a real one: stop now
@@ -4942,10 +4963,18 @@ pub fn Search(comptime S: type) type {
                 for (prev.items) |*b| b.deinit(pa);
                 prev.deinit(pa);
                 prev = .empty;
+                if (use_fixed_shards) {
+                    for (prev_states) |*ps| {
+                        ps.deinit(pa);
+                        ps.* = .empty;
+                    }
+                }
                 frontier.deinit(pa);
                 frontier = .empty;
                 sh.next.deinit(pa);
                 sh.next = .empty;
+                sh.next_fps.deinit(pa);
+                sh.next_fps = .empty;
                 pa.free(sh.level_fps);
                 sh.level_fps = &.{};
                 pa.free(sh.gen_at);
@@ -4954,6 +4983,8 @@ pub fn Search(comptime S: type) type {
                     _ = w.arena.reset(.free_all);
                     w.out.deinit(pa);
                     w.out = .empty;
+                    w.out_states.deinit(pa);
+                    w.out_states = .empty;
                     w.offsets.deinit(pa);
                     w.offsets = .empty;
                     w.out_fps.deinit(pa);
@@ -4982,7 +5013,7 @@ pub fn Search(comptime S: type) type {
         /// properties. With `partial` (in the middle of the search), only the
         /// states expanded so far are used, nothing is kept, and TRUE means a
         /// violation was found and put in `res`.
-        fn liveCheck(visited: *Visited, sh: *const Shared, workers: []Worker, npw: usize, res: *Result(S), partial: bool) !bool {
+        fn liveCheck(visited: *Visited, sh: *Shared, workers: []Worker, npw: usize, res: *Result(S), partial: bool) !bool {
             var res_labs: []u32 = &.{};
             // [][A]_v violations were seen while searching
             if (sh.act_viol) |av| {
@@ -5001,17 +5032,21 @@ pub fn Search(comptime S: type) type {
             }
             if (comptime !S.has_graph) return false;
             const n: usize = visited.count.load(.monotonic);
-            const recs = try pa.alloc(*const G.Records, workers.len);
+            const recs = try pa.alloc(*G.Records, workers.len);
             defer pa.free(recs);
             for (recs, workers) |*x, *w| x.* = &w.rec;
             var shard_views: [Visited.num_shards]G.ShardSlice = undefined;
-            var built = G.buildSharded(visited.shardViews(&shard_views), n, recs, npw, S.has_view) catch |e| {
+            const ord: ?[]const u64 = if (sh.order.items.len == n) sh.order.items else null;
+            var built = G.buildSharded(visited.shardViews(&shard_views), n, recs, npw, S.has_view, ord, !partial) catch |e| {
                 if (partial and e == error.BrokenGraph) return false;
                 return e;
             };
             defer if (partial) built.free();
             const g = &built.g;
-            if (!partial) for (workers) |*w| w.rec.deinit();
+            if (!partial) {
+                sh.order.deinit(pa);
+                sh.order = .empty;
+            }
             const strong: [S.nfair]bool = S.fair_strong;
             const verdict = try G.analyze(g, &strong, &S.props, if (partial) built.expanded else null);
             switch (verdict) {

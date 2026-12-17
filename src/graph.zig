@@ -156,28 +156,54 @@ pub const MaskCol = struct {
     }
 };
 
-/// What a worker records of the states it expands.
-pub const Records = struct {
+/// One chunk of recorded states for a worker; segmented so records never
+/// trigger whole-buffer reallocations and can be freed chunk-by-chunk as the
+/// CSR graph is populated (reducing peak RSS during graph.build).
+pub const RecordChunk = struct {
     words: std.ArrayList(u64) = .empty,
     masks: MaskCol = .{},
 
+    pub fn deinit(c: *RecordChunk) void {
+        c.words.deinit(pa);
+        c.words = .empty;
+        c.masks.deinit();
+    }
+};
+
+/// What a worker records of the states it expands.
+pub const Records = struct {
+    chunks: std.ArrayList(RecordChunk) = .empty,
+    /// Target chunk size: 512K u64s = 4 MiB per chunk.
+    pub const chunk_words: usize = 512 * 1024;
+
     pub fn deinit(r: *Records) void {
-        r.words.deinit(pa);
-        r.words = .empty;
-        r.masks.deinit();
+        for (r.chunks.items) |*ch| ch.deinit();
+        r.chunks.deinit(pa);
+        r.chunks = .empty;
     }
 
     /// A state, its enabled bits and predicates, and its successors with the
     /// mask of each edge.
     pub fn add(r: *Records, fp: u64, enabled: u64, preds: []const u64, succ: []const u64, masks: []const u64) !void {
         std.debug.assert(succ.len == masks.len);
-        try r.words.ensureUnusedCapacity(pa, 3 + preds.len + succ.len);
-        r.words.appendAssumeCapacity(fp);
-        r.words.appendAssumeCapacity(enabled);
-        r.words.appendSliceAssumeCapacity(preds);
-        r.words.appendAssumeCapacity(succ.len);
-        r.words.appendSliceAssumeCapacity(succ);
-        for (masks) |m| try r.masks.append(m);
+        const need = 3 + preds.len + succ.len;
+        if (r.chunks.items.len == 0 or
+            (r.chunks.items[r.chunks.items.len - 1].words.items.len > 0 and
+                r.chunks.items[r.chunks.items.len - 1].words.items.len + need > chunk_words))
+        {
+            try r.chunks.append(pa, .{});
+        }
+        const ch = &r.chunks.items[r.chunks.items.len - 1];
+        if (ch.words.capacity == 0) {
+            try ch.words.ensureTotalCapacity(pa, @max(need, 4096));
+        }
+        try ch.words.ensureUnusedCapacity(pa, need);
+        ch.words.appendAssumeCapacity(fp);
+        ch.words.appendAssumeCapacity(enabled);
+        ch.words.appendSliceAssumeCapacity(preds);
+        ch.words.appendAssumeCapacity(succ.len);
+        ch.words.appendSliceAssumeCapacity(succ);
+        for (masks) |m| try ch.masks.append(m);
     }
 };
 
@@ -789,8 +815,6 @@ pub const Built = struct {
     g: Graph,
     /// states whose record has been seen (those have their edges and data)
     expanded: []bool,
-    /// the state index of each occupied slot of the visited table
-    slot_idx: []u32,
 
     pub fn free(b: *Built) void {
         pa.free(b.g.fps);
@@ -800,7 +824,6 @@ pub const Built = struct {
         pa.free(b.g.init);
         if (b.g.parent.len > 0) pa.free(b.g.parent);
         pa.free(b.expanded);
-        pa.free(b.slot_idx);
         if (b.g.targets.len > 0) pa.free(b.g.targets);
         if (b.g.masks.table.len > 0) pa.free(b.g.masks.table);
         if (b.g.masks.data.len > 0) pa.free(b.g.masks.data);
@@ -828,19 +851,111 @@ fn stateIndex(shards: []const ShardSlice, shard_off: []const usize, slot_idx: []
     }
 }
 
+/// Sorts the outgoing edges `targets[start..end]` and their corresponding
+/// entries in `out_masks` by ascending target state index, so adjacency lists
+/// are independent of fingerprint values.
+fn sortEdges(targets: []u32, out_masks: []u8, start: usize, len: usize, width: u8) void {
+    if (len <= 1) return;
+    const ts = targets[start..][0..len];
+    if (len <= 32) {
+        var i: usize = 1;
+        while (i < len) : (i += 1) {
+            const key = ts[i];
+            switch (width) {
+                0 => {
+                    var j = i;
+                    while (j > 0 and ts[j - 1] > key) : (j -= 1) ts[j] = ts[j - 1];
+                    ts[j] = key;
+                },
+                1 => {
+                    const mv = out_masks[start + i];
+                    var j = i;
+                    while (j > 0 and ts[j - 1] > key) : (j -= 1) {
+                        ts[j] = ts[j - 1];
+                        out_masks[start + j] = out_masks[start + j - 1];
+                    }
+                    ts[j] = key;
+                    out_masks[start + j] = mv;
+                },
+                2 => {
+                    const mv = readAt(u16, out_masks, start + i);
+                    var j = i;
+                    while (j > 0 and ts[j - 1] > key) : (j -= 1) {
+                        ts[j] = ts[j - 1];
+                        writeAt(u16, out_masks, start + j, readAt(u16, out_masks, start + j - 1));
+                    }
+                    ts[j] = key;
+                    writeAt(u16, out_masks, start + j, mv);
+                },
+                else => {
+                    const mv = readAt(u64, out_masks, start + i);
+                    var j = i;
+                    while (j > 0 and ts[j - 1] > key) : (j -= 1) {
+                        ts[j] = ts[j - 1];
+                        writeAt(u64, out_masks, start + j, readAt(u64, out_masks, start + j - 1));
+                    }
+                    ts[j] = key;
+                    writeAt(u64, out_masks, start + j, mv);
+                },
+            }
+        }
+        return;
+    }
+    // Heapsort in place for large out-degrees (O(d log d), zero allocation).
+    const swapEdge = struct {
+        fn f(t: []u32, m: []u8, s: usize, w: u8, a: usize, b: usize) void {
+            std.mem.swap(u32, &t[a], &t[b]);
+            switch (w) {
+                0 => {},
+                1 => std.mem.swap(u8, &m[s + a], &m[s + b]),
+                2 => {
+                    const va = readAt(u16, m, s + a);
+                    writeAt(u16, m, s + a, readAt(u16, m, s + b));
+                    writeAt(u16, m, s + b, va);
+                },
+                else => {
+                    const va = readAt(u64, m, s + a);
+                    writeAt(u64, m, s + a, readAt(u64, m, s + b));
+                    writeAt(u64, m, s + b, va);
+                },
+            }
+        }
+        fn sift(t: []u32, m: []u8, s: usize, w: u8, root0: usize, end: usize) void {
+            var root = root0;
+            while (root * 2 + 1 < end) {
+                var child = root * 2 + 1;
+                if (child + 1 < end and t[child] < t[child + 1]) child += 1;
+                if (t[root] >= t[child]) return;
+                f(t, m, s, w, root, child);
+                root = child;
+            }
+        }
+    };
+    var i = len / 2;
+    while (i > 0) {
+        i -= 1;
+        swapEdge.sift(ts, out_masks, start, width, i, len);
+    }
+    var end = len;
+    while (end > 1) {
+        end -= 1;
+        swapEdge.f(ts, out_masks, start, width, 0, end);
+        swapEdge.sift(ts, out_masks, start, width, 0, end);
+    }
+}
+
 const BuildJob = struct {
     shards: []const ShardSlice,
     shard_off: []const usize,
     slot_idx: []const u32,
-    buf: []const u64,
-    /// the masks of the records' edges, the index in the graph's table of
-    /// each one in theirs, and the graph's mask column
-    masks: Masks,
-    remap: []u32,
+    rec: *Records,
+    /// per-chunk remap tables from chunk mask indices to the graph's mask table
+    remaps: [][]u32 = &.{},
     out: []u8 = &.{},
     npw: usize,
     g: *Graph,
     expanded: []bool,
+    consume: bool = false,
     err: ?anyerror = null,
 
     fn lookup(j: *const BuildJob, fp: u64) ?u32 {
@@ -851,47 +966,65 @@ const BuildJob = struct {
     /// each recorded state. The records are left as they are.
     fn pass1(j: *BuildJob) void {
         const h = 3 + j.npw;
-        var pos: usize = 0;
-        while (pos < j.buf.len) {
-            const idx = j.lookup(j.buf[pos]) orelse {
-                j.err = error.BrokenGraph;
-                return;
-            };
-            j.expanded[idx] = true;
-            j.g.enabled[idx] = j.buf[pos + 1];
-            @memcpy(j.g.preds[@as(usize, idx) * j.npw ..][0..j.npw], j.buf[pos + 2 ..][0..j.npw]);
-            const n: usize = @intCast(j.buf[pos + h - 1]);
-            j.g.offsets[idx + 1] = @intCast(n);
-            pos += h + n;
+        for (j.rec.chunks.items) |*ch| {
+            const buf = ch.words.items;
+            var pos: usize = 0;
+            while (pos < buf.len) {
+                const idx = j.lookup(buf[pos]) orelse {
+                    j.err = error.BrokenGraph;
+                    return;
+                };
+                j.expanded[idx] = true;
+                j.g.enabled[idx] = buf[pos + 1];
+                @memcpy(j.g.preds[@as(usize, idx) * j.npw ..][0..j.npw], buf[pos + 2 ..][0..j.npw]);
+                const n: usize = @intCast(buf[pos + h - 1]);
+                j.g.offsets[idx + 1] = @intCast(n);
+                pos += h + n;
+            }
         }
     }
 
     fn pass2(j: *BuildJob) void {
         const h = 3 + j.npw;
-        var pos: usize = 0;
-        var e: usize = 0; // the records' edges, in order
-        while (pos < j.buf.len) {
-            const idx: usize = j.lookup(j.buf[pos]) orelse {
-                j.err = error.BrokenGraph;
-                return;
-            };
-            const n: usize = @intCast(j.buf[pos + h - 1]);
-            var off: usize = j.g.offsets[idx];
-            for (j.buf[pos + h ..][0..n]) |sfp| {
-                j.g.targets[off] = j.lookup(sfp) orelse {
+        const width = j.g.masks.width;
+        for (j.rec.chunks.items, 0..) |*ch, ci| {
+            const buf = ch.words.items;
+            const masks = ch.masks.view();
+            const remap = if (ci < j.remaps.len) j.remaps[ci] else &.{};
+            var pos: usize = 0;
+            var e: usize = 0;
+            while (pos < buf.len) {
+                const idx: usize = j.lookup(buf[pos]) orelse {
                     j.err = error.BrokenGraph;
                     return;
                 };
-                switch (j.g.masks.width) {
-                    0 => {},
-                    1 => j.out[off] = @intCast(j.remap[j.masks.index(e)]),
-                    2 => writeAt(u16, j.out, off, @intCast(j.remap[j.masks.index(e)])),
-                    else => writeAt(u64, j.out, off, j.masks.at(e)),
+                const n: usize = @intCast(buf[pos + h - 1]);
+                const start: usize = j.g.offsets[idx];
+                var off: usize = start;
+                for (buf[pos + h ..][0..n]) |sfp| {
+                    j.g.targets[off] = j.lookup(sfp) orelse {
+                        j.err = error.BrokenGraph;
+                        return;
+                    };
+                    switch (width) {
+                        0 => {},
+                        1 => j.out[off] = @intCast(remap[masks.index(e)]),
+                        2 => writeAt(u16, j.out, off, @intCast(remap[masks.index(e)])),
+                        else => writeAt(u64, j.out, off, masks.at(e)),
+                    }
+                    off += 1;
+                    e += 1;
                 }
-                off += 1;
-                e += 1;
+                sortEdges(j.g.targets, j.out, start, n, width);
+                pos += h + n;
             }
-            pos += h + n;
+            // Release each 4 MiB chunk back to the OS immediately once its edges
+            // have been written into the demand-paged CSR graph (#7).
+            if (j.consume) ch.deinit();
+        }
+        if (j.consume) {
+            j.rec.chunks.deinit(pa);
+            j.rec.chunks = .empty;
         }
     }
 };
@@ -910,17 +1043,16 @@ fn runJobs(jobs: []BuildJob, comptime f: fn (*BuildJob) void) !void {
 
 /// Builds the state graph from the visited table (`slots`: fingerprints, 0 =
 /// empty; `parents`: 0 for an initial state) and the workers' records `recs`.
-/// Fails with error.BrokenGraph when a record names a state that is not stored
-/// (the table and the records are out of step), error.GraphTooLarge past 2^32
-/// edges. `view`: the cfg has a VIEW, so states that differ may be one state
-/// here, whose edges are those of the one that is stored; a path is sure to be
-/// a behaviour only where it goes as the search went, so record that (`parent`).
-pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []const *const Records, npw: usize, view: bool) !Built {
+/// When `order` is provided (`order.len == n`), states are numbered in that
+/// discovery order instead of hash-table slot order (so liveness counterexamples
+/// do not depend on fingerprints). When `consume` is true, record chunks are
+/// freed as pass2 populates the CSR graph to lower peak RSS.
+pub fn build(slots: []const u64, parents: []const u64, n: usize, recs: []*Records, npw: usize, view: bool, order: ?[]const u64, consume: bool) !Built {
     const one = [_]ShardSlice{.{ .slots = slots, .parents = parents }};
-    return buildSharded(&one, n, recs, npw, view);
+    return buildSharded(&one, n, recs, npw, view, order, consume);
 }
 
-pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []const *const Records, npw: usize, view: bool) !Built {
+pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []*Records, npw: usize, view: bool, order: ?[]const u64, consume: bool) !Built {
     const shard_off = try pa.alloc(usize, shards.len);
     defer pa.free(shard_off);
     var total_slots: usize = 0;
@@ -928,8 +1060,8 @@ pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []const *const R
         shard_off[si] = total_slots;
         total_slots += sd.slots.len;
     }
-    // states in a dense numbering: the occupied slots, in shard/table order
     const slot_idx = try pa.alloc(u32, total_slots);
+    defer pa.free(slot_idx);
     var b = Built{
         .g = .{
             .n = @intCast(n),
@@ -943,11 +1075,28 @@ pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []const *const R
             .init = try pa.alloc(bool, n),
         },
         .expanded = try pa.alloc(bool, n),
-        .slot_idx = slot_idx,
     };
     errdefer b.free();
     @memset(b.expanded, false);
-    {
+    if (order) |ord| {
+        if (ord.len != n) return error.BrokenGraph;
+        for (ord, 0..) |fp0, k| {
+            const fp = if (fp0 == 0) 1 else fp0;
+            const si: usize = if (shards.len == 1) 0 else @intCast(fp >> 56);
+            const slots = shards[si].slots;
+            const mask = slots.len - 1;
+            var i: usize = @intCast(fp & mask);
+            while (true) {
+                const cur = slots[i];
+                if (cur == fp) break;
+                if (cur == 0) return error.BrokenGraph;
+                i = (i + 1) & mask;
+            }
+            slot_idx[shard_off[si] + i] = @intCast(k);
+            b.g.fps[k] = fp;
+            b.g.init[k] = shards[si].parents[i] == 0;
+        }
+    } else {
         var k: u32 = 0;
         for (shards, 0..) |sd, si| {
             const base = shard_off[si];
@@ -973,8 +1122,11 @@ pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []const *const R
     @memset(b.g.offsets, 0);
     const jobs = try pa.alloc(BuildJob, recs.len);
     defer pa.free(jobs);
-    for (jobs, recs) |*j, r| j.* = .{ .shards = shards, .shard_off = shard_off, .slot_idx = slot_idx, .buf = r.words.items, .masks = r.masks.view(), .remap = &.{}, .npw = npw, .g = &b.g, .expanded = b.expanded };
-    defer for (jobs) |j| if (j.remap.len > 0) pa.free(j.remap);
+    for (jobs, recs) |*j, r| j.* = .{ .shards = shards, .shard_off = shard_off, .slot_idx = slot_idx, .rec = r, .npw = npw, .g = &b.g, .expanded = b.expanded, .consume = consume };
+    defer for (jobs) |j| {
+        for (j.remaps) |rm| if (rm.len > 0) pa.free(rm);
+        if (j.remaps.len > 0) pa.free(j.remaps);
+    };
     try runJobs(jobs, BuildJob.pass1);
     var total: u64 = 0;
     for (1..n + 1) |i| {
@@ -994,24 +1146,32 @@ pub fn buildSharded(shards: []const ShardSlice, n: usize, recs: []const *const R
     return b;
 }
 
-/// One table with the masks of every worker's records, and where each worker's
-/// masks are in it. Returns the width of the graph's indices.
+/// One table with the masks of every worker's record chunks, and where each
+/// chunk's masks are in it. Returns the width of the graph's indices.
 fn mergeTables(jobs: []BuildJob, out: *Masks) !u8 {
-    for (jobs) |j| if (j.masks.width == 8) return 8;
+    for (jobs) |j| for (j.rec.chunks.items) |*ch| if (ch.masks.width == 8) return 8;
     var map: std.AutoHashMapUnmanaged(u64, u32) = .empty;
     defer map.deinit(pa);
     var table: std.ArrayList(u64) = .empty;
     errdefer table.deinit(pa);
     for (jobs) |*j| {
-        if (j.masks.table.len == 0) continue;
-        j.remap = try pa.alloc(u32, j.masks.table.len);
-        for (j.remap, j.masks.table) |*r, m| {
-            const g = try map.getOrPut(pa, m);
-            if (!g.found_existing) {
-                g.value_ptr.* = @intCast(table.items.len);
-                try table.append(pa, m);
+        const nch = j.rec.chunks.items.len;
+        if (nch == 0) continue;
+        j.remaps = try pa.alloc([]u32, nch);
+        @memset(j.remaps, &.{});
+        for (j.rec.chunks.items, 0..) |*ch, ci| {
+            const tbl = ch.masks.table.items;
+            if (tbl.len == 0) continue;
+            const rm = try pa.alloc(u32, tbl.len);
+            for (rm, tbl) |*r, m| {
+                const g = try map.getOrPut(pa, m);
+                if (!g.found_existing) {
+                    g.value_ptr.* = @intCast(table.items.len);
+                    try table.append(pa, m);
+                }
+                r.* = g.value_ptr.*;
             }
-            r.* = g.value_ptr.*;
+            j.remaps[ci] = rm;
         }
     }
     const width = Masks.widthFor(table.items.len);
@@ -1054,19 +1214,33 @@ test "build: the graph has the masks of the records, at every width" {
             const w = &recs[if (i % 3 == 0) 1 else 0];
             try w.add(i, i & 1, &.{i}, &.{ 1 + i % n, 1 + 7 * i % n }, &.{ i % d, (i / 2) % d });
         }
-        var b = try build(slots, parents, n, &.{ &recs[0], &recs[1] }, 1, false);
+        var rec_ptrs = [_]*Records{ &recs[0], &recs[1] };
+        var b = try build(slots, parents, n, &rec_ptrs, 1, false, null, true);
         defer b.free();
         try std.testing.expectEqual(width, b.g.masks.width);
+        try std.testing.expectEqual(@as(usize, 0), recs[0].chunks.items.len);
+        try std.testing.expectEqual(@as(usize, 0), recs[1].chunks.items.len);
         for (1..n + 1) |i| {
             const u = i - 1;
             try std.testing.expectEqual(i, b.g.fps[u]);
             try std.testing.expectEqual(i, b.g.preds[u]);
             const o = b.g.offsets[u];
             try std.testing.expectEqual(o + 2, b.g.offsets[u + 1]);
-            try std.testing.expectEqual(i % n, b.g.targets[o]);
-            try std.testing.expectEqual(7 * i % n, b.g.targets[o + 1]);
-            try std.testing.expectEqual(i % d, b.g.masks.at(o));
-            try std.testing.expectEqual((i / 2) % d, b.g.masks.at(o + 1));
+            const t0: u32 = @intCast(i % n);
+            const t1: u32 = @intCast(7 * i % n);
+            const m0: u64 = i % d;
+            const m1: u64 = (i / 2) % d;
+            if (t0 <= t1) {
+                try std.testing.expectEqual(t0, b.g.targets[o]);
+                try std.testing.expectEqual(t1, b.g.targets[o + 1]);
+                try std.testing.expectEqual(m0, b.g.masks.at(o));
+                try std.testing.expectEqual(m1, b.g.masks.at(o + 1));
+            } else {
+                try std.testing.expectEqual(t1, b.g.targets[o]);
+                try std.testing.expectEqual(t0, b.g.targets[o + 1]);
+                try std.testing.expectEqual(m1, b.g.masks.at(o));
+                try std.testing.expectEqual(m0, b.g.masks.at(o + 1));
+            }
         }
     }
 }

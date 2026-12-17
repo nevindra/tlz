@@ -198,7 +198,15 @@ const Path = struct {
     same: []bool, // x' is the current x (UNCHANGED)
 };
 
-const Cont = struct { n: *Node, env: Env, next: ?*const Cont };
+const Cont = struct {
+    kind: union(enum) {
+        node: struct { n: *Node, env: Env, deferred_at: usize = std.math.maxInt(usize) },
+        cdot_b: struct { b: *Node, env: Env, outer_path: *const Path, outer_cur: ?[]?[]const u8, outer_rest: ?*const Cont },
+        cdot_done: struct { outer_cur: ?[]?[]const u8, outer_rest: ?*const Cont },
+        cdot_test: struct { b: *Node, env: Env, outer_path: *const Path, lbl: []const u8 },
+    },
+    next: ?*const Cont = null,
+};
 
 const Cand = struct { name: []const u8, node: *Node, in_cfg: bool, excluded: bool = false };
 
@@ -340,6 +348,10 @@ pub const Compiler = struct {
     changed: bool = false,
     init_mode: bool = false,
     primed: bool = false,
+    unassigned: bool = false,
+    /// non-null inside the right operand of `A \cdot B`: per-variable Zig
+    /// expressions of the intermediate state `t` produced by `A`
+    cur_nx: ?[]?[]const u8 = null,
     at: ?Ex = null,
     uniq: u32 = 0,
     /// of the expression being compiled, for an error that has no node
@@ -1458,11 +1470,14 @@ pub const Compiler = struct {
             // [x \in S |-> ..] has a record-like value, and they must agree
             const saved_p0 = c.primed;
             const saved_i0 = c.init_mode;
+            const saved_c0 = c.cur_nx;
             c.primed = false;
             c.init_mode = false;
+            c.cur_nx = null;
             defer {
                 c.primed = saved_p0;
                 c.init_mode = saved_i0;
+                c.cur_nx = saved_c0;
             }
             const gen_exp = if (expect) |e| (if (e.* == .unknown) t_unknown else e) else t_unknown;
             if (gen.run(c, gen_exp)) |g| {
@@ -1487,15 +1502,18 @@ pub const Compiler = struct {
         const saved_i = c.init_mode;
         const saved_at = c.at;
         const saved_s = c.in_setup;
+        const saved_c = c.cur_nx;
         c.primed = false;
         c.init_mode = false;
         c.at = null;
         c.in_setup = true;
+        c.cur_nx = null;
         defer {
             c.primed = saved_p;
             c.init_mode = saved_i;
             c.at = saved_at;
             c.in_setup = saved_s;
+            c.cur_nx = saved_c;
         }
         // not every closed value can be built by generated code (a function
         // set, say): then it is baked in as a literal of this cfg's value
@@ -1544,15 +1562,25 @@ pub const Compiler = struct {
         return c.pr("rt.unpackVal({s}, {s}.@\"{s}\")", .{ try c.zt(c.vty[i]), src, vname });
     }
 
+    fn readCurVar(c: *Compiler, n: *const Node, i: u32) Err![]const u8 {
+        if (c.cur_nx) |cur| {
+            return cur[i] orelse return c.fail(n.line, "variable '{s}' not assigned by left operand of \\cdot", .{c.p.var_names[i]});
+        }
+        return c.readVarExpr("s", i);
+    }
+
     fn readVar(c: *Compiler, n: *const Node, i: u32, path: ?*const Path) Err!Ex {
         const vname = c.p.var_names[i];
         if (c.init_mode or c.primed) {
             const pth = path orelse return c.fail(n.line, "primed variable '{s}' outside an action", .{vname});
-            const code = pth.nx[i] orelse return c.fail(n.line, "variable '{s}' read before it is assigned", .{vname});
+            const code = pth.nx[i] orelse {
+                c.unassigned = true;
+                return c.fail(n.line, "variable '{s}' read before it is assigned", .{vname});
+            };
             return .{ .code = code, .ty = c.vty[i] };
         }
         if (c.init_mode) return c.fail(n.line, "variable '{s}' read in Init before it is assigned", .{vname});
-        return .{ .code = try c.readVarExpr("s", i), .ty = c.vty[i] };
+        return .{ .code = try c.readCurVar(n, i), .ty = c.vty[i] };
     }
 
     fn boolEx(c: *Compiler, n: *Node, env: Env, path: ?*const Path) Err![]const u8 {
@@ -1602,7 +1630,7 @@ pub const Compiler = struct {
         }
         // Final-pass monomorphic outlining of large pure operators so repeated calls
         // don't bloat spec.zig / LLVM compile time.
-        if (c.final and cenv == null and !c.primed and !c.init_mode and !c.in_setup and c.at == null and c.enabled_lbl == null and
+        if (c.final and cenv == null and !c.primed and !c.init_mode and !c.in_setup and c.at == null and c.enabled_lbl == null and c.cur_nx == null and
             d.name.ptr != by_name.ptr and !d.higherOrder() and (expect == null or known(expect.?)) and astSize(d.body, 20) >= 20)
         {
             var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
@@ -1694,6 +1722,7 @@ pub const Compiler = struct {
         if (arg.data == .ident and arg.data.ident.ref == .local) {
             const f = lookup(env, arg.data.ident.ref.local);
             if (f.b == .op and f.b.op.d.name.ptr == by_name.ptr) return f.b; // passed on, still by name
+            if (lazy and f.b == .op and f.b.op.d.no_action != .yes) return c.byName(arg, env);
         }
         if (lazy and (E.hasPrime(arg) or (c.init_mode and E.readsState(arg)))) return c.byName(arg, env);
         const x = try c.expr(arg, env, path, null);
@@ -1752,7 +1781,7 @@ pub const Compiler = struct {
     /// operator captures as its first parameters.
     fn callRecOp(c: *Compiler, n: *Node, d: *ast.Def, cenv: Env, args: []*Node, env: Env, path: ?*const Path) Err!Ex {
         // the function reads the current state only
-        if ((c.primed or c.init_mode) and opReadsState(d, cenv)) return c.fail(n.line, "the recursive operator '{s}' reads the state where it is primed (not supported when compiling)", .{d.name});
+        if ((c.primed or c.init_mode or c.cur_nx != null) and opReadsState(d, cenv)) return c.fail(n.line, "the recursive operator '{s}' reads the state where it is primed (not supported when compiling)", .{d.name});
         var ec = EnvCopy{};
         const body_env = try c.copyEnv(cenv, &ec);
         // an operator argument is part of what is compiled: one function for each
@@ -1761,7 +1790,7 @@ pub const Compiler = struct {
             o.* = null;
             if (!d.opParam(i) and arg.data != .lambda) continue;
             const b = (try c.opBinding(n, arg, env)).op;
-            if ((c.primed or c.init_mode) and opReadsState(b.d, b.env)) return c.fail(n.line, "an operator given to '{s}' reads the state where it is primed (not supported when compiling)", .{d.name});
+            if ((c.primed or c.init_mode or c.cur_nx != null) and opReadsState(b.d, b.env)) return c.fail(n.line, "an operator given to '{s}' reads the state where it is primed (not supported when compiling)", .{d.name});
             try ec.ops.append(c.a, opKey(b.d));
             o.* = .{ .op = .{ .d = b.d, .env = try c.copyEnv(b.env, &ec) } };
         }
@@ -1815,8 +1844,8 @@ pub const Compiler = struct {
     }
 
     fn recOpBody(c: *Compiler, n: *Node, d: *ast.Def, idx: usize, body_env: Env, ec: *const EnvCopy, ops: []const ?Binding) Err!void {
-        const saved = .{ c.primed, c.init_mode, c.at, c.in_setup, c.inlining, c.enabled_lbl, c.depth };
-        defer c.primed, c.init_mode, c.at, c.in_setup, c.inlining, c.enabled_lbl, c.depth = saved;
+        const saved = .{ c.primed, c.init_mode, c.at, c.in_setup, c.inlining, c.enabled_lbl, c.depth, c.cur_nx };
+        defer c.primed, c.init_mode, c.at, c.in_setup, c.inlining, c.enabled_lbl, c.depth, c.cur_nx = saved;
         c.primed = false;
         c.init_mode = false;
         c.at = null;
@@ -1824,6 +1853,7 @@ pub const Compiler = struct {
         c.inlining = .empty;
         c.enabled_lbl = null;
         c.depth = 0;
+        c.cur_nx = null;
         var params: std.ArrayList(u8) = .empty;
         var touches: std.ArrayList(u8) = .empty;
         for (c.recops.items[idx].caps, 0..) |t, j| {
@@ -2940,15 +2970,18 @@ pub const Compiler = struct {
             const saved_i = c.init_mode;
             const saved_at = c.at;
             const saved_s = c.in_setup;
+            const saved_c = c.cur_nx;
             c.primed = false;
             c.init_mode = false;
             c.at = null;
             c.in_setup = false;
+            c.cur_nx = null;
             defer {
                 c.primed = saved_p;
                 c.init_mode = saved_i;
                 c.at = saved_at;
                 c.in_setup = saved_s;
+                c.cur_nx = saved_c;
             }
             const benv = try c.push(body_env0, .{ .val = .{ .code = "farg", .ty = k.ty } });
             var body: Ex = undefined;
@@ -3979,6 +4012,22 @@ pub const Compiler = struct {
                 if (!c.final) return .{ .code = "", .ty = t_bool };
                 return .{ .code = try c.pr("(try rt.assertCond(c, {d}, {s}, {s}, {s}, names))", .{ n.line, try c.zt(msg.ty), cond, msg.code }), .ty = t_bool };
             },
+            .cdot => {
+                if (c.init_mode or c.primed) return c.fail(n.line, "\\cdot outside an action", .{});
+                const pth = path orelse return c.fail(n.line, "\\cdot outside an action", .{});
+                const saved = .{ c.at, c.enabled_lbl, c.lab_on, c.in_fair };
+                defer c.at, c.enabled_lbl, c.lab_on, c.in_fair = saved;
+                const lbl = try c.fresh("b");
+                c.at = null;
+                c.enabled_lbl = null;
+                c.lab_on = false;
+                c.in_fair = 0;
+                const k = try c.a.create(Cont);
+                k.* = .{ .kind = .{ .cdot_test = .{ .b = args[1], .env = env, .outer_path = pth, .lbl = lbl } } };
+                var pA = try c.freshPath();
+                const code = try c.act(args[0], env, k, &pA);
+                return .{ .code = try c.pr("({s}: {{ {s}break :{s} false; }})", .{ lbl, code, lbl }), .ty = t_bool };
+            },
             .print, .print_t, .to_string, .tlc_get, .tlc_set, .random_element, .permutations, .sort_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
             .concat => {
                 const s1 = try c.seqArg(n, args[0], env, path, expect);
@@ -4045,8 +4094,69 @@ pub const Compiler = struct {
         return .{ .nx = try c.a.dupe(?[]const u8, p.nx), .same = try c.a.dupe(bool, p.same) };
     }
 
+    fn assignedCount(path: *const Path) usize {
+        var n: usize = 0;
+        for (path.nx) |x| if (x != null) {
+            n += 1;
+        };
+        return n;
+    }
+
+    fn deferNode(c: *Compiler, n: *Node, env: Env, rest: *const Cont, mark: usize) Err!*const Cont {
+        const inserted = try c.a.create(Cont);
+        inserted.* = .{ .kind = .{ .node = .{ .n = n, .env = env, .deferred_at = mark } }, .next = null };
+        var head: ?*Cont = null;
+        var prev: ?*Cont = null;
+        var cur: ?*const Cont = rest;
+        while (cur) |r| : (cur = r.next) {
+            if (r.kind != .node) break;
+            const copy = try c.a.create(Cont);
+            copy.* = .{ .kind = r.kind, .next = null };
+            if (prev) |pv| pv.next = copy else head = copy;
+            prev = copy;
+        }
+        inserted.next = cur;
+        if (prev) |pv| pv.next = inserted else head = inserted;
+        return head.?;
+    }
+
+    fn canDefer(c: *Compiler, err: Err, rest: ?*const Cont, path: *const Path, deferred_at: usize) bool {
+        return err == error.CompileFailed and c.unassigned and rest != null and rest.?.kind == .node and assignedCount(path) != deferred_at;
+    }
+
+    fn runDeferred(c: *Compiler, n: *Node, env: Env, rest: *const Cont, path: *Path) Err![]const u8 {
+        c.unassigned = false;
+        c.err_msg = "";
+        return c.cont(try c.deferNode(n, env, rest, assignedCount(path)), path);
+    }
+
     fn cont(c: *Compiler, rest: ?*const Cont, path: *Path) Err![]const u8 {
-        if (rest) |r| return c.act(r.n, r.env, r.next, path);
+        if (rest) |r| switch (r.kind) {
+            .node => |nd| return c.actWithDefer(nd.n, nd.env, r.next, path, nd.deferred_at),
+            .cdot_b => |cb| {
+                const saved_cur = c.cur_nx;
+                c.cur_nx = path.nx;
+                defer c.cur_nx = saved_cur;
+                var pB = try c.copyPath(cb.outer_path);
+                const k_done = try c.a.create(Cont);
+                k_done.* = .{ .kind = .{ .cdot_done = .{ .outer_cur = cb.outer_cur, .outer_rest = cb.outer_rest } } };
+                return c.act(cb.b, cb.env, k_done, &pB);
+            },
+            .cdot_done => |cd| {
+                const saved_cur = c.cur_nx;
+                c.cur_nx = cd.outer_cur;
+                defer c.cur_nx = saved_cur;
+                return c.cont(cd.outer_rest, path);
+            },
+            .cdot_test => |ct| {
+                const saved_cur = c.cur_nx;
+                c.cur_nx = path.nx;
+                defer c.cur_nx = saved_cur;
+                const cond = try c.boolEx(ct.b, ct.env, ct.outer_path);
+                if (!c.final) return "";
+                return c.pr("if ({s}) break :{s} true; ", .{ cond, ct.lbl });
+            },
+        };
         // (c.on is always TRUE: what follows must not be unreachable code)
         if (c.enabled_lbl) |l| return c.pr("if (c.on) break :{s} true; ", .{l});
         // a complete successor
@@ -4104,13 +4214,21 @@ pub const Compiler = struct {
         };
     }
 
-    fn guard(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
-        const cond = try c.boolEx(n, env, path);
+    fn guard(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path, deferred_at: usize) Err![]const u8 {
+        c.unassigned = false;
+        const cond = c.boolEx(n, env, path) catch |e| {
+            if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+            return e;
+        };
         const body = try c.cont(rest, path);
         return c.pr("if ({s}) {{ {s}}} ", .{ cond, body });
     }
 
     fn act(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
+        return c.actWithDefer(n, env, rest, path, std.math.maxInt(usize));
+    }
+
+    fn actWithDefer(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path, deferred_at: usize) Err![]const u8 {
         if (c.lab_on and !c.lab_fixed and !E.passesName(n)) {
             const saved = c.lab;
             if (saved == 0 and c.lab_branch) c.lab = E.lineLabel(n.line);
@@ -4119,7 +4237,7 @@ pub const Compiler = struct {
                 c.lab_fixed = false;
                 c.lab = saved;
             }
-            return c.act(n, env, rest, path);
+            return c.actWithDefer(n, env, rest, path, deferred_at);
         }
         switch (n.data) {
             .conj => |xs| {
@@ -4128,16 +4246,16 @@ pub const Compiler = struct {
                 while (i > 1) {
                     i -= 1;
                     const k = try c.a.create(Cont);
-                    k.* = .{ .n = xs[i], .env = env, .next = r };
+                    k.* = .{ .kind = .{ .node = .{ .n = xs[i], .env = env } }, .next = r };
                     r = k;
                 }
-                return c.act(xs[0], env, r, path);
+                return c.actWithDefer(xs[0], env, r, path, deferred_at);
             },
             .disj => |xs| {
                 const saved = c.lab_branch;
                 if (c.lab_on) c.lab_branch = true;
                 defer c.lab_branch = saved;
-                const split_top = c.final and !c.init_mode and c.in_fair == 0 and c.enabled_lbl == null and rest == null and env == null and xs.len > 1 and isEmptyPath(path);
+                const split_top = c.final and !c.init_mode and c.in_fair == 0 and c.enabled_lbl == null and c.cur_nx == null and rest == null and env == null and xs.len > 1 and isEmptyPath(path);
                 var s: std.ArrayList(u8) = .empty;
                 for (xs) |x| {
                     var p2 = try c.copyPath(path);
@@ -4157,12 +4275,20 @@ pub const Compiler = struct {
                 const saved = c.lab_branch;
                 if (c.lab_on) c.lab_branch = true;
                 defer c.lab_branch = saved;
-                const o = try c.openBinds(x.binds, env, path);
+                c.unassigned = false;
+                const o = c.openBinds(x.binds, env, path) catch |e| {
+                    if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                    return e;
+                };
                 var p2 = try c.copyPath(path);
                 return c.pr("{s}{s}{s}", .{ o.open, try c.act(x.body, o.env, rest, &p2), o.close });
             },
             .if_ => |x| {
-                const cond = try c.boolEx(x.c, env, path);
+                c.unassigned = false;
+                const cond = c.boolEx(x.c, env, path) catch |e| {
+                    if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                    return e;
+                };
                 var p1 = try c.copyPath(path);
                 var p2 = try c.copyPath(path);
                 return c.pr("if ({s}) {{ {s}}} else {{ {s}}} ", .{ cond, try c.act(x.t, env, rest, &p1), try c.act(x.e, env, rest, &p2) });
@@ -4170,8 +4296,13 @@ pub const Compiler = struct {
             .case_ => |x| {
                 var s: std.ArrayList(u8) = .empty;
                 for (x.arms) |arm| {
+                    c.unassigned = false;
+                    const cond = c.boolEx(arm.cond, env, path) catch |e| {
+                        if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                        return e;
+                    };
                     var p2 = try c.copyPath(path);
-                    try s.print(c.a, "if ({s}) {{ {s}}} else ", .{ try c.boolEx(arm.cond, env, path), try c.act(arm.val, env, rest, &p2) });
+                    try s.print(c.a, "if ({s}) {{ {s}}} else ", .{ cond, try c.act(arm.val, env, rest, &p2) });
                 }
                 if (x.other) |o| {
                     var p2 = try c.copyPath(path);
@@ -4179,13 +4310,23 @@ pub const Compiler = struct {
                 } else try s.print(c.a, "{{ if (c.on) return c.fail({d}, \"no CASE arm applies\"); }} ", .{n.line});
                 return s.items;
             },
-            .let => |x| return c.act(x.body, try c.letEnv(x.defs, env), rest, path),
+            .let => |x| return c.actWithDefer(x.body, try c.letEnv(x.defs, env), rest, path, deferred_at),
             .ident, .app => {
                 const ref, const args: []*Node = switch (n.data) {
                     .ident => |x| .{ x.ref, &.{} },
                     .app => |x| .{ x.ref, x.args },
                     else => unreachable,
                 };
+                if (ref == .builtin and ref.builtin == .cdot) {
+                    if (args.len != 2) return c.fail(n.line, "'\\cdot' takes 2 arguments", .{});
+                    if (c.init_mode) return c.fail(n.line, "\\cdot outside an action", .{});
+                    const saved_path = try c.a.create(Path);
+                    saved_path.* = try c.copyPath(path);
+                    const k_b = try c.a.create(Cont);
+                    k_b.* = .{ .kind = .{ .cdot_b = .{ .b = args[1], .env = env, .outer_path = saved_path, .outer_cur = c.cur_nx, .outer_rest = rest } } };
+                    var pA = try c.freshPath();
+                    return c.act(args[0], env, k_b, &pA);
+                }
                 const target: ?struct { d: *ast.Def, env: Env } = switch (ref) {
                     .op => |d| .{ .d = d, .env = null },
                     .local => |i| blk: {
@@ -4204,22 +4345,37 @@ pub const Compiler = struct {
                     if (c.lab_on and !c.lab_fixed and t.d != c.lab_root) c.lab = E.defLabel(t.d);
                     var decls: std.ArrayList(u8) = .empty;
                     var e = t.env;
-                    for (args, 0..) |arg, i| e = try c.push(e, try c.argBinding(n, t.d, i, arg, env, path, true, &decls));
-                    return c.pr("{{ {s}{s}}} ", .{ decls.items, try c.act(t.d.body, e, rest, path) });
+                    for (args, 0..) |arg, i| {
+                        c.unassigned = false;
+                        const b = c.argBinding(n, t.d, i, arg, env, path, true, &decls) catch |err| {
+                            if (c.canDefer(err, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                            return err;
+                        };
+                        e = try c.push(e, b);
+                    }
+                    return c.pr("{{ {s}{s}}} ", .{ decls.items, try c.actWithDefer(t.d.body, e, rest, path, deferred_at) });
                 };
-                return c.guard(n, env, rest, path);
+                return c.guard(n, env, rest, path, deferred_at);
             },
             .binop => |x| {
                 // P => Q in an action is IF P THEN Q ELSE TRUE (Q may branch), as TLC
                 if (x.op == .implies) {
-                    const cond = try c.boolEx(x.l, env, path);
+                    c.unassigned = false;
+                    const cond = c.boolEx(x.l, env, path) catch |e| {
+                        if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                        return e;
+                    };
                     var p1 = try c.copyPath(path);
                     var p2 = try c.copyPath(path);
                     return c.pr("if ({s}) {{ {s}}} else {{ {s}}} ", .{ cond, try c.act(x.r, env, rest, &p1), try c.cont(rest, &p2) });
                 }
                 if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l, env, path)) |i| {
                     if (x.op == .eq) {
-                        var v = try c.expr(x.r, env, path, c.vty[i]);
+                        c.unassigned = false;
+                        var v = c.expr(x.r, env, path, c.vty[i]) catch |e| {
+                            if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                            return e;
+                        };
                         try c.setVar(n.line, i, v.ty);
                         const nm = try c.fresh("n");
                         var p2 = try c.copyPath(path);
@@ -4230,7 +4386,11 @@ pub const Compiler = struct {
                         v = try c.coerce(n.line, v, c.vty[i]);
                         return c.pr("{{ const {s}: {s} = {s}; rt.touch({s}); {s}}} ", .{ nm, try c.zt(c.vty[i]), v.code, nm, body });
                     } else {
-                        var sv = try c.expr(x.r, env, path, try c.mk(.{ .set = c.vty[i] }));
+                        c.unassigned = false;
+                        var sv = c.expr(x.r, env, path, try c.mk(.{ .set = c.vty[i] })) catch |e| {
+                            if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                            return e;
+                        };
                         try c.setVar(n.line, i, c.elemOf(sv.ty));
                         const nm = try c.fresh("n");
                         var p2 = try c.copyPath(path);
@@ -4263,7 +4423,7 @@ pub const Compiler = struct {
                         return c.pr("for (@as([]const {s}, {s})) |{s}| {{ rt.touch({s}); {s}}} ", .{ try c.zt(c.vty[i]), sv.code, nm, nm, body });
                     }
                 };
-                return c.guard(n, env, rest, path);
+                return c.guard(n, env, rest, path, deferred_at);
             },
             .unop => |x| {
                 if (x.op == .unchanged and !c.init_mode) {
@@ -4272,21 +4432,21 @@ pub const Compiler = struct {
                     var p2 = try c.copyPath(path);
                     var conds: std.ArrayList(u8) = .empty;
                     for (l.items) |i| {
-                        const cur = try c.readVarExpr("s", i);
+                        const cur = try c.readCurVar(n, i);
                         if (p2.nx[i]) |nx| {
                             if (c.final) try conds.print(c.a, "{s}rt.eql({s}, {s}, {s})", .{ if (conds.items.len > 0) " and " else "", try c.zt(c.vty[i]), nx, cur });
                         } else {
                             p2.nx[i] = cur;
-                            p2.same[i] = true;
+                            p2.same[i] = c.cur_nx == null;
                         }
                     }
                     const body = try c.cont(rest, &p2);
                     if (conds.items.len == 0) return body;
                     return c.pr("if ({s}) {{ {s}}} ", .{ conds.items, body });
                 }
-                return c.guard(n, env, rest, path);
+                return c.guard(n, env, rest, path, deferred_at);
             },
-            else => return c.guard(n, env, rest, path),
+            else => return c.guard(n, env, rest, path, deferred_at),
         }
     }
 

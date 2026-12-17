@@ -577,7 +577,7 @@ const Form = union(enum) {
 };
 
 /// Holds a temporal operator (as opposed to a state predicate or an action).
-fn isTemporal(a: std.mem.Allocator, n: *Node) !bool {
+pub fn isTemporal(a: std.mem.Allocator, n: *Node) !bool {
     return scan(a, n, .temporal);
 }
 

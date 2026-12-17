@@ -139,6 +139,7 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ ast.unbounded_set, .unbounded },
     .{ "\\o", .concat },
     .{ "\\circ", .concat },
+    .{ "\\cdot", .cdot },
     .{ "CHOOSE x : x \\notin", .none_of },
 });
 
@@ -637,7 +638,7 @@ fn hoistOf(a: std.mem.Allocator, q: ast.Quant) !*const Hoist {
 /// [A]_v, <<A>>_v or fairness in its body or in what it calls, and no
 /// operator parameter. act would only test a call of it, so the call can be
 /// tested as a Boolean. Kept in d.no_action; called before the search only.
-fn defNoAction(d: *ast.Def) bool {
+pub fn defNoAction(d: *ast.Def) bool {
     switch (d.no_action) {
         .yes => return true,
         .no => return false,
@@ -686,6 +687,7 @@ fn noActionNode(n: *Node) bool {
     switch (n.data) {
         .prime, .action_sq, .action_angle, .fairness => return false,
         .unop => |u| if (u.op == .unchanged) return false,
+        .app => |ap| if (ap.ref == .builtin and ap.ref.builtin == .cdot) return false,
         else => {},
     }
     switch (n.data) {
@@ -903,11 +905,12 @@ pub const Binding = union(enum) {
 /// Contains a prime (x' or an action of its own).
 pub fn hasPrime(n: *const Node) bool {
     return switch (n.data) {
-        .num, .str, .boolean, .boolean_set, .at, .ident => false,
+        .num, .str, .boolean, .boolean_set, .at => false,
+        .ident => |x| x.ref == .op and x.ref.op.no_action != .yes,
         .prime, .action_sq, .action_angle, .fairness => true,
         .unop => |x| x.op == .unchanged or hasPrime(x.e),
         .binop => |x| hasPrime(x.l) or hasPrime(x.r),
-        .app => |x| for (x.args) |e| {
+        .app => |x| (x.ref == .builtin and x.ref.builtin == .cdot) or (x.ref == .op and x.ref.op.no_action != .yes) or for (x.args) |e| {
             if (hasPrime(e)) break true;
         } else false,
         .tuple, .set_enum, .conj, .disj => |xs| for (xs) |e| {
@@ -1077,6 +1080,9 @@ pub const Ctx = struct {
     parent: ?*const Ctx = null,
     /// the same for calls Op(a, b) with small arguments, by a hash of the call
     call_memo: std.AutoHashMapUnmanaged(u64, CallMemo) = .empty,
+    /// non-null inside the right operand of `A \cdot B` when `A` left some
+    /// variables unassigned in the intermediate state `t`
+    cur_unset: ?[]const bool = null,
 
     /// ENABLED A in the current state: A has a step from it (a variable A
     /// leaves unassigned may take any value).
@@ -1148,6 +1154,7 @@ pub const Ctx = struct {
         }
         // no state: an ASSUME, or a definition evaluated before the search
         if (i >= c.cur.len) return c.fail(n, "variable '{s}' read where there is no state (in an ASSUME?)", .{c.p.var_names[i]});
+        if (c.cur_unset) |u| if (u[i]) return c.fail(n, "variable '{s}' not assigned by left operand of \\cdot", .{c.p.var_names[i]});
         return c.cur[i];
     }
 
@@ -1223,6 +1230,7 @@ pub const Ctx = struct {
         if (arg.data == .ident and arg.data.ident.ref == .local) {
             const f = lookup(env, arg.data.ident.ref.local);
             if (f.b == .expr) return f.b; // passed on, still by name
+            if (lazy and f.b == .op and f.b.op.def.no_action != .yes) return .{ .expr = .{ .n = arg, .env = env } };
         }
         if (lazy and (hasPrime(arg) or (c.init_mode and readsState(arg)))) return .{ .expr = .{ .n = arg, .env = env } };
         if (arg.data == .lambda) return c.opBinding(n, arg, env);
@@ -2037,7 +2045,7 @@ pub const Ctx = struct {
     fn builtin(c: *Ctx, n: *Node, b: ast.Builtin, args: []*Node, env: Env) Error!Value {
         const want: ?usize = switch (b) {
             .cardinality, .is_finite_set, .len, .head, .tail, .print_t, .to_string, .tlc_get, .random_element, .permutations, .seq_set => 1,
-            .append, .concat, .print, .assert, .tlc_set, .select_seq, .sort_seq => 2,
+            .append, .concat, .cdot, .print, .assert, .tlc_set, .select_seq, .sort_seq => 2,
             .subseq => 3,
             .nat, .int, .string_set, .unbounded, .none_of => null,
         };
@@ -2063,6 +2071,7 @@ pub const Ctx = struct {
             // TLC does not evaluate an unbounded CHOOSE either; a cfg gives such a
             // definition a model value instead (Faded = Faded)
             .unbounded => return c.fail(n, "an unbounded quantifier is not an operator", .{}),
+            .cdot => return .{ .boolean = try c.evalCdot(n, args[0], args[1], env) },
             .none_of => return c.fail(n, "TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x), or give the definition a model value in the cfg (NAME = NAME).", .{}),
             .concat => {
                 const sv = try c.eval(args[0], env);
@@ -2147,6 +2156,10 @@ pub const Ctx = struct {
                     defer rt.intern_lock.unlock();
                     const name = c.p.intern.names.items[v.str];
                     if (std.mem.eql(u8, name, "level")) return .{ .int = c.level };
+                    if (std.mem.eql(u8, name, "-Dtlc2.tool.impl.Tool.cdot")) {
+                        const p: *Program = @constCast(c.p);
+                        return .{ .str = try p.intern.id(p.a, "true") };
+                    }
                     if (std.mem.eql(u8, name, "config")) {
                         // the fields specs test: mode and worker
                         const p: *Program = @constCast(c.p);
@@ -2278,7 +2291,7 @@ pub const Ctx = struct {
         emit: *const fn (*anyopaque, *Ctx) anyerror!void,
     };
 
-    const Cont = struct { n: *Node, env: Env, next: ?*const Cont };
+    const Cont = struct { n: *Node, env: Env, next: ?*const Cont, deferred_at: usize = std.math.maxInt(usize) };
 
     inline fn assign(c: *Ctx, i: u32, v: Value, same: bool) void {
         c.next[i] = v;
@@ -2295,8 +2308,34 @@ pub const Ctx = struct {
     }
 
     fn cont(c: *Ctx, rest: ?*const Cont, sink: Sink) anyerror!void {
-        if (rest) |r| return c.act(r.n, r.env, r.next, sink);
+        if (rest) |r| return c.actWithDefer(r.n, r.env, r.next, r.deferred_at, sink);
         return sink.emit(sink.ctx, c);
+    }
+
+    fn deferNode(c: *Ctx, n: *Node, env: Env, rest: *const Cont, mark: usize) Error!*const Cont {
+        const tail = try c.a.create(Cont);
+        tail.* = .{ .n = n, .env = env, .next = null, .deferred_at = mark };
+        var head: ?*Cont = null;
+        var prev: ?*Cont = null;
+        var cur: ?*const Cont = rest;
+        while (cur) |r| : (cur = r.next) {
+            const copy = try c.a.create(Cont);
+            copy.* = .{ .n = r.n, .env = r.env, .next = null, .deferred_at = r.deferred_at };
+            if (prev) |pr| pr.next = copy else head = copy;
+            prev = copy;
+        }
+        prev.?.next = tail;
+        return head.?;
+    }
+
+    inline fn canDefer(c: *Ctx, err: anyerror, rest: ?*const Cont, deferred_at: usize) bool {
+        return err == error.EvalFailed and c.unassigned and rest != null and c.trail_len != deferred_at;
+    }
+
+    fn runDeferred(c: *Ctx, n: *Node, env: Env, rest: *const Cont, sink: Sink) anyerror!void {
+        c.unassigned = false;
+        c.err_msg = "";
+        return c.cont(try c.deferNode(n, env, rest, c.trail_len), sink);
     }
 
     /// The variable an action assigns with `x' = ...` (or `x = ...` in Init).
@@ -2369,7 +2408,194 @@ pub const Ctx = struct {
         return false;
     }
 
+    /// Evaluates `(A \cdot B)(cur, next)` as a Boolean predicate (e.g. in
+    /// `[][A \cdot B]_v` or ACTION_CONSTRAINT): TRUE iff some intermediate
+    /// state `t` satisfies `A(cur, t)` and `B(t, next)`.
+    fn evalCdot(c: *Ctx, n: *const Node, a_node: *Node, b_node: *Node, env: Env) Error!bool {
+        if (c.init_mode or c.primed or c.cur.len == 0) return c.fail(n, "\\cdot outside an action", .{});
+        const nv = c.p.var_names.len;
+        const next_a = try c.a.alloc(?Value, nv);
+        @memset(next_a, null);
+        const trail_a = try c.a.alloc(u32, nv + 1);
+        const same_a = try c.a.alloc(bool, nv);
+        @memset(same_a, false);
+        var sub_a = Ctx{
+            .p = c.p,
+            .a = c.a,
+            .cur = c.cur,
+            .cur_unset = c.cur_unset,
+            .level = c.level,
+            .next = next_a,
+            .same = same_a,
+            .trail = trail_a,
+            .gen = c.gen,
+            .gen_allocs = c.gen_allocs,
+            .parent = c,
+        };
+        const TestCtx = struct {
+            outer: *Ctx,
+            b_node: *Node,
+            env: Env,
+            fn emit(ptr: *anyopaque, sa: *Ctx) anyerror!void {
+                const tc: *@This() = @ptrCast(@alignCast(ptr));
+                const o = tc.outer;
+                const nvars = o.p.var_names.len;
+                const t_cur = try o.a.alloc(Value, nvars);
+                var any_unset = false;
+                for (sa.next, 0..) |mv, i| {
+                    if (mv) |v| t_cur[i] = v else any_unset = true;
+                }
+                var t_unset: ?[]const bool = null;
+                if (any_unset) {
+                    const u = try o.a.alloc(bool, nvars);
+                    for (sa.next, u) |mv, *dst| dst.* = mv == null;
+                    t_unset = u;
+                }
+                var sub_b = Ctx{
+                    .p = o.p,
+                    .a = o.a,
+                    .cur = t_cur,
+                    .cur_unset = t_unset,
+                    .level = o.level,
+                    .next = o.next,
+                    .gen = o.gen,
+                    .gen_allocs = o.gen_allocs,
+                    .parent = null,
+                };
+                const ok = sub_b.evalBool(tc.b_node, tc.env) catch |err| {
+                    if (err == error.EvalFailed) {
+                        o.err_msg = sub_b.err_msg;
+                        o.err_line = sub_b.err_line;
+                        o.unassigned = sub_b.unassigned;
+                    }
+                    return err;
+                };
+                if (ok) return error.CdotMatched;
+            }
+        };
+        var tc = TestCtx{ .outer = c, .b_node = b_node, .env = env };
+        sub_a.act(a_node, env, null, .{ .ctx = &tc, .emit = TestCtx.emit }) catch |err| switch (err) {
+            error.CdotMatched => return true,
+            error.EvalFailed => {
+                if (c.err_msg.len == 0) {
+                    c.err_msg = sub_a.err_msg;
+                    c.err_line = sub_a.err_line;
+                    c.unassigned = sub_a.unassigned;
+                }
+                return error.EvalFailed;
+            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail(n, "\\cdot: {s}", .{@errorName(err)}),
+        };
+        return false;
+    }
+
+    /// Action enumeration for `A \cdot B`: chains intermediate states `t`
+    /// where `A(cur, t)` and `B(t, next)` hold, then continues with `rest`
+    /// under the original `cur`.
+    fn actCdot(c: *Ctx, n: *Node, a_node: *Node, b_node: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
+        if (c.init_mode or c.cur.len == 0) return c.fail(n, "\\cdot outside an action", .{});
+        const nv = c.p.var_names.len;
+        const next_a = try c.a.alloc(?Value, nv);
+        @memset(next_a, null);
+        const trail_a = try c.a.alloc(u32, nv + 1);
+        const same_a = try c.a.alloc(bool, nv);
+        @memset(same_a, false);
+        var sub_a = Ctx{
+            .p = c.p,
+            .a = c.a,
+            .cur = c.cur,
+            .cur_unset = c.cur_unset,
+            .level = c.level,
+            .next = next_a,
+            .same = same_a,
+            .trail = trail_a,
+            .gen = c.gen,
+            .gen_allocs = c.gen_allocs,
+            .parent = c,
+        };
+        const ChainCtx = struct {
+            outer: *Ctx,
+            b_node: *Node,
+            env: Env,
+            rest: ?*const Cont,
+            sink: Sink,
+
+            fn emitA(ptr: *anyopaque, sa: *Ctx) anyerror!void {
+                const Self = @This();
+                const ch: *Self = @ptrCast(@alignCast(ptr));
+                const o = ch.outer;
+                const nvars = o.p.var_names.len;
+                const t_cur = try o.a.alloc(Value, nvars);
+                var any_unset = false;
+                for (sa.next, 0..) |mv, i| {
+                    if (mv) |v| t_cur[i] = v else any_unset = true;
+                }
+                var t_unset: ?[]const bool = null;
+                if (any_unset) {
+                    const u = try o.a.alloc(bool, nvars);
+                    for (sa.next, u) |mv, *dst| dst.* = mv == null;
+                    t_unset = u;
+                }
+                const b_same = try o.a.alloc(bool, nvars);
+                @memset(b_same, false);
+                const outer_mark = o.trail_len;
+                var sub_b = Ctx{
+                    .p = o.p,
+                    .a = o.a,
+                    .cur = t_cur,
+                    .cur_unset = t_unset,
+                    .level = o.level,
+                    .next = o.next,
+                    .same = b_same,
+                    .trail = o.trail,
+                    .trail_len = outer_mark,
+                    .gen = o.gen,
+                    .gen_allocs = o.gen_allocs,
+                    .parent = null,
+                };
+                const BWrap = struct {
+                    ch: *const Self,
+                    mark: usize,
+                    fn emitB(bptr: *anyopaque, sb: *Ctx) anyerror!void {
+                        const bw: *@This() = @ptrCast(@alignCast(bptr));
+                        const outer = bw.ch.outer;
+                        const saved_len = outer.trail_len;
+                        outer.trail_len = sb.trail_len;
+                        for (outer.trail[bw.mark..sb.trail_len]) |vi| outer.same[vi] = false;
+                        defer outer.trail_len = saved_len;
+                        try outer.cont(bw.ch.rest, bw.ch.sink);
+                    }
+                };
+                var bw = BWrap{ .ch = ch, .mark = outer_mark };
+                sub_b.act(ch.b_node, ch.env, null, .{ .ctx = &bw, .emit = BWrap.emitB }) catch |err| {
+                    if (err == error.EvalFailed) {
+                        o.err_msg = sub_b.err_msg;
+                        o.err_line = sub_b.err_line;
+                        o.unassigned = sub_b.unassigned;
+                    }
+                    o.undoTo(outer_mark);
+                    return err;
+                };
+                o.undoTo(outer_mark);
+            }
+        };
+        var ch = ChainCtx{ .outer = c, .b_node = b_node, .env = env, .rest = rest, .sink = sink };
+        sub_a.act(a_node, env, null, .{ .ctx = &ch, .emit = ChainCtx.emitA }) catch |err| {
+            if (err == error.EvalFailed and c.err_msg.len == 0) {
+                c.err_msg = sub_a.err_msg;
+                c.err_line = sub_a.err_line;
+                c.unassigned = sub_a.unassigned;
+            }
+            return err;
+        };
+    }
+
     pub fn act(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
+        return c.actWithDefer(n, env, rest, std.math.maxInt(usize), sink);
+    }
+
+    fn actWithDefer(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, deferred_at: usize, sink: Sink) anyerror!void {
         if (c.cov_on and !c.cov_fixed and !passesName(n)) {
             // an inline branch of Next itself has no operator: its line
             const saved = c.cov_label;
@@ -2379,7 +2605,7 @@ pub const Ctx = struct {
                 c.cov_fixed = false;
                 c.cov_label = saved;
             }
-            return c.act(n, env, rest, sink);
+            return c.actWithDefer(n, env, rest, deferred_at, sink);
         }
         switch (n.data) {
             .conj => |xs| {
@@ -2387,7 +2613,16 @@ pub const Ctx = struct {
                 // built: most actions are disabled by their first conjunct.
                 var first: usize = 0;
                 while (first + 1 < xs.len and plainGuard(xs[first], env, c.init_mode)) : (first += 1) {
-                    if (!try c.evalBool(xs[first], env)) return;
+                    c.unassigned = false;
+                    const ok = c.evalBool(xs[first], env) catch |e| {
+                        if (e == error.EvalFailed and c.unassigned) {
+                            c.unassigned = false;
+                            c.err_msg = "";
+                            break;
+                        }
+                        return e;
+                    };
+                    if (!ok) return;
                 }
                 var r = rest;
                 var i = xs.len;
@@ -2397,7 +2632,7 @@ pub const Ctx = struct {
                     k.* = .{ .n = xs[i], .env = env, .next = r };
                     r = k;
                 }
-                return c.act(xs[first], env, r, sink);
+                return c.actWithDefer(xs[first], env, r, deferred_at, sink);
             },
             .disj => |xs| {
                 const saved = c.cov_branch;
@@ -2409,7 +2644,12 @@ pub const Ctx = struct {
                 const h: ?*const Hoist = if (n.aux) |ap| @ptrCast(@alignCast(ap)) else null;
                 if (x.binds.len == 1 and x.binds[0].names.len == 1 and !c.cov_on) {
                     // one name: its guards read no bound variable (Hoist)
-                    for (try c.evalSet(x.binds[0].set, env), 0..) |v, vi| {
+                    c.unassigned = false;
+                    const elems = c.evalSet(x.binds[0].set, env) catch |e| {
+                        if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                        return e;
+                    };
+                    for (elems, 0..) |v, vi| {
                         const e2 = try c.push(env, .{ .val = v });
                         if (vi == 0) if (h) |hh| if (try c.hoistedFail(hh, e2, none_read) != null) return;
                         try c.act(x.body, e2, rest, sink);
@@ -2419,7 +2659,11 @@ pub const Ctx = struct {
                 const saved = c.cov_branch;
                 if (c.cov_on) c.cov_branch = true;
                 defer c.cov_branch = saved;
-                var it = try BindIter.init(c, x.binds, env);
+                c.unassigned = false;
+                var it = BindIter.init(c, x.binds, env) catch |e| {
+                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                    return e;
+                };
                 var first = true;
                 while (try it.next()) |e2| {
                     defer first = false;
@@ -2427,13 +2671,27 @@ pub const Ctx = struct {
                     try c.act(x.body, e2, rest, sink);
                 }
             },
-            .if_ => |x| return c.act(if (try c.evalBool(x.c, env)) x.t else x.e, env, rest, sink),
+            .if_ => |x| {
+                c.unassigned = false;
+                const cond = c.evalBool(x.c, env) catch |e| {
+                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                    return e;
+                };
+                return c.act(if (cond) x.t else x.e, env, rest, sink);
+            },
             .case_ => |x| {
-                for (x.arms) |arm| if (try c.evalBool(arm.cond, env)) return c.act(arm.val, env, rest, sink);
+                for (x.arms) |arm| {
+                    c.unassigned = false;
+                    const cond = c.evalBool(arm.cond, env) catch |e| {
+                        if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                        return e;
+                    };
+                    if (cond) return c.act(arm.val, env, rest, sink);
+                }
                 if (x.other) |o| return c.act(o, env, rest, sink);
                 return c.fail(n, "no CASE arm applies", .{});
             },
-            .let => |x| return c.act(x.body, try c.letEnv(x.defs, env), rest, sink),
+            .let => |x| return c.actWithDefer(x.body, try c.letEnv(x.defs, env), rest, deferred_at, sink),
             .ident, .app => {
                 // user-defined operators are expanded in place, as TLC does
                 const ref, const args: []*Node = switch (n.data) {
@@ -2441,6 +2699,14 @@ pub const Ctx = struct {
                     .app => |x| .{ x.ref, x.args },
                     else => unreachable,
                 };
+                if (ref == .builtin and ref.builtin == .cdot) {
+                    if (args.len != 2) return c.fail(n, "'\\cdot' takes 2 arguments", .{});
+                    return c.actCdot(n, args[0], args[1], env, rest, sink);
+                }
+                if (n.data == .ident and ref == .local) {
+                    const f = lookup(env, ref.local);
+                    if (f.b == .expr) return c.actWithDefer(f.b.expr.n, f.b.expr.env, rest, deferred_at, sink);
+                }
                 const target: ?struct { d: *ast.Def, env: Env } = switch (ref) {
                     .op => |d| .{ .d = d, .env = null },
                     .local => |i| blk: {
@@ -2452,7 +2718,14 @@ pub const Ctx = struct {
                 if (target) |t| if (t.d.fn_binds == null) {
                     if (args.len != t.d.params.len) return c.fail(n, "'{s}' takes {d} arguments", .{ t.d.name, t.d.params.len });
                     var e = t.env;
-                    for (args, 0..) |arg, ai| e = try c.push(e, try c.argBinding(n, t.d, ai, arg, env, true));
+                    for (args, 0..) |arg, ai| {
+                        c.unassigned = false;
+                        const b = c.argBinding(n, t.d, ai, arg, env, true) catch |err| {
+                            if (c.canDefer(err, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                            return err;
+                        };
+                        e = try c.push(e, b);
+                    }
                     if (c.cov_on and !c.cov_fixed and t.d != c.cov_root) {
                         // the innermost operator names the action
                         const saved_label = c.cov_label;
@@ -2474,26 +2747,46 @@ pub const Ctx = struct {
                             c.cov_label = saved_label;
                             c.cov_args = saved_args;
                         }
-                        return c.act(t.d.body, e, rest, sink);
+                        return c.actWithDefer(t.d.body, e, rest, deferred_at, sink);
                     }
-                    return c.act(t.d.body, e, rest, sink);
+                    return c.actWithDefer(t.d.body, e, rest, deferred_at, sink);
                 };
-                if (try c.evalBool(n, env)) return c.cont(rest, sink);
+                c.unassigned = false;
+                const ok = c.evalBool(n, env) catch |e| {
+                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                    return e;
+                };
+                if (ok) return c.cont(rest, sink);
             },
             .binop => |x| {
                 // P => Q in an action is IF P THEN Q ELSE TRUE: Q is enumerated
                 // as an action (a disjunction in it branches), as everystate does.
                 if (x.op == .implies) {
-                    if (!try c.evalBool(x.l, env)) return c.cont(rest, sink);
+                    c.unassigned = false;
+                    const cond = c.evalBool(x.l, env) catch |e| {
+                        if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                        return e;
+                    };
+                    if (!cond) return c.cont(rest, sink);
                     return c.act(x.r, env, rest, sink);
                 }
                 if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l, env)) |i| {
                     const mark = c.trail_len;
                     if (x.op == .eq) {
-                        c.assign(i, try c.eval(x.r, env), false);
+                        c.unassigned = false;
+                        const val = c.eval(x.r, env) catch |e| {
+                            if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                            return e;
+                        };
+                        c.assign(i, val, false);
                         try c.cont(rest, sink);
                     } else {
-                        for (try c.evalSet(x.r, env)) |v| {
+                        c.unassigned = false;
+                        const elems = c.evalSet(x.r, env) catch |e| {
+                            if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                            return e;
+                        };
+                        for (elems) |v| {
                             c.assign(i, v, false);
                             try c.cont(rest, sink);
                             c.undoTo(mark);
@@ -2502,7 +2795,12 @@ pub const Ctx = struct {
                     c.undoTo(mark);
                     return;
                 };
-                if (try c.evalBool(n, env)) return c.cont(rest, sink);
+                c.unassigned = false;
+                const ok = c.evalBool(n, env) catch |e| {
+                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                    return e;
+                };
+                if (ok) return c.cont(rest, sink);
             },
             .unop => |x| {
                 if (x.op == .unchanged and !c.init_mode) {
@@ -2510,13 +2808,24 @@ pub const Ctx = struct {
                         var l: std.ArrayList(u32) = .empty;
                         unchangedVarsEnv(c.a, x.e, env, &l) catch |err| switch (err) {
                             // UNCHANGED e for an expression e (not variables): e' = e
-                            error.EvalFailed => if (try c.evalBool(n, env)) return c.cont(rest, sink) else return,
+                            error.EvalFailed => {
+                                c.unassigned = false;
+                                const ok = c.evalBool(n, env) catch |e| {
+                                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                                    return e;
+                                };
+                                if (ok) return c.cont(rest, sink) else return;
+                            },
                             else => |er| return er,
                         };
                         break :blk l.items;
                     };
                     const mark = c.trail_len;
                     for (vars) |i| {
+                        if (c.cur_unset) |u| if (u[i]) {
+                            c.undoTo(mark);
+                            return c.fail(n, "variable '{s}' not assigned by left operand of \\cdot", .{c.p.var_names[i]});
+                        };
                         if (c.next[i]) |v| {
                             if (!V.eql(v, c.cur[i])) {
                                 c.undoTo(mark);
@@ -2528,7 +2837,12 @@ pub const Ctx = struct {
                     c.undoTo(mark);
                     return;
                 }
-                if (try c.evalBool(n, env)) return c.cont(rest, sink);
+                c.unassigned = false;
+                const ok = c.evalBool(n, env) catch |e| {
+                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                    return e;
+                };
+                if (ok) return c.cont(rest, sink);
             },
             .action_sq => |x| {
                 // [A]_v: the A steps, and the steps leaving v alone
@@ -2545,7 +2859,14 @@ pub const Ctx = struct {
                 k.* = .{ .n = g, .env = env, .next = rest };
                 return c.act(x.a, env, k, sink);
             },
-            else => if (try c.evalBool(n, env)) return c.cont(rest, sink),
+            else => {
+                c.unassigned = false;
+                const ok = c.evalBool(n, env) catch |e| {
+                    if (c.canDefer(e, rest, deferred_at)) return c.runDeferred(n, env, rest.?, sink);
+                    return e;
+                };
+                if (ok) return c.cont(rest, sink);
+            },
         }
     }
 };

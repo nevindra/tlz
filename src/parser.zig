@@ -308,9 +308,16 @@ pub const Parser = struct {
 
     fn identList(p: *Parser, out: *std.ArrayList([]const u8)) Error!void {
         while (true) {
-            const t = try p.expect(.ident, "expected identifier");
-            try out.append(p.a, t.text);
-            _ = try p.opArity(); // CONSTANT Op(_, _): an operator the cfg substitutes
+            if (p.peekTag() == .underscore and p.rawAt(1).tag == .infix_op and p.rawAt(2).tag == .underscore) {
+                _ = p.advance();
+                const op = p.advance();
+                _ = p.advance();
+                try out.append(p.a, canonOp(op.text));
+            } else {
+                const t = try p.expect(.ident, "expected identifier");
+                try out.append(p.a, t.text);
+                _ = try p.opArity(); // CONSTANT Op(_, _): an operator the cfg substitutes
+            }
             if (!p.accept(.comma)) break;
         }
     }
@@ -334,17 +341,48 @@ pub const Parser = struct {
     fn canonOp(op: []const u8) []const u8 {
         if (std.mem.eql(u8, op, "(+)")) return "\\oplus";
         if (std.mem.eql(u8, op, "(-)")) return "\\ominus";
+        if (std.mem.eql(u8, op, "(.)")) return "\\odot";
+        if (std.mem.eql(u8, op, "(/)")) return "\\oslash";
+        if (std.mem.eql(u8, op, "(\\X)")) return "\\otimes";
         return op;
     }
 
     fn userInfixBp(op: []const u8) u8 {
         const tbl = [_]struct { []const u8, u8 }{
-            .{ "^^", 14 },       .{ "**", 13 },       .{ "&", 13 },
-            .{ "\\o", 13 },      .{ "\\circ", 13 },   .{ "\\cdot", 13 },
-            .{ "\\star", 13 },   .{ "\\bullet", 13 }, .{ "\\bigcirc", 13 },
-            .{ "\\otimes", 13 }, .{ "\\odot", 13 },   .{ "\\oslash", 13 },
-            .{ "\\uplus", 9 },   .{ "\\sqcap", 9 },   .{ "\\sqcup", 9 },
-            .{ "\\oplus", 10 },  .{ "\\ominus", 11 },
+            .{ "^^", 14 },
+            .{ "**", 13 },
+            .{ "&", 13 },
+            .{ "&&", 13 },
+            .{ "/", 13 },
+            .{ "//", 13 },
+            .{ "%%", 13 },
+            .{ "\\o", 13 },
+            .{ "\\circ", 13 },
+            .{ "\\cdot", 13 },
+            .{ "\\star", 13 },
+            .{ "\\bullet", 13 },
+            .{ "\\bigcirc", 13 },
+            .{ "\\otimes", 13 },
+            .{ "\\odot", 13 },
+            .{ "\\oslash", 13 },
+            .{ "--", 11 },
+            .{ "\\ominus", 11 },
+            .{ "++", 10 },
+            .{ "|", 10 },
+            .{ "||", 10 },
+            .{ "\\oplus", 10 },
+            .{ "...", 9 },
+            .{ "!!", 9 },
+            .{ "##", 9 },
+            .{ "$", 9 },
+            .{ "$$", 9 },
+            .{ "?", 9 },
+            .{ "??", 9 },
+            .{ "\\uplus", 9 },
+            .{ "\\sqcap", 9 },
+            .{ "\\sqcup", 9 },
+            .{ "<:", 7 },
+            .{ "-+->", 2 },
         };
         for (tbl) |e| if (std.mem.eql(u8, e[0], op)) return e[1];
         return 5;
@@ -637,6 +675,17 @@ pub const Parser = struct {
             d.* = .{ .name = "LAMBDA", .params = ps, .body = body, .line = t.line };
             return try p.node(t.line, .{ .lambda = d });
         }
+        if (t.tag == .infix_op) {
+            _ = p.advance();
+            const l = try p.node(t.line, .{ .ident = .{ .name = "_op_l" } });
+            const r = try p.node(t.line, .{ .ident = .{ .name = "_op_r" } });
+            const args = try p.a.dupe(*Node, &.{ l, r });
+            const body = try p.node(t.line, .{ .app = .{ .name = canonOp(t.text), .args = args } });
+            const ps = try p.a.dupe([]const u8, &.{ "_op_l", "_op_r" });
+            const d = try p.a.create(ast.Def);
+            d.* = .{ .name = "LAMBDA", .params = ps, .body = body, .line = t.line };
+            return try p.node(t.line, .{ .lambda = d });
+        }
         return null;
     }
 
@@ -663,7 +712,7 @@ pub const Parser = struct {
             .land, .lor => return p.junctionList(t.tag),
             .number => {
                 _ = p.advance();
-                const v = std.fmt.parseInt(i64, t.text, 10) catch return p.fail("bad number");
+                const v = lx.parseNumber(i64, t.text) catch return p.fail("bad number");
                 return p.node(t.line, .{ .num = v });
             },
             .string => {
