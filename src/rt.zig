@@ -6725,12 +6725,12 @@ pub fn SimResult(comptime S: type) type {
 /// emptiness & cardinality buckets) at zero runtime reflection cost via comptime specialization.
 fn quantizeVal(comptime T: type, v: T) u64 {
     if (T == bool) return if (v) 1 else 0;
-    if (T == Str) return @as(u64, @intFromEnum(v)) +% 17;
+    if (T == Str) return @as(u64, @backingInt(v)) +% 17;
     if (T == Val) {
         return switch (v) {
             .boolean => |b| if (b) 1 else 0,
             .int => |x| quantizeInt(x),
-            .str => |id| mix(0x101, @intFromEnum(id)),
+            .str => |id| mix(0x101, @backingInt(id)),
             .set => |xs| mix(0x303, quantizeLen(xs.len)),
             .seq => |xs| blk: {
                 var h = mix(0x404, quantizeLen(xs.len));
@@ -6746,7 +6746,7 @@ fn quantizeVal(comptime T: type, v: T) u64 {
     }
     return switch (@typeInfo(T)) {
         .int => quantizeInt(@as(i64, @intCast(v))),
-        .@"enum" => @as(u64, @intFromEnum(v)) +% 31,
+        .@"enum" => @as(u64, @backingInt(v)) +% 31,
         .optional => if (v) |x| mix(0x606, quantizeVal(@typeInfo(T).optional.child, x)) else 0x600,
         .array => |arr| blk: {
             var h: u64 = 0x707;

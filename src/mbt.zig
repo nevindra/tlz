@@ -213,7 +213,7 @@ const Transport = union(enum) {
                 },
                 .response_writer = &resp_buf.writer,
             });
-            if (@intFromEnum(res.status) >= 400) return error.HarnessHttpError;
+            if (@backingInt(res.status) >= 400) return error.HarnessHttpError;
             return std.mem.trim(u8, resp_buf.written(), " \t\r\n");
         }
 

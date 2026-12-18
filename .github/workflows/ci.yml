@@ -30,4 +30,8 @@ jobs:
         run: bash tests/liveness/run.sh
       - name: Agent interface
         run: bash tests/agent/run.sh
+      - name: .tlz language & studio
+        run: bash tests/tlz/run.sh
+      - name: Active MBT & coverage gates
+        run: bash tests/mbt/run.sh
 # The release targets are cross-compiled only on a tag, in release.yml.

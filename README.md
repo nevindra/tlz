@@ -6,7 +6,7 @@
 
 Drop-in TLC compatibility · Instant interpreter · Native Zig AOT compilation · Built for engineers & coding agents.
 
-[Features](#features) · [Benchmarks](#benchmarks) · [Getting Started](#getting-started) · [TLA+ Quickstart](#1-tla-model-checker-tla--cfg) · [`.tlz` Quickstart](#2-tlz-language--locked-contracts-lawstlz--modeltlz) · [Reference](#reference)
+[Features](#features) · [Benchmarks](#benchmarks) · [Getting Started](#getting-started) · [TLA+ Guide](docs/getting-started-tla.md) · [`.tlz` Guide](docs/getting-started-tlz.md) · [Agent Skills](skills/) · [Reference](#reference)
 
 </div>
 
@@ -55,126 +55,55 @@ Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux `x86_64`) + **NVIDIA RTX 4070 S
 
 ## Getting Started
 
-### Install
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nevindra/tlz/main/install.sh | sh
 ```
 
-Installs a single binary to `~/.local/bin` (Linux & macOS, `x86_64` & `arm64`; or build from source with [Zig 0.17.1](https://ziglang.org/download/): `zig build -Doptimize=ReleaseFast -Dstrip=true`). Zig is only needed for AOT-compiling large specs; small specs run standalone in interpreter mode.
+Installs a single binary to `~/.local/bin` (Linux & macOS, `x86_64` & `arm64`; or build from source with [Zig 0.17.1](https://ziglang.org/download/): `zig build -Doptimize=ReleaseFast -Dstrip=true`). Zig is optional — small specs run standalone in the interpreter; larger specs AOT-compile and cache in `$TLZ_CACHE`.
 
-**Connect coding agents (Claude Code / Codex / MCP clients):**
+### Guides
 
-```sh
-claude mcp add tlz -- tlz mcp     # exposes 11 read/check/audit/mbt tools over stdio
-tlz guide                         # prints version-locked syntax & loop docs in 1 call
-```
+| Track | Guide | Best for |
+|---|---|---|
+| **TLA+ Model Checker** (`.tla` + `.cfg`) | [docs/getting-started-tla.md](docs/getting-started-tla.md) | Drop-in TLC workflow, `-const` sweeps, `-reduce`, `--why-not`, `-trace-diff`, `tlz sim`, `tlz conform` |
+| **`.tlz` & Locked Contracts** (`LAWS.tlz` + `model.tlz`) | [docs/getting-started-tlz.md](docs/getting-started-tlz.md) | Human-locked `LAWS.tlz`, `--verdict`, `--mutate`, `tlz viz`/`studio`, Active MBT (`tlz mbt`), `--emit-tla` |
+| **Coding Agents & MCP** | [AGENTS.md](AGENTS.md) | Schema-2 `-json`, exit codes, non-negotiable agent rules, and 11-tool `tlz mcp` server |
 
----
+### Quick Taste
 
-### 1. TLA+ Model Checker (`.tla` + `.cfg`)
-
-Drop-in TLC workflow — write standard `Spec.tla` + `Spec.cfg`, then run the bounded agent loop:
-
-```sh
-# 1. Static check before searching (unprimed updates, missing vars, shadowed names)
-tlz lint -json Spec.tla
-
-# 2. Bounded model check (reads Spec.cfg; last stdout line is schema-2 JSON)
-tlz check -json -timeout 120 -maxmem 4G Spec.tla
-
-# 3. Override constants / flip guards without temp .cfg files
-tlz check -json -const N=4 -const Guard=FALSE Spec.tla
-
-# 4. Sound safety state-space reductions (orbit symmetry + dead-var + POR)
-tlz check -json -reduce -timeout 120 Spec.tla
-
-# 5. Debug a counterexample trace or disabled action
-tlz -trace-diff Spec.tla
-tlz eval -json --why-not Spec.tla 'Send("a")' -state 'x = 3 /\ q = <<>>'
-
-# 6. Check real-system JSONL logs against the spec (streaming, fail-fast)
-./run-tests --emit-jsonl | tlz conform -json -trace - Spec.tla
-```
-
-**Fast rules for scripts, CI & parallel runners:**
-- Always pass `-timeout SECS` and `-maxmem SIZE|PCT` when exploring (hits exit `98` `"status":"incomplete"`, never hangs).
-- Under `t.Parallel()` / `pytest -n`, pass `-interp -workers 1` for small specs to avoid `N × N` thread oversubscription.
-- In CI with Zig 0.17.1, cache `$(tlz cache path)` and pass `-compiled` to fail fast (exit `150`, surfacing the first Zig compiler error line and a hint to retry with `-interp` or inspect `--emit-zig`).
-
----
-
-### 2. `.tlz` Language & Locked Contracts (`LAWS.tlz` + `model.tlz`)
-
-`.tlz` separates **human-owned business invariants** (`LAWS.tlz`, locked with SHA-256) from the **AI/engineer-drafted state machine** (`model.tlz`), and exports 100% standard TLC `.tla` + `.cfg` with zero lock-in:
-
-```ruby
-# LAWS.tlz — human-reviewed contract (locked via `tlz lock LAWS.tlz`)
-laws EscrowLaws:
-  const InitCash = 10
-  observable:
-    buyer  : 0..InitCash
-    escrow : 0..InitCash
-    seller : 0..InitCash
-  law conservation:
-    buyer + escrow + seller == InitCash
-  witness paid_out:
-    seller > 0
-```
-
-```ruby
-# model.tlz — state machine implementing EscrowLaws
-spec Escrow follows EscrowLaws:
-  state:
-    buyer  : 0..InitCash = InitCash
-    escrow : 0..InitCash = 0
-    seller : 0..InitCash = 0
-
-  on fund:
-    when buyer >= 5
-    buyer  = buyer - 5
-    escrow = escrow + 5
-
-  on release:
-    when escrow >= 5
-    escrow = escrow - 5
-    seller = seller + 5
-
-  check default: InitCash = 10
-```
-
-**5-step Human + Agent workflow:**
+**TLA+ (`.tla` + `.cfg`):**
 
 ```sh
-# 1. Agent learns exact .tlz syntax & patterns in 1 call (zero hallucination)
-tlz guide --patterns
+tlz lint -json Spec.tla                                    # static lint before BFS
+tlz check -json -timeout 120 -maxmem 4G -reduce Spec.tla   # bounded check + sound reductions
+tlz check -trace-diff -const Guard=FALSE Spec.tla          # override constants without temp .cfg
+tlz eval -json --why-not Spec.tla 'Send("a")' -state '…'   # pinpoint failing guard conjuncts
+```
 
-# 2. Human reviews & locks LAWS.tlz (writes .tlz.lock; `tlz_lock` is intentionally omitted from MCP)
-tlz lock LAWS.tlz
+**`.tlz` with human-locked `LAWS.tlz`:**
 
-# 3. Strict CI verdict gate: lock + --strict-pack + witnesses + zero dead actions + interp==compiled cross-check
-tlz check -json -deadlock --verdict model.tlz
-
-# 4. Audit for vacuous laws via single-binary mutation testing (killed/survived score)
-tlz audit -json -deadlock --mutate model.tlz
-
-# 5. Drive a real service (Active MBT + causal shrinker), inspect visually, or export to TLC
+```sh
+tlz guide --patterns                                       # exact .tlz v0.1 syntax & blueprints
+tlz lock LAWS.tlz                                          # human locks contract (.tlz.lock)
+tlz check -json -deadlock --verdict model.tlz              # lock + strict-pack + witnesses + cross-check
+tlz audit -json -deadlock --mutate model.tlz               # single-binary mutation audit
 tlz mbt -json --cmd "./harness" --guided --shrink --require-lock model.tlz
-tlz explain model.tlz                  # deterministic summary + Mermaid graph + witness traces
-tlz viz -out report.html model.tlz     # single-file interactive HTML report
-tlz studio model.tlz                   # live click-to-step web studio on localhost:7420
-tlz --emit-tla -out dist/ model.tlz    # 100% TLC-compatible .tla + .cfg
+tlz --emit-tla -out dist/ model.tlz                        # export 100% TLC-compatible .tla + .cfg
 ```
 
-### Copy-Paste Agent Bootstrap Prompt
+### Coding Agent Skills & MCP
 
-Drop this into `CLAUDE.md` / `AGENTS.md` / your system prompt (full agent spec in [AGENTS.md](AGENTS.md)):
+Ready-to-use Agent Skills live under [`skills/`](skills/) (compatible with Claude Code, Codex, Cursor, Antigravity, and `npx skills add nevindra/tlz`):
 
-```markdown
-Use `tlz` for formal verification (run `tlz guide` or `tlz guide --tla` / `--mbt` / `--patterns` first):
-- Always bound checks with `-json -timeout 120 -maxmem 4G` and read the last stdout line (schema 2).
-- Never modify `LAWS.tlz` or `.tlz.lock`; verify `.tlz` models with `tlz check -json --verdict model.tlz` and `tlz audit -json --mutate model.tlz`.
-- On failure, inspect `trace`, debug disabled actions with `tlz eval -json --why-not`, and re-check until exit `0`.
+- **[`tlz-tla`](skills/tlz-tla/SKILL.md)** — TLA+ lint, bounded check, `--why-not` debugging, `-const` sweeps, `-reduce`, and `tlz conform`.
+- **[`tlz-spec`](skills/tlz-spec/SKILL.md)** — `.tlz` authoring, contract-lock discipline (never touch `LAWS.tlz`/`.tlz.lock`), `--verdict`, `--mutate`, and `--emit-tla`.
+- **[`tlz-mbt`](skills/tlz-mbt/SKILL.md)** — Gate 2 Active MBT (`--cmd`/`--http`, `--guided`, `--shrink`, `.tlz-repro` replay) and streaming conformance.
+
+Or connect the native 11-tool MCP server and embedded guides directly:
+
+```sh
+claude mcp add tlz -- tlz mcp     # 11 tools over stdio (`tlz_lock` intentionally omitted)
+tlz guide                         # version-locked syntax & loop reference (--tla | --mbt | --patterns)
 ```
 
 ## Reference
