@@ -316,7 +316,7 @@ printf 'CONSTANT Nodes = {n1, n2, n3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHEC
 jcheck "issue #74: BitSet/DomFn compiled matches interp" 'r["status"] == "ok" and r["distinct"] == 1728 and r["path"] == "compiled" and code == 0' "$T" -json -compiled -timeout 30 "$ASDIR/BitSimd.tla"
 jcheck "issue #74: BitSet/DomFn interp reference" 'r["status"] == "ok" and r["distinct"] == 1728 and r["path"] == "interp" and code == 0' "$T" -json -interp "$ASDIR/BitSimd.tla"
 "$T" --emit-zig "$ASDIR/bitsimdzig" "$ASDIR/BitSimd.tla" >/dev/null 2>&1
-if grep -q "\.intersects(" "$ASDIR/bitsimdzig/spec.zig" && grep -q "\.allCmp(" "$ASDIR/bitsimdzig/spec.zig" && grep -q "\.anyCmp(" "$ASDIR/bitsimdzig/spec.zig"; then ok "issue #74: emits branchless BitSet & SIMD DomFn ops"; else bad "issue #74: missing branchless/SIMD ops in spec.zig"; fi
+if grep -q "\.intersects(" "$ASDIR/bitsimdzig/spec.zig" && grep -Eq "\.allCmp(Val)?\(" "$ASDIR/bitsimdzig/spec.zig" && grep -Eq "\.anyCmp(Val)?\(" "$ASDIR/bitsimdzig/spec.zig"; then ok "issue #74: emits branchless BitSet & SIMD DomFn ops"; else bad "issue #74: missing branchless/SIMD ops in spec.zig"; fi
 
 # --- #51: tlz eval --why-not guard failure breakdown
 cat > "$ASDIR/WhyNot.tla" <<'EOF'

@@ -24,7 +24,7 @@ Finished in 0.21s   (peak RSS: 14.6 MB)
 ## Why tlz
 
 - **Instant on tiny specs, native speed on massive ones.** Small models finish in ~2 ms in the interpreter (no JVM startup). Larger models compile to typed, monomorphised Zig with a warm front-end cache (~2–6 ms startup overhead) and scale across every core.
-- **Unmatched memory efficiency (lowest RAM on 13/13 benchmarks).** Auto-packed `State` structs (`u8`/`i8` bounded ints, 1-byte `EnumStr`, `u8`/`u16` `BitSet`, inline `DomFn`, fixed-mask records) + share-nothing 256-shard 10-way SIMD SwissTable `Visited` + lazy parent replay keep peak RAM **1.2×–54× lower** than `warpspec` and **4.6×–93× lower** than `everystate`.
+- **Unmatched memory efficiency.** Auto-packed `State` structs (`u8`/`i8` bounded ints, 1-byte `EnumStr`, `u8`/`u16` `BitSet`, `WideBitSet`, `BoundedSeq`, inline `DomFn`, fixed-mask records) + share-nothing 256-shard 10-way SIMD SwissTable `Visited` + lazy parent replay keep peak RAM **1.3×–22.3× lower** than `warpspec` CPU (on 10/11 protocols), **2.2×–11.4× lower** than `spock`, **2.0×–60.4× lower** than `IronTLA`, and **5.4×–52.7× lower** than `everystate`.
 - **Compiler-grade optimizations & sound reductions.** Partitioned-owner lock-free parallel BFS, batched `@prefetch`, delta invariants (skip invariants unaffected by unchanged variables), branchless BitSet quantifiers/filters, SIMD `@Vector` function quantifiers, and unified `-reduce` (orbit symmetry, dead-variable canonicalization, and Sleep-Set/Ample-Set Partial Order Reduction).
 - **TLC-exact semantics & full liveness.** Matches TLC's generated/distinct/depth counts and exit codes. Compiles `[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` under `WF`/`SF` fairness, plus general temporal formulas (GPVW Büchi product) in the interpreter.
 - **Complete verification toolkit & `.tlz` surface language.** Optional typed, indentation-clean `.tlz` specs (with `LAWS.tlz` contract locking via `tlz lock` / `--require-lock`, strict CI `--verdict` gate, single-binary parameterized mutation auditing via `tlz audit --mutate`, deterministic `tlz explain`, `tlz guide [--patterns]`, `tlz fmt`, and lossless `--emit-tla` for TLC), plus active MBT (`tlz mbt`), static linting (`tlz lint`), `--why-not`, `-trace-diff`, Mermaid/ITF/DOT export, streaming conformance (`tlz conform -trace -`), and an 11-tool MCP server (`tlz mcp`).
@@ -120,29 +120,31 @@ spec TwoPhase:
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux) + **NVIDIA RTX 4070 SUPER** (for `warpspec --gpu`), 16 CPU threads, warm median of 3 runs (`wait4` wall-clock & process-tree peak `ru_maxrss`; GPU RAM is host RAM only, excluding VRAM). Every unreduced checker produces identical distinct state counts.
+Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux `x86_64`) + **NVIDIA RTX 4070 SUPER** (for `warpspec --gpu`), 16 CPU threads, warm median of 3 runs (`wait4` wall-clock & process-tree peak `ru_maxrss`; 45 s timeout; GPU RAM is host RAM only, excluding VRAM). Every passing unreduced checker produces identical distinct state counts across 11 public TLA+ / Spock protocols (`tlaplus/Examples`, `warpspec/specs`, `spock/specs`).
 
-| Benchmark (distinct states) | `tlz 0.6.0` (wall / RAM) | `tlz -reduce` | `warpspec 0.4.0` CPU JIT | `warpspec 0.4.0` GPU | `everystate 0.4.12` |
-|---|---:|---:|---:|---:|---:|
-| `TinyCounter` (625) | **2 ms / 14.6 MB** | — | 4 ms / 17.1 MB | 222 ms / 204.0 MB | 19 ms / 67.9 MB |
-| `SymBench8` (165, `8!` perms) | **4 ms / 14.6 MB** | — | 636 ms / 72.6 MB | 17.00 s / 1,129 MB | >30 s T/O |
-| `FixedCounters20` (194k) | **7 ms / 14.6 MB** | — | **7 ms** / 19.2 MB | 226 ms / 203.7 MB | 45 ms / 123.6 MB |
-| `LamportMutex` (724k) | 79 ms / **16.7 MB** | — | **58 ms** / 47.2 MB | 434 ms / 269.3 MB | 418 ms / 383.4 MB |
-| `PaxosCommit` (1.32M) | 241 ms / **40.4 MB** | *(CHOOSE)* | **86 ms** / 70.3 MB | 312 ms / 222.1 MB | 1.87 s / 923.7 MB |
-| `EWD998_N3` (1.52M) | **76 ms / 25.7 MB** | — | 79 ms / 68.2 MB | 300 ms / 213.4 MB | 510 ms / 290.4 MB |
-| `FixedCounters39` (2.56M) | **27 ms / 14.6 MB** | — | 130 ms / 111.1 MB | 411 ms / 217.9 MB | 213 ms / 282.2 MB |
-| `MCKVS_Small` (3.41M) | 347 ms / **46.2 MB** | **145 ms / 18.7 MB** | 208 ms / 117.6 MB | 226 ms / 208.1 MB | 6.20 s / 477.5 MB |
-| `SetHeavy14` (4.78M) | **97 ms / 41.0 MB** | **5 ms / 14.6 MB** | 136 ms / 52.4 MB | 222 ms / 205.7 MB | 1.98 s / 679.4 MB |
-| `LamportMutex_c8` (2.76M) | 303 ms / **48.9 MB** | — | **165 ms** / 122.2 MB | 440 ms / 275.1 MB | 1.49 s / 816.5 MB |
-| `SeqQueue7M` (7.50M) | **246 ms / 80.7 MB** | — | 276 ms / 211.8 MB | **234 ms** / 204.6 MB | 573 ms / 524.9 MB |
-| `SeqQueue15M` (15.1M) | 581 ms / **151.9 MB** | — | 562 ms / 405.4 MB | **245 ms** / 205.1 MB | 1.25 s / 851.0 MB |
-| `FixedCounters74` (31.6M) | **212 ms / 14.6 MB** | — | 1.06 s / 785.7 MB | 490 ms / 217.5 MB | 3.18 s / 1,361 MB |
+| Benchmark (distinct states) | `tlz` (wall / RAM) | `tlz -reduce` | `warpspec 0.4.0` CPU | `warpspec 0.4.0` GPU | `spock 0.18.0` CPU¹ | `IronTLA 1.0.1`² | `everystate 0.4.12` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `TwoPhase3` (288) | 2.5 ms / **12.7 MB** | — | 6.6 ms / 17.6 MB | 327 ms / 206 MB | 3.6 ms / **12.7 MB** | **1.6 ms** / **12.7 MB** | 22.8 ms / 84.0 MB |
+| `Bakery` (655k) | **23.8 ms / 26.0 MB** | — | 5.37 s / 580 MB | >45 s T/O | 143 ms / 238 MB | 3.22 s / 1,569 MB | 493 ms / 346 MB |
+| `LamportMutex` (724k) | **48.1 ms / 24.0 MB** | — | 58.4 ms / 47.4 MB | 438 ms / 270 MB | 124 ms / 118 MB | FAIL (`exit 11`)³ | 453 ms / 393 MB |
+| `TokenRing7` (824k, liveness) | **258 ms / 228 MB** | — | 773 ms / 301 MB | 2.39 s / 698 MB | 632 ms / 505 MB | 4.32 s / 457 MB | 880 ms / 2,562 MB |
+| `bosco` (1.07M) | **150 ms / 52.3 MB** | — | 228 ms / 85.3 MB | 1.29 s / 498 MB | 1.53 s / 234 MB | >45 s T/O | 42.9 s / 435 MB |
+| `PaxosCommit` (1.32M) | 200 ms / **42.5 MB** | — | **93.6 ms** / 70.6 MB | 372 ms / 226 MB | 324 ms / 168 MB | 3.04 s / 563 MB | 2.04 s / 998 MB |
+| `EWD998_N3` (1.52M) | **70.5 ms / 26.6 MB** | — | 94.0 ms / 68.5 MB | 342 ms / 214 MB | 405 ms / 223 MB | 838 ms / 383 MB | 555 ms / 293 MB |
+| `LamportMutex_c8` (2.76M) | **182 ms / 67.4 MB** | — | 203 ms / 122 MB | 517 ms / 276 MB | 420 ms / 401 MB | FAIL (`exit 11`)³ | 1.51 s / 877 MB |
+| `MCKVS_Small` (3.41M) | 220 ms / **46.7 MB** | **142 ms / 17.1 MB** | 253 ms / 117 MB | 309 ms / 208 MB | 903 ms / 445 MB | 4.49 s / 1,260 MB | 6.70 s / 486 MB |
+| `TCommit14` (4.80M) | 116 ms / 64.2 MB | **3.7 ms / 12.7 MB** | 156 ms / 31.5 MB | 296 ms / 215 MB | 970 ms / 731 MB | 8.57 s / 1,509 MB | 17.5 s / 3,383 MB |
+| `TwoPhase9` (10.34M) | 597 ms / 210 MB | **9.8 ms / 35.1 MB** | 705 ms / 411 MB | **286 ms** / 208 MB | 1.78 s / 1,381 MB | 8.14 s / 2,759 MB | 2.56 s / 1,133 MB |
+
+<sub>¹ `spock 0.18.0` run with `--exact --no-cache --workers 16` on official `.spock` specs for 1:1 unreduced BFS parity (Spock's prebuilt Linux release is musl-linked and CPU-only; CUDA requires a glibc build). ² `IronTLA 1.0.1` prebuilt `x86_64-linux` release (its Linux release omits `aot_runtime.o` and runs its LLVM IR bytecode interpreter). ³ `IronTLA 1.0.1` reports a false deadlock (`exit 11`) on `LamportMutex` / `LamportMutex_c8`.</sub>
 
 **Key takeaways:**
-- **Lowest RAM on all 13/13 benchmarks** — compact compiled `State` structs (`FixedCounters74`: **4 B**, `SetHeavy14`: **4 B**, `EWD998`: **15 B**, `MCKVS`: **15 B**, `PaxosCommit`: **48 B**) + 10-way SIMD `Visited` cut peak RAM by **1.2×–54×** vs `warpspec` CPU and **4.6×–93×** vs `everystate`.
-- **Fastest CPU engine on 8/13 benchmarks (9/13 with `-reduce`)**, beating `warpspec` CPU JIT on `TinyCounter` (**2.0×**), `SymBench8` (**159×**), `EWD998_N3` (**1.04×** at 2.7× less RAM), `FixedCounters39` (**4.8×**), `SetHeavy14` (**1.4×** / **27×** with `-reduce`), `SeqQueue7M` (**1.1×**), `FixedCounters74` (**5.0×**), `MCKVS_Small` with `-reduce` (**1.4×** at 6.3× less RAM), and tying `FixedCounters20` (`7 ms`).
-- **Beats `warpspec` GPU on 10/13 benchmarks (11/13 with `-reduce`)** without needing a discrete GPU (`MCKVS_Small` with `-reduce`: 145 ms vs 226 ms).
-- **2.2×–20.4× faster than `everystate 0.4.12`** across the board (and up to **43×–396×** with `-reduce`; `everystate` times out >30 s on `SymBench8`), and **1.95× faster** across 112 public `tlaplus/Examples` models (**41.9 s** vs 81.9 s; median RAM **19.6 MB** vs 52.0 MB; see [benchmarks/](benchmarks/everystate/RESULTS.md)).
+- **Fastest CPU checker across the arena (10/11 vs `warpspec 0.4.0` CPU, 11/11 vs `spock 0.18.0` & `everystate 0.4.12`):** unreduced `tlz` beats `warpspec 0.4.0` CPU on **10/11 protocols** (`Bakery` **225×**, `TokenRing7` **3.0×**, `TwoPhase3` **2.6×**, `bosco` **1.52×**, `TCommit14` **1.35×**, `EWD998_N3` **1.33×**, `LamportMutex` **1.21×**, `TwoPhase9` **1.18×**, `MCKVS_Small` **1.15×**, `LamportMutex_c8` **1.12×**; only `PaxosCommit` trails at 200 ms vs 94 ms).
+- **Beats `warpspec 0.4.0` GPU (RTX 4070 SUPER) on 10/11 protocols unreduced (11/11 with `-reduce`)** using only CPU (`Bakery` **>1,890×**, `TokenRing7` **9.3×**, `LamportMutex` **9.1×**, `bosco` **8.6×**, `EWD998_N3` **4.8×**, `LamportMutex_c8` **2.8×**, `TCommit14` **2.6×**, `PaxosCommit` **1.86×**, `MCKVS_Small` **1.41×**; on 10.3M-state `TwoPhase9`, `-reduce` finishes in **9.8 ms** vs GPU's 286 ms).
+- **11/11 sweep over `spock 0.18.0` CPU** (**1.4×–10.2× faster** unreduced, up to **262×** with `-reduce`): `bosco` **10.2×**, `TCommit14` **8.4×**, `Bakery` **6.0×**, `EWD998_N3` **5.7×**, `MCKVS_Small` **4.1×**, `TwoPhase9` **3.0×**, `LamportMutex` **2.6×**, `TokenRing7` **2.5×**, `LamportMutex_c8` **2.3×**, `PaxosCommit` **1.6×**.
+- **Lowest RAM on 10/11 CPU runs** — compact packed `State` structs (`u8`/`EnumStr`/`BitSet`/`WideBitSet`/`BoundedSeq`) + 10-way SIMD `Visited` cut peak RAM by **1.3×–22.3×** vs `warpspec` CPU, **2.2×–11.4×** vs `spock 0.18.0`, **2.0×–60.4×** vs `IronTLA 1.0.1`, and **5.4×–52.7×** vs `everystate 0.4.12`.
+- **11.9×–135× faster than `IronTLA 1.0.1`** on all 10 non-trivial models, and **3.4×–286× faster than `everystate 0.4.12`** across all 11.
+- **Public 122-model `tlaplus/Examples` corpus (1 worker, `-interp`):** `tlz` passes **118/122** models (`19.3 s` total) vs `IronTLA 1.0.1`'s **116/122** (`26.5 s`; across the 114 shared passing models, `tlz -interp` is **1.29× faster** at `18.7 s` vs `24.2 s`). See [benchmarks/everystate/RESULTS.md](benchmarks/everystate/RESULTS.md) for historical `everystate` corpus memory/speed comparisons.
 
 ## Developer & Agent Toolkit
 

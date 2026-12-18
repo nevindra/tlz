@@ -156,8 +156,9 @@ pub fn EnumStr(comptime dom_ptr: *const []const Str, comptime has_models: bool) 
 /// Inline fixed-capacity sequence for bounded `Seq[T, max: N]` / `Len(v) <= N`
 /// state variables so they stay on the flat zero-allocation fixed-state fast path.
 pub fn BoundedSeq(comptime Elem: type, comptime max_len: usize) type {
+    const LenT = if (max_len <= 255) u8 else u16;
     return struct {
-        len: u16 = 0,
+        len: LenT = 0,
         items: [max_len]Elem = @splat(zero(Elem)),
         pub const is_bounded_seq = true;
         pub const ElemT = Elem;
@@ -165,11 +166,11 @@ pub fn BoundedSeq(comptime Elem: type, comptime max_len: usize) type {
         pub inline fn slice(self: *const @This()) []const Elem {
             return self.items[0..self.len];
         }
-        pub inline fn fromSliceChecked(s: []const Elem) error{BitSetOverflow}!@This() {
+        pub inline fn fromSliceChecked(s: anytype) error{BitSetOverflow}!@This() {
             if (s.len > max_len) return error.BitSetOverflow;
             var out: @This() = .{};
             out.len = @intCast(s.len);
-            for (s, 0..) |e, i| out.items[i] = e;
+            for (s, 0..) |e, i| out.items[i] = try packVal(Elem, e);
             return out;
         }
     };
@@ -245,6 +246,52 @@ pub inline fn unpackVal(comptime Dst: type, v: anytype) Dst {
         return out;
     }
     @compileError("cannot unpack " ++ @typeName(Src) ++ " to " ++ @typeName(Dst));
+}
+
+/// Like `unpackVal`, but supports `BoundedSeq` fields nested inside `DomFn`/structs by
+/// copying their active elements into scratch arena `a`.
+pub inline fn unpackValAlloc(comptime Dst: type, a: std.mem.Allocator, v: anytype) std.mem.Allocator.Error!Dst {
+    const Src = @TypeOf(v);
+    if (comptime Src == Dst) return v;
+    if (comptime isBoundedSeq(Src) and @typeInfo(Dst) == .pointer) {
+        const ElemDst = @typeInfo(Dst).pointer.child;
+        const out = try a.alloc(ElemDst, v.len);
+        for (v.items[0..v.len], 0..) |e, i| out[i] = try unpackValAlloc(ElemDst, a, e);
+        return out;
+    }
+    if (comptime isDomFn(Dst) and isDomFn(Src)) {
+        var out: Dst = undefined;
+        inline for (0..Dst.dom_len) |i| out.vals[i] = try unpackValAlloc(Dst.ValT, a, v.vals[i]);
+        return out;
+    }
+    if (comptime @typeInfo(Dst) == .@"struct" and @typeInfo(Src) == .@"struct" and !isEnumStr(Src) and !isBitSet(Src) and !isWideBitSet(Src)) {
+        if (comptime @hasDecl(Src, "fixed_has_mask") and @hasField(Dst, "$has")) {
+            var out: Dst = zero(Dst);
+            out.@"$has" = @intCast(Src.fixed_has_mask);
+            const ss = @typeInfo(Src).@"struct";
+            inline for (ss.field_names) |f| {
+                @field(out, f) = try unpackValAlloc(@FieldType(Dst, f), a, @field(v, f));
+            }
+            return out;
+        }
+        const ds = @typeInfo(Dst).@"struct";
+        var out: Dst = undefined;
+        inline for (ds.field_names, ds.field_types) |f, FT| {
+            @field(out, f) = try unpackValAlloc(FT, a, @field(v, f));
+        }
+        return out;
+    }
+    return unpackVal(Dst, v);
+}
+
+/// Zero-copy slice borrow from a `*const BoundedSeq` when element types match, else
+/// unpacks the active prefix into scratch arena `a`.
+pub inline fn unpackBoundedSlice(comptime ElemDst: type, a: std.mem.Allocator, ptr: anytype) std.mem.Allocator.Error![]const ElemDst {
+    const BS = @typeInfo(@TypeOf(ptr)).pointer.child;
+    if (comptime BS.ElemT == ElemDst) return ptr.slice();
+    const out = try a.alloc(ElemDst, ptr.len);
+    for (ptr.items[0..ptr.len], 0..) |e, i| out[i] = unpackVal(ElemDst, e);
+    return out;
 }
 
 /// Fixed-size multi-word bitset (`[W]u64`, up to 256 elements) for small static
@@ -443,6 +490,73 @@ pub fn DomFn(comptime K: type, comptime dom_ptr: *const []const K, comptime N: u
                 .ge => self.vals[0] >= v,
             };
             return @reduce(.Or, self.cmpVec(op, v));
+        }
+        /// Direct SIMD comparison on packed `EnumStr` / narrowed integer `DomFn` without unpacking.
+        pub inline fn allCmpVal(self: @This(), comptime op: CmpOp, v: anytype) bool {
+            if (comptime @TypeOf(v) == V) return self.allCmp(op, v);
+            if (comptime N == 0) return true;
+            if (comptime isEnumStr(V) and @TypeOf(v) == Str) {
+                const idx = indexOf(Str, V.domain(), v) orelse return (op == .neq);
+                const raw: u8 = @intCast(idx);
+                if (comptime N == 1) return switch (op) {
+                    .eq => self.vals[0].idx == raw,
+                    .neq => self.vals[0].idx != raw,
+                    else => unreachable,
+                };
+                var raw_vals: [N]u8 = undefined;
+                inline for (0..N) |i| raw_vals[i] = self.vals[i].idx;
+                const vec: @Vector(N, u8) = raw_vals;
+                const spl: @Vector(N, u8) = @splat(raw);
+                return switch (op) {
+                    .eq => @reduce(.And, vec == spl),
+                    .neq => @reduce(.And, vec != spl),
+                    else => unreachable,
+                };
+            }
+            if (comptime @typeInfo(V) == .int and @typeInfo(@TypeOf(v)) == .int) {
+                if (std.math.cast(V, v)) |nv| return self.allCmp(op, nv);
+                const too_lo = v < @as(@TypeOf(v), std.math.minInt(V));
+                return switch (op) {
+                    .eq => false,
+                    .neq => true,
+                    .lt, .le => !too_lo,
+                    .gt, .ge => too_lo,
+                };
+            }
+            @compileError("unsupported allCmpVal types");
+        }
+        pub inline fn anyCmpVal(self: @This(), comptime op: CmpOp, v: anytype) bool {
+            if (comptime @TypeOf(v) == V) return self.anyCmp(op, v);
+            if (comptime N == 0) return false;
+            if (comptime isEnumStr(V) and @TypeOf(v) == Str) {
+                const idx = indexOf(Str, V.domain(), v) orelse return (op == .neq);
+                const raw: u8 = @intCast(idx);
+                if (comptime N == 1) return switch (op) {
+                    .eq => self.vals[0].idx == raw,
+                    .neq => self.vals[0].idx != raw,
+                    else => unreachable,
+                };
+                var raw_vals: [N]u8 = undefined;
+                inline for (0..N) |i| raw_vals[i] = self.vals[i].idx;
+                const vec: @Vector(N, u8) = raw_vals;
+                const spl: @Vector(N, u8) = @splat(raw);
+                return switch (op) {
+                    .eq => @reduce(.Or, vec == spl),
+                    .neq => @reduce(.Or, vec != spl),
+                    else => unreachable,
+                };
+            }
+            if (comptime @typeInfo(V) == .int and @typeInfo(@TypeOf(v)) == .int) {
+                if (std.math.cast(V, v)) |nv| return self.anyCmp(op, nv);
+                const too_lo = v < @as(@TypeOf(v), std.math.minInt(V));
+                return switch (op) {
+                    .eq => false,
+                    .neq => true,
+                    .lt, .le => !too_lo,
+                    .gt, .ge => too_lo,
+                };
+            }
+            @compileError("unsupported anyCmpVal types");
         }
     };
 }

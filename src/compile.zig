@@ -197,6 +197,7 @@ const Env = ?*Frame;
 const Path = struct {
     nx: []?[]const u8, // code of x' when assigned on this path
     same: []bool, // x' is the current x (UNCHANGED)
+    packed_nx: []bool, // nx[i] already holds compact var_pack_zt[i] storage
 };
 
 const Cont = struct {
@@ -583,7 +584,13 @@ pub const Compiler = struct {
 
     fn evalConstNode(c: *Compiler, n: *Node) ?Value {
         if (n.kval) |kp| return @as(*const Value, @ptrCast(@alignCast(kp))).*;
-        if (!E.closed(n, 0) or E.readsState(n) or E.hasPrime(n)) return null;
+        if (n.data == .ident and n.data.ident.ref == .op) {
+            const d = n.data.ident.ref.op;
+            if (d.params.len == 0 and d.fn_binds == null) {
+                if (d.cached) |ptr| return @as(*const Value, @ptrCast(@alignCast(ptr))).*;
+            }
+        }
+        if (!E.closed(n, 0) or E.readsState(n)) return null;
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         var ec = E.Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = true };
@@ -1492,6 +1499,8 @@ pub const Compiler = struct {
                     t = g.ty;
                 } else if (g.ty.* == .bitset and t.* == .set and allowsBitSet(expect)) {
                     t = g.ty;
+                } else if (g.ty.* == .set and g.ty.set.* == .bitset and t.* == .set and t.set.* == .set and expect != null and expect.?.* == .set and expect.?.set.* == .bitset) {
+                    t = g.ty;
                 } else if (c.join(0, t, g.ty)) |j| t = j else |_| {}
             } else |e| if (e == error.OutOfMemory) return e;
             if (!known(t)) return null;
@@ -1562,11 +1571,17 @@ pub const Compiler = struct {
         return c.zt(c.vty[i]);
     }
 
+    fn varPackHasBoundedSeq(c: *const Compiler, i: usize) bool {
+        const pzt = c.var_pack_zt[i] orelse return false;
+        return std.mem.indexOf(u8, pzt, "BoundedSeq(") != null;
+    }
+
     fn readVarExpr(c: *Compiler, src: []const u8, i: usize) Err![]const u8 {
         const vname = c.p.var_names[i];
         if (c.var_pack_zt[i] == null) return c.pr("{s}.@\"{s}\"", .{ src, vname });
         if (c.vty[i].* == .int) return c.pr("@as(i64, {s}.@\"{s}\")", .{ src, vname });
-        if (c.vty[i].* == .seq) return c.pr("{s}.@\"{s}\".slice()", .{ src, vname });
+        if (c.vty[i].* == .seq) return c.pr("(try rt.unpackBoundedSlice({s}, c.a, &{s}.@\"{s}\"))", .{ try c.zt(c.vty[i].seq), src, vname });
+        if (c.varPackHasBoundedSeq(i)) return c.pr("(try rt.unpackValAlloc({s}, c.a, {s}.@\"{s}\"))", .{ try c.zt(c.vty[i]), src, vname });
         return c.pr("rt.unpackVal({s}, {s}.@\"{s}\")", .{ try c.zt(c.vty[i]), src, vname });
     }
 
@@ -1585,6 +1600,12 @@ pub const Compiler = struct {
                 c.unassigned = true;
                 return c.fail(n.line, "variable '{s}' read before it is assigned", .{vname});
             };
+            if (pth.packed_nx[i]) {
+                if (c.varPackHasBoundedSeq(i)) {
+                    return .{ .code = try c.pr("(try rt.unpackValAlloc({s}, c.a, {s}))", .{ try c.zt(c.vty[i]), code }), .ty = c.vty[i] };
+                }
+                return .{ .code = try c.pr("rt.unpackVal({s}, {s})", .{ try c.zt(c.vty[i]), code }), .ty = c.vty[i] };
+            }
             return .{ .code = code, .ty = c.vty[i] };
         }
         if (c.init_mode) return c.fail(n.line, "variable '{s}' read in Init before it is assigned", .{vname});
@@ -1927,7 +1948,7 @@ pub const Compiler = struct {
         if (c.final and !known(x.ty)) return c.byName(arg, env);
         const nm = try c.fresh("a");
         try decls.print(c.a, "const {s} = {s}; rt.touch({s}); ", .{ nm, x.code, nm });
-        return .{ .val = .{ .code = nm, .ty = x.ty } };
+        return .{ .val = .{ .code = nm, .ty = x.ty, .sid = x.sid, .dom = x.dom, .dom_idx = x.dom_idx } };
     }
 
     fn byName(c: *Compiler, arg: *Node, env: Env) Err!Binding {
@@ -2345,6 +2366,16 @@ pub const Compiler = struct {
             else => return null,
         };
         const method = if (is_e) "anyCmp" else "allCmp";
+        if (c.final and !c.init_mode and !c.primed and c.cur_nx == null and f_node.?.data == .ident and f_node.?.data.ident.ref == .variable) {
+            const vi = f_node.?.data.ident.ref.variable;
+            if (c.var_pack_zt[vi] != null) {
+                const pmethod = if (is_e) "anyCmpVal" else "allCmpVal";
+                return .{
+                    .code = try c.pr("((s.@\"{s}\").{s}({s}, {s}))", .{ c.p.var_names[vi], pmethod, op_tag, val_ex.code }),
+                    .ty = t_bool,
+                };
+            }
+        }
         return .{
             .code = try c.pr("(({s}).{s}({s}, {s}))", .{ f_ex.code, method, op_tag, val_ex.code }),
             .ty = t_bool,
@@ -2925,6 +2956,9 @@ pub const Compiler = struct {
             },
             .apply => |x| {
                 if (x.args.len == 1) if (recTarget(x.f, env)) |rt_| return c.callRec(n, rt_.d, rt_.env, x.args[0], env, path);
+                if (c.final and !c.init_mode and !c.primed and c.cur_nx == null and x.args.len == 1) {
+                    if (try c.tryPackedStateApply(n, x.f, x.args[0], env, path)) |res| return res;
+                }
                 const f = try c.expr(x.f, env, path, null);
                 if (f.ty.* == .rec and x.args.len == 1) {
                     const kx = try c.expr(x.args[0], env, path, t_str);
@@ -3564,7 +3598,12 @@ pub const Compiler = struct {
                 };
             },
             .subset => {
-                const s = try c.expr(e, env, path, null);
+                const sexp: ?T = if (expect) |ex| (if (ex.* == .set and ex.set.* == .bitset) ex.set else null) else null;
+                var s = try c.expr(e, env, path, sexp);
+                if (sexp) |bs| if (s.ty.* == .set and !clash(s.ty.set, c.doms.items[bs.bitset].elem)) {
+                    if (!c.final) return .{ .code = "", .ty = try c.mk(.{ .set = bs }) };
+                    s = try c.coerce(e.line, s, bs);
+                };
                 if (s.ty.* == .any) {
                     if (!c.final) return .{ .code = "", .ty = t_any };
                     return .{ .code = try c.pr("(try rt.valPowerset(c, {d}, {s}))", .{ n.line, s.code }), .ty = t_any };
@@ -3624,12 +3663,110 @@ pub const Compiler = struct {
         return false;
     }
 
+    fn isEmptySeqLit(n: *const Node) bool {
+        if (n.data == .tuple and n.data.tuple.len == 0) return true;
+        if (n.kval) |kp| {
+            const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
+            return v == .seq and v.seq.len == 0;
+        }
+        return false;
+    }
+
+    fn tryPackedBoundedSeqPtr(c: *Compiler, n: *Node, env: Env, path: ?*const Path) Err!?struct { ptr_code: []const u8, elem_ty: T } {
+        if (!c.final or c.init_mode or c.primed or c.cur_nx != null) return null;
+        if (n.data == .ident and n.data.ident.ref == .variable) {
+            const vi = n.data.ident.ref.variable;
+            if (!c.varPackHasBoundedSeq(vi) or c.vty[vi].* != .seq) return null;
+            return .{ .ptr_code = try c.pr("&(s.@\"{s}\")", .{c.p.var_names[vi]}), .elem_ty = c.vty[vi].seq };
+        }
+        if (n.data != .apply or n.data.apply.args.len != 1) return null;
+        const f = n.data.apply.f;
+        const a1 = n.data.apply.args[0];
+        if (f.data == .ident and f.data.ident.ref == .variable) {
+            const vi = f.data.ident.ref.variable;
+            if (!c.varPackHasBoundedSeq(vi) or c.vty[vi].* != .dom_fn or c.vty[vi].dom_fn.v.* != .seq) return null;
+            const idx1 = try c.domIdxOptCode(c.vty[vi].dom_fn.dom, a1, env, path);
+            if (idx1.opt) return null;
+            return .{ .ptr_code = try c.pr("&(s.@\"{s}\".vals[{s}])", .{ c.p.var_names[vi], idx1.code }), .elem_ty = c.vty[vi].dom_fn.v.seq };
+        }
+        if (f.data == .apply and f.data.apply.args.len == 1 and f.data.apply.f.data == .ident and f.data.apply.f.data.ident.ref == .variable) {
+            const vi = f.data.apply.f.data.ident.ref.variable;
+            if (!c.varPackHasBoundedSeq(vi) or c.vty[vi].* != .dom_fn or c.vty[vi].dom_fn.v.* != .dom_fn or c.vty[vi].dom_fn.v.dom_fn.v.* != .seq) return null;
+            const idx1 = try c.domIdxOptCode(c.vty[vi].dom_fn.dom, f.data.apply.args[0], env, path);
+            if (idx1.opt) return null;
+            const idx2 = try c.domIdxOptCode(c.vty[vi].dom_fn.v.dom_fn.dom, a1, env, path);
+            if (idx2.opt) return null;
+            return .{ .ptr_code = try c.pr("&(s.@\"{s}\".vals[{s}].vals[{s}])", .{ c.p.var_names[vi], idx1.code, idx2.code }), .elem_ty = c.vty[vi].dom_fn.v.dom_fn.v.seq };
+        }
+        return null;
+    }
+
+    fn packedInCode(c: *Compiler, vi: u32, code: []const u8, ty: T, s0: *Node, env0: Env, path: ?*const Path) Err!?[]const u8 {
+        var s = s0;
+        var env = env0;
+        if (s.data == .ident and s.data.ident.ref == .op) {
+            const d = s.data.ident.ref.op;
+            if (d.params.len == 0 and d.fn_binds == null) switch (d.body.data) {
+                .func_set, .record_set, .product => {
+                    s = d.body;
+                    env = null;
+                },
+                .unop => |u| if (u.op == .subset) {
+                    s = d.body;
+                    env = null;
+                },
+                else => {},
+            };
+        }
+        if (ty.* == .dom_fn and s.data == .func_set) {
+            const df = ty.dom_fn;
+            const fs = s.data.func_set;
+            const d = c.doms.items[df.dom];
+            const e = try c.fresh("e");
+            const inner = (try c.packedInCode(vi, try c.pr("{s}.*", .{e}), df.v, fs.rng, env, path)) orelse return null;
+            const lbl = try c.fresh("b");
+            if (c.domMatchesNode(df.dom, fs.dom)) {
+                return try c.pr("({s}: {{ for (&({s}).vals) |*{s}| {{ if (!{s}) break :{s} false; }} break :{s} true; }})", .{
+                    lbl, code, e, inner, lbl, lbl,
+                });
+            }
+            const dom = try c.coerce(fs.dom.line, try c.expr(fs.dom, env, path, try c.mk(.{ .set = d.elem })), try c.mk(.{ .set = d.elem }));
+            return try c.pr("({s}: {{ if (!rt.eql([]const {s}, {s}, {s})) break :{s} false; for (&({s}).vals) |*{s}| {{ if (!{s}) break :{s} false; }} break :{s} true; }})", .{
+                lbl, try c.zt(d.elem), try c.domSlice(df.dom), dom.code, lbl, code, e, inner, lbl, lbl,
+            });
+        }
+        if (ty.* == .seq and c.varPackHasBoundedSeq(vi) and s.data == .app and s.data.app.ref == .builtin and s.data.app.ref.builtin == .seq_set and s.data.app.args.len == 1) {
+            const lbl = try c.fresh("b");
+            const q = try c.fresh("q");
+            const e = try c.fresh("e");
+            const m = try c.fresh("m");
+            const inner = try c.inCode(.{ .code = m, .ty = ty.seq }, s.data.app.args[0], env, path);
+            return try c.pr("({s}: {{ const {s} = &({s}); for ({s}.items[0..{s}.len]) |{s}| {{ const {s} = rt.unpackVal({s}, {s}); rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{
+                lbl, q, code, q, q, e, m, try c.zt(ty.seq), e, m, inner, lbl, lbl,
+            });
+        }
+        if (c.varPackHasBoundedSeq(vi) and (ty.* == .seq or ty.* == .dom_fn)) return null;
+        const lbl = try c.fresh("b");
+        const m = try c.fresh("m");
+        const inner = try c.inCode(.{ .code = m, .ty = ty }, s, env, path);
+        return try c.pr("({s}: {{ const {s} = rt.unpackVal({s}, {s}); rt.touch({s}); break :{s} {s}; }})", .{
+            lbl, m, try c.zt(ty), code, m, lbl, inner,
+        });
+    }
+
     fn binop(c: *Compiler, n: *Node, op: ast.Binop, l: *Node, r: *Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
         switch (op) {
             .implies => return .{ .code = try c.pr("(!{s} or {s})", .{ try c.boolEx(l, env, path), try c.boolEx(r, env, path) }), .ty = t_bool },
             .equiv => return .{ .code = try c.pr("({s} == {s})", .{ try c.boolEx(l, env, path), try c.boolEx(r, env, path) }), .ty = t_bool },
             .eq, .neq => {
                 const neg = if (op == .neq) "!" else "";
+                // Packed BoundedSeq = <<>> / # <<>> without slice allocation
+                if (c.final and (isEmptySeqLit(r) or isEmptySeqLit(l))) {
+                    const other = if (isEmptySeqLit(r)) l else r;
+                    if (try c.tryPackedBoundedSeqPtr(other, env, path)) |bp| {
+                        return .{ .code = try c.pr("{s}(({s}).len == 0)", .{ neg, bp.ptr_code }), .ty = t_bool };
+                    }
+                }
                 // S = {} as a length test (only when S is actually a set)
                 if (isEmptyLit(r) or isEmptyLit(l)) {
                     const x = try c.expr(if (isEmptyLit(r)) l else r, env, path, null);
@@ -3664,6 +3801,14 @@ pub const Compiler = struct {
                 return .{ .code = try c.pr("({s} {s} {s})", .{ try c.intEx(l, env, path), sym, try c.intEx(r, env, path) }), .ty = t_bool };
             },
             .in, .notin => {
+                if (c.final and !c.init_mode and !c.primed and c.cur_nx == null and l.data == .ident and l.data.ident.ref == .variable) {
+                    const vi = l.data.ident.ref.variable;
+                    if (c.var_pack_zt[vi] != null) {
+                        if (try c.packedInCode(vi, try c.pr("s.@\"{s}\"", .{c.p.var_names[vi]}), c.vty[vi], r, env, path)) |pcode| {
+                            return .{ .code = if (op == .in) pcode else try c.pr("(!{s})", .{pcode}), .ty = t_bool };
+                        }
+                    }
+                }
                 var x = try c.expr(l, env, path, null);
                 if (c.final and r.data == .set_enum and r.data.set_enum.len > 0) {
                     const st = try c.expr(r, env, path, try c.mk(.{ .set = x.ty }));
@@ -3983,11 +4128,17 @@ pub const Compiler = struct {
                     .func => {},
                     .dom_fn => |df| {
                         const d = c.doms.items[df.dom];
-                        const dom = try c.expr(fs.dom, env, path, try c.mk(.{ .set = d.elem }));
+                        const dom_ok = c.domMatchesNode(df.dom, fs.dom);
+                        const dom = if (!dom_ok) try c.expr(fs.dom, env, path, try c.mk(.{ .set = d.elem })) else Ex{ .code = "", .ty = try c.mk(.{ .set = d.elem }) };
                         const e = try c.fresh("e");
                         const inner = try c.inCode(.{ .code = e, .ty = df.v }, fs.rng, env, path);
                         const lbl = try c.fresh("b");
                         if (!c.final) return "";
+                        if (dom_ok) {
+                            return c.pr("({s}: {{ for (({s}).vals) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{
+                                lbl, x.code, e, e, inner, lbl, lbl,
+                            });
+                        }
                         const dom2 = try c.coerce(fs.dom.line, dom, try c.mk(.{ .set = d.elem }));
                         return c.pr("({s}: {{ if (!rt.eql([]const {s}, {s}, {s})) break :{s} false; for (({s}).vals) |{s}| {{ rt.touch({s}); if (!{s}) break :{s} false; }} break :{s} true; }})", .{
                             lbl, try c.zt(d.elem), try c.domSlice(df.dom), dom2.code, lbl, x.code, e, e, inner, lbl, lbl,
@@ -4221,6 +4372,20 @@ pub const Compiler = struct {
     fn builtin(c: *Compiler, n: *Node, b: ast.Builtin, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!Ex {
         switch (b) {
             .cardinality => {
+                if (c.final and args[0].data == .set_filter) {
+                    const sf = args[0].data.set_filter;
+                    if (try c.tryBranchlessFilter(sf.set, sf.pred, env, path, null)) |fast| {
+                        return .{ .code = try c.pr("({s}).card()", .{fast.code}), .ty = t_int };
+                    }
+                    var b_arr = [_]ast.Bind{.{ .names = &.{sf.name}, .set = sf.set }};
+                    const o = try c.openBinds(&b_arr, env, path);
+                    const pred = try c.boolEx(sf.pred, o.env, path);
+                    const lbl = try c.fresh("b");
+                    const cnt = try c.fresh("cnt");
+                    return .{ .code = try c.pr("({s}: {{ var {s}: i64 = 0; {s}if ({s}) {s} += 1; {s}break :{s} {s}; }})", .{
+                        lbl, cnt, o.open, pred, cnt, o.close, lbl, cnt,
+                    }), .ty = t_int };
+                }
                 const s = try c.expr(args[0], env, path, null);
                 if (s.ty.* == .bitset) return .{ .code = if (c.final) try c.pr("({s}).card()", .{s.code}) else "", .ty = t_int };
                 if (s.ty.* == .any) return .{ .code = if (c.final) try c.pr("(try rt.valCard(c, {d}, {s}))", .{ n.line, s.code }) else "", .ty = t_int };
@@ -4228,6 +4393,9 @@ pub const Compiler = struct {
                 return .{ .code = try c.pr("@as(i64, @intCast({s}.len))", .{s.code}), .ty = t_int };
             },
             .len => {
+                if (try c.tryPackedBoundedSeqPtr(args[0], env, path)) |bp| {
+                    return .{ .code = try c.pr("@as(i64, @intCast(({s}).len))", .{bp.ptr_code}), .ty = t_int };
+                }
                 var s = try c.expr(args[0], env, path, null);
                 if (s.ty.* == .any) return .{ .code = if (c.final) try c.pr("(try rt.valLen(c, {d}, {s}))", .{ n.line, s.code }) else "", .ty = t_int };
                 if (s.ty.* == .tuple) return .{ .code = try c.pr("@as(i64, {d})", .{s.ty.tuple.len}), .ty = t_int };
@@ -4303,6 +4471,15 @@ pub const Compiler = struct {
                 return .{ .code = try c.pr("(try rt.append({s}, c.a, @as([]const {s}, {s}), {s}))", .{ en, en, sqc.code, xc.code }), .ty = st };
             },
             .head, .tail => {
+                if (b == .head) {
+                    if (try c.tryPackedBoundedSeqPtr(args[0], env, path)) |bp| {
+                        const lbl = try c.fresh("b");
+                        const qn = try c.fresh("q");
+                        return .{ .code = try c.pr("({s}: {{ const {s} = {s}; if ({s}.len == 0) return c.fail({d}, \"Head of <<>>\"); break :{s} rt.unpackVal({s}, {s}.items[0]); }})", .{
+                            lbl, qn, bp.ptr_code, qn, n.line, lbl, try c.zt(bp.elem_ty), qn,
+                        }), .ty = bp.elem_ty };
+                    }
+                }
                 const sq = try c.seqArg(n, args[0], env, path, if (b == .tail) expect else null);
                 const et = c.elemOf(sq.ty);
                 const lbl = try c.fresh("b");
@@ -4342,7 +4519,231 @@ pub const Compiler = struct {
     // ------------------------------------------------------------ actions
 
     fn copyPath(c: *Compiler, p: *const Path) Err!Path {
-        return .{ .nx = try c.a.dupe(?[]const u8, p.nx), .same = try c.a.dupe(bool, p.same) };
+        return .{
+            .nx = try c.a.dupe(?[]const u8, p.nx),
+            .same = try c.a.dupe(bool, p.same),
+            .packed_nx = try c.a.dupe(bool, p.packed_nx),
+        };
+    }
+
+    fn domIdxCode(c: *Compiler, line: u32, dom_id: u32, arg: *Node, env: Env, path: ?*const Path) Err!struct { code: []const u8, known: bool } {
+        const d = c.doms.items[dom_id];
+        var k = try c.expr(arg, env, path, d.elem);
+        k = try c.coerce(arg.line, k, d.elem);
+        if (k.dom == dom_id) if (k.dom_idx) |di| {
+            return .{ .code = di, .known = true };
+        };
+        if (c.constValOf(arg)) |cv| if (c.domIdxOfVal(dom_id, cv)) |ci| {
+            return .{ .code = try c.pr("{d}", .{ci}), .known = true };
+        };
+        if (d.elem == t_int) {
+            return .{ .code = try c.pr("(rt.indexOf(i64, {s}, {s}) orelse return c.fail({d}, rt.domainMsg({s})))", .{
+                try c.domSlice(dom_id), k.code, line, try c.domSlice(dom_id),
+            }), .known = false };
+        }
+        return .{ .code = try c.pr("(rt.indexOf({s}, {s}, {s}) orelse return c.fail({d}, \"argument outside the function's domain\"))", .{
+            try c.zt(d.elem), try c.domSlice(dom_id), k.code, line,
+        }), .known = false };
+    }
+
+    fn unpackLeafExpr(c: *Compiler, vi: usize, leaf_ty: T, ptr_expr: []const u8, val_expr: []const u8) Err![]const u8 {
+        if (leaf_ty.* == .seq) {
+            return c.pr("(try rt.unpackBoundedSlice({s}, c.a, &({s})))", .{ try c.zt(leaf_ty.seq), ptr_expr });
+        }
+        if (c.varPackHasBoundedSeq(vi)) {
+            return c.pr("(try rt.unpackValAlloc({s}, c.a, {s}))", .{ try c.zt(leaf_ty), val_expr });
+        }
+        return c.pr("rt.unpackVal({s}, {s})", .{ try c.zt(leaf_ty), val_expr });
+    }
+
+    /// Direct indexed read of a 1D or 2D packed `DomFn` state variable (`s.v[k]` or `s.v[k1][k2]`)
+    /// without unpacking the entire array.
+    fn tryPackedStateApply(c: *Compiler, n: *const Node, f_node: *Node, arg: *Node, env: Env, path: ?*const Path) Err!?Ex {
+        // 1D: s.v[k]
+        if (f_node.data == .ident and f_node.data.ident.ref == .variable) {
+            const vi = f_node.data.ident.ref.variable;
+            if (c.var_pack_zt[vi] == null or c.vty[vi].* != .dom_fn) return null;
+            const ft = c.vty[vi].dom_fn;
+            const idx = try c.domIdxCode(n.line, ft.dom, arg, env, path);
+            const vname = c.p.var_names[vi];
+            if (idx.known) {
+                const elem_ref = try c.pr("s.@\"{s}\".vals[{s}]", .{ vname, idx.code });
+                return .{ .code = try c.unpackLeafExpr(vi, ft.v, elem_ref, elem_ref), .ty = ft.v };
+            }
+            const lbl = try c.fresh("b");
+            const iv = try c.fresh("i");
+            const elem_ref = try c.pr("s.@\"{s}\".vals[{s}]", .{ vname, iv });
+            const unp = try c.unpackLeafExpr(vi, ft.v, elem_ref, elem_ref);
+            return .{ .code = try c.pr("({s}: {{ const {s}: usize = {s}; break :{s} {s}; }})", .{ lbl, iv, idx.code, lbl, unp }), .ty = ft.v };
+        }
+        // 2D: s.v[k1][k2]
+        if (f_node.data == .apply and f_node.data.apply.args.len == 1 and
+            f_node.data.apply.f.data == .ident and f_node.data.apply.f.data.ident.ref == .variable)
+        {
+            const vi = f_node.data.apply.f.data.ident.ref.variable;
+            if (c.var_pack_zt[vi] == null or c.vty[vi].* != .dom_fn or c.vty[vi].dom_fn.v.* != .dom_fn) return null;
+            const ft1 = c.vty[vi].dom_fn;
+            const ft2 = ft1.v.dom_fn;
+            const idx1 = try c.domIdxCode(f_node.line, ft1.dom, f_node.data.apply.args[0], env, path);
+            const idx2 = try c.domIdxCode(n.line, ft2.dom, arg, env, path);
+            const vname = c.p.var_names[vi];
+            if (idx1.known and idx2.known) {
+                const elem_ref = try c.pr("s.@\"{s}\".vals[{s}].vals[{s}]", .{ vname, idx1.code, idx2.code });
+                return .{ .code = try c.unpackLeafExpr(vi, ft2.v, elem_ref, elem_ref), .ty = ft2.v };
+            }
+            const lbl = try c.fresh("b");
+            const iv1 = try c.fresh("i");
+            const iv2 = try c.fresh("i");
+            const elem_ref = try c.pr("s.@\"{s}\".vals[{s}].vals[{s}]", .{ vname, iv1, iv2 });
+            const unp = try c.unpackLeafExpr(vi, ft2.v, elem_ref, elem_ref);
+            return .{ .code = try c.pr("({s}: {{ const {s}: usize = {s}; const {s}: usize = {s}; break :{s} {s}; }})", .{
+                lbl, iv1, idx1.code, iv2, idx2.code, lbl, unp,
+            }), .ty = ft2.v };
+        }
+        return null;
+    }
+
+    fn domIdxOptCode(c: *Compiler, dom_id: u32, arg: *Node, env: Env, path: ?*const Path) Err!struct { code: []const u8, opt: bool } {
+        const d = c.doms.items[dom_id];
+        var k = try c.expr(arg, env, path, d.elem);
+        k = try c.coerce(arg.line, k, d.elem);
+        if (k.dom == dom_id) if (k.dom_idx) |di| {
+            return .{ .code = di, .opt = false };
+        };
+        if (c.constValOf(arg)) |cv| if (c.domIdxOfVal(dom_id, cv)) |ci| {
+            return .{ .code = try c.pr("{d}", .{ci}), .opt = false };
+        };
+        return .{ .code = try c.pr("rt.indexOf({s}, {s}, {s})", .{ try c.zt(d.elem), try c.domSlice(dom_id), k.code }), .opt = true };
+    }
+
+    /// Direct in-place packed `EXCEPT` for `v' = [v EXCEPT ![k] = ..., ![k1][k2] = ..., ![k1][k2].f = ...]`
+    /// on packed `DomFn` variables — avoids unpacking and re-packing the entire array.
+    fn tryPackedExceptAssign(c: *Compiler, vi: usize, exc: *const Node, env: Env, path: *const Path) Err!?[]const u8 {
+        if (!c.final or c.init_mode or c.cur_nx != null) return null;
+        if (c.var_pack_zt[vi] == null or c.vty[vi].* != .dom_fn) return null;
+        if (exc.data != .except) return null;
+        const ex = exc.data.except;
+        if (ex.f.data != .ident or ex.f.data.ident.ref != .variable or ex.f.data.ident.ref.variable != vi) return null;
+        const ft1 = c.vty[vi].dom_fn;
+        // Validate every update clause fits our supported 1D / 2D / +non-variant-field patterns
+        for (ex.updates) |u| {
+            if (u.path.len == 0 or u.path.len > 3) return null;
+            if (u.path[0] != .index or u.path[0].index.len != 1) return null;
+            if (u.path.len == 1) {
+                continue;
+            } else if (u.path.len == 2) {
+                if (u.path[1] == .index) {
+                    if (u.path[1].index.len != 1 or ft1.v.* != .dom_fn) return null;
+                } else {
+                    if (ft1.v.* != .rec or isVariant(ft1.v.rec)) return null;
+                    const fid = u.path[1].field.id;
+                    const has = for (ft1.v.rec) |rf| {
+                        if (rf.id == fid) break true;
+                    } else false;
+                    if (!has) return null;
+                }
+            } else {
+                // len == 3: ![k1][k2].fld
+                if (u.path[1] != .index or u.path[1].index.len != 1 or ft1.v.* != .dom_fn) return null;
+                const ft2 = ft1.v.dom_fn;
+                if (u.path[2] != .field or ft2.v.* != .rec or isVariant(ft2.v.rec)) return null;
+                const fid = u.path[2].field.id;
+                const has = for (ft2.v.rec) |rf| {
+                    if (rf.id == fid) break true;
+                } else false;
+                if (!has) return null;
+            }
+        }
+
+        const lbl = try c.fresh("b");
+        const pf = try c.fresh("pf");
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(c.a, "({s}: {{ var {s} = s.@\"{s}\"; ", .{ lbl, pf, c.p.var_names[vi] });
+        for (ex.updates) |u| {
+            const cl = try c.fresh("c");
+            const idx1 = try c.domIdxOptCode(ft1.dom, u.path[0].index[0], env, path);
+            const has_idx2 = (u.path.len == 2 and u.path[1] == .index) or u.path.len == 3;
+            const idx2_opt = if (has_idx2) try c.domIdxOptCode(ft1.v.dom_fn.dom, u.path[1].index[0], env, path) else null;
+            const need_lbl = idx1.opt or (if (idx2_opt) |x2| x2.opt else false);
+            const iv1 = try c.fresh("i");
+            if (need_lbl) {
+                try out.print(c.a, "{s}: {{ ", .{cl});
+            } else {
+                try out.appendSlice(c.a, "{ ");
+            }
+            if (idx1.opt) {
+                try out.print(c.a, "const {s}: usize = {s} orelse break :{s}; ", .{ iv1, idx1.code, cl });
+            } else {
+                try out.print(c.a, "const {s}: usize = {s}; ", .{ iv1, idx1.code });
+            }
+            var target_expr: []const u8 = undefined;
+            var leaf_ty: T = undefined;
+            if (u.path.len == 1) {
+                target_expr = try c.pr("{s}.vals[{s}]", .{ pf, iv1 });
+                leaf_ty = ft1.v;
+            } else if (u.path.len == 2 and u.path[1] == .index) {
+                const ft2 = ft1.v.dom_fn;
+                const idx2 = idx2_opt.?;
+                const iv2 = try c.fresh("i");
+                if (idx2.opt) {
+                    try out.print(c.a, "const {s}: usize = {s} orelse break :{s}; ", .{ iv2, idx2.code, cl });
+                } else {
+                    try out.print(c.a, "const {s}: usize = {s}; ", .{ iv2, idx2.code });
+                }
+                target_expr = try c.pr("{s}.vals[{s}].vals[{s}]", .{ pf, iv1, iv2 });
+                leaf_ty = ft2.v;
+            } else if (u.path.len == 2 and u.path[1] == .field) {
+                const fid = u.path[1].field.id;
+                const fty = for (ft1.v.rec) |rf| {
+                    if (rf.id == fid) break rf.ty;
+                } else unreachable;
+                target_expr = try c.pr("{s}.vals[{s}].@\"{s}\"", .{ pf, iv1, c.name(fid) });
+                leaf_ty = fty;
+            } else {
+                const ft2 = ft1.v.dom_fn;
+                const idx2 = idx2_opt.?;
+                const iv2 = try c.fresh("i");
+                if (idx2.opt) {
+                    try out.print(c.a, "const {s}: usize = {s} orelse break :{s}; ", .{ iv2, idx2.code, cl });
+                } else {
+                    try out.print(c.a, "const {s}: usize = {s}; ", .{ iv2, idx2.code });
+                }
+                const fid = u.path[2].field.id;
+                const fty = for (ft2.v.rec) |rf| {
+                    if (rf.id == fid) break rf.ty;
+                } else unreachable;
+                target_expr = try c.pr("{s}.vals[{s}].vals[{s}].@\"{s}\"", .{ pf, iv1, iv2, c.name(fid) });
+                leaf_ty = fty;
+            }
+            const old_at = c.at;
+            c.at = .{ .code = try c.unpackLeafExpr(vi, leaf_ty, target_expr, target_expr), .ty = leaf_ty };
+            defer c.at = old_at;
+            // In-place Tail(@) and Append(@, elem) on packed BoundedSeq slots (zero heap allocation)
+            if (leaf_ty.* == .seq and c.varPackHasBoundedSeq(vi) and u.val.data == .app and u.val.data.app.ref == .builtin) {
+                const bi = u.val.data.app.ref.builtin;
+                if (bi == .tail and u.val.data.app.args.len == 1 and u.val.data.app.args[0].data == .at) {
+                    const q = try c.fresh("q");
+                    try out.print(c.a, "const {s} = &({s}); if ({s}.len == 0) return c.fail({d}, \"Tail of <<>>\"); {s}.len -= 1; for (0..{s}.len) |_ti| {s}.items[_ti] = {s}.items[_ti + 1]; }} ", .{
+                        q, target_expr, q, u.val.line, q, q, q, q,
+                    });
+                    continue;
+                }
+                if (bi == .append and u.val.data.app.args.len == 2 and u.val.data.app.args[0].data == .at) {
+                    const q = try c.fresh("q");
+                    var ev = try c.expr(u.val.data.app.args[1], env, path, leaf_ty.seq);
+                    ev = try c.coerce(u.val.data.app.args[1].line, ev, leaf_ty.seq);
+                    try out.print(c.a, "const {s} = &({s}); if ({s}.len >= {s}.items.len) return error.BitSetOverflow; {s}.items[{s}.len] = try rt.packVal(@TypeOf({s}.items[0]), {s}); {s}.len += 1; }} ", .{
+                        q, target_expr, q, q, q, q, q, ev.code, q,
+                    });
+                    continue;
+                }
+            }
+            var nv = try c.expr(u.val, env, path, leaf_ty);
+            nv = try c.coerce(u.val.line, nv, leaf_ty);
+            try out.print(c.a, "{s} = try rt.packVal(@TypeOf({s}), {s}); }} ", .{ target_expr, target_expr, nv.code });
+        }
+        try out.print(c.a, "break :{s} {s}; }})", .{ lbl, pf });
+        return out.items;
     }
 
     fn assignedCount(path: *const Path) usize {
@@ -4420,8 +4821,8 @@ pub const Compiler = struct {
                 return c.pr("if (c.on) return c.fail(0, \"successor state does not assign variable '{s}'\"); ", .{c.p.var_names[i]});
             if (path.same[i]) {
                 try s.print(c.a, ".@\"{s}\" = s.@\"{s}\", ", .{ c.p.var_names[i], c.p.var_names[i] });
-            } else if (c.var_pack_zt[i]) |pzt| {
-                try s.print(c.a, ".@\"{s}\" = (try rt.packVal({s}, {s})), ", .{ c.p.var_names[i], pzt, code });
+            } else if (!path.packed_nx[i] and c.var_pack_zt[i] != null) {
+                try s.print(c.a, ".@\"{s}\" = (try rt.packVal({s}, {s})), ", .{ c.p.var_names[i], c.var_pack_zt[i].?, code });
             } else {
                 try s.print(c.a, ".@\"{s}\" = {s}, ", .{ c.p.var_names[i], code });
             }
@@ -4475,6 +4876,134 @@ pub const Compiler = struct {
         return c.pr("if ({s}) {{ {s}}} ", .{ cond, body });
     }
 
+    fn flattenConj(a: std.mem.Allocator, n: *Node, out: *std.ArrayList(*Node)) Err!void {
+        if (n.data == .conj) {
+            for (n.data.conj) |ch| try flattenConj(a, ch, out);
+        } else {
+            try out.append(a, n);
+        }
+    }
+
+    /// Lowers `\E r \in SUBSET S : ... /\ r \subseteq U /\ L \subseteq r /\ ...`
+    /// over a 1-word (<= 64-element) BitSet/WideBitSet domain `S` into a branchless
+    /// bitmask submask iteration `sub = (sub - 1) & (hi & ~lo)` instead of scanning
+    /// all 2^|S| heap-allocated subsets.
+    fn tryExistsSubmask(c: *Compiler, x: ast.Quant, env: Env, rest: ?*const Cont, path: *Path) Err!?[]const u8 {
+        if (x.binds.len != 1 or x.binds[0].names.len != 1) return null;
+        const set_n = unwrapHint(x.binds[0].set, 0);
+        if (set_n.data != .unop or set_n.data.unop.op != .subset) return null;
+        const sup_n = set_n.data.unop.e;
+        const dom_id: u32 = blk: {
+            for (c.doms.items, 0..) |dm, i| {
+                if (dm.vals.len == 0 or dm.vals.len > 64) continue;
+                if (dm.wide and dm.words() != 1) continue;
+                if (c.domMatchesNode(@intCast(i), sup_n)) break :blk @intCast(i);
+            }
+            return null;
+        };
+        const dm = c.doms.items[dom_id];
+        const bt = try c.mk(.{ .bitset = dom_id });
+        const bs_t = try c.zt(bt);
+
+        var cs: std.ArrayList(*Node) = .empty;
+        try flattenConj(c.a, x.body, &cs);
+        if (cs.items.len == 0) return null;
+
+        var dummy = Frame{ .b = .{ .val = .{ .code = "undefined", .ty = bt } }, .next = env };
+        var hi_parts: std.ArrayList([]const u8) = .empty;
+        var lo_parts: std.ArrayList([]const u8) = .empty;
+        var rem: std.ArrayList(*Node) = .empty;
+
+        for (cs.items) |ch| {
+            if (ch.data == .binop and ch.data.binop.op == .subseteq) {
+                const b = ch.data.binop;
+                if (isLocalZero(b.l) and E.closedIn(b.r, 0, 1)) {
+                    const u_ex = c.expr(b.r, &dummy, path, bt) catch |e| {
+                        if (e == error.CompileFailed) {
+                            c.err_msg = "";
+                            c.unassigned = false;
+                            return null;
+                        }
+                        return e;
+                    };
+                    if (u_ex.ty.* == .bitset and u_ex.ty.bitset == dom_id) {
+                        const bits_code = if (dm.wide)
+                            try c.pr("({s}).words[0]", .{u_ex.code})
+                        else
+                            try c.pr("@as(u64, ({s}).bits)", .{u_ex.code});
+                        try hi_parts.append(c.a, bits_code);
+                        continue;
+                    } else if (u_ex.ty.* == .set and !clash(u_ex.ty.set, dm.elem)) {
+                        const bits_code = if (dm.wide)
+                            try c.pr("({s}.fromSlice({s})).words[0]", .{ bs_t, u_ex.code })
+                        else
+                            try c.pr("@as(u64, ({s}.fromSlice({s})).bits)", .{ bs_t, u_ex.code });
+                        try hi_parts.append(c.a, bits_code);
+                        continue;
+                    }
+                } else if (isLocalZero(b.r) and E.closedIn(b.l, 0, 1)) {
+                    const l_ex = c.expr(b.l, &dummy, path, bt) catch |e| {
+                        if (e == error.CompileFailed) {
+                            c.err_msg = "";
+                            c.unassigned = false;
+                            return null;
+                        }
+                        return e;
+                    };
+                    if (l_ex.ty.* == .bitset and l_ex.ty.bitset == dom_id) {
+                        const bits_code = if (dm.wide)
+                            try c.pr("({s}).words[0]", .{l_ex.code})
+                        else
+                            try c.pr("@as(u64, ({s}).bits)", .{l_ex.code});
+                        try lo_parts.append(c.a, bits_code);
+                        continue;
+                    }
+                }
+            }
+            try rem.append(c.a, ch);
+        }
+        if (hi_parts.items.len == 0 and lo_parts.items.len == 0) return null;
+
+        const full_mask: u64 = if (dm.vals.len == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(dm.vals.len)) - 1;
+        const hi_v = try c.fresh("hi");
+        const lo_v = try c.fresh("lo");
+        const diff_v = try c.fresh("df");
+        const sub_v = try c.fresh("sb");
+        const r_v = try c.fresh("r");
+
+        var head: std.ArrayList(u8) = .empty;
+        try head.print(c.a, "{{ var {s}: u64 = {d}; ", .{ hi_v, full_mask });
+        for (hi_parts.items) |hp| try head.print(c.a, "{s} &= {s}; ", .{ hi_v, hp });
+        try head.print(c.a, "var {s}: u64 = 0; ", .{lo_v});
+        for (lo_parts.items) |lp| try head.print(c.a, "{s} |= {s}; ", .{ lo_v, lp });
+        const ctor = if (dm.wide)
+            try c.pr("{s}{{ .words = .{{ {s} | {s} }} }}", .{ bs_t, lo_v, sub_v })
+        else
+            try c.pr("{s}{{ .bits = @intCast({s} | {s}) }}", .{ bs_t, lo_v, sub_v });
+        try head.print(c.a, "if (({s} & ~{s}) == 0) {{ const {s}: u64 = {s} & ~{s}; var {s}: u64 = {s}; while (true) {{ const {s}: {s} = {s}; rt.touch({s}); ", .{
+            lo_v, hi_v, diff_v, hi_v, lo_v, sub_v, diff_v, r_v, bs_t, ctor, r_v,
+        });
+
+        const env2 = try c.push(env, .{ .val = .{ .code = r_v, .ty = bt } });
+        var p2 = try c.copyPath(path);
+        const body_code = if (rem.items.len == 0)
+            try c.cont(rest, &p2)
+        else blk: {
+            var r_cont = rest;
+            var i = rem.items.len;
+            while (i > 1) {
+                i -= 1;
+                const k = try c.a.create(Cont);
+                k.* = .{ .kind = .{ .node = .{ .n = rem.items[i], .env = env2 } }, .next = r_cont };
+                r_cont = k;
+            }
+            break :blk try c.act(rem.items[0], env2, r_cont, &p2);
+        };
+        return try c.pr("{s}{{ {s}}} if ({s} == 0) break; {s} = ({s} - 1) & {s}; }} }} }} ", .{
+            head.items, body_code, sub_v, sub_v, sub_v, diff_v,
+        });
+    }
+
     fn act(c: *Compiler, n: *Node, env: Env, rest: ?*const Cont, path: *Path) Err![]const u8 {
         return c.actWithDefer(n, env, rest, path, std.math.maxInt(usize));
     }
@@ -4526,6 +5055,9 @@ pub const Compiler = struct {
                 const saved = c.lab_branch;
                 if (c.lab_on) c.lab_branch = true;
                 defer c.lab_branch = saved;
+                if (c.final) {
+                    if (try c.tryExistsSubmask(x, env, rest, path)) |fast| return fast;
+                }
                 c.unassigned = false;
                 const o = c.openBinds(x.binds, env, path) catch |e| {
                     if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
@@ -4623,6 +5155,18 @@ pub const Compiler = struct {
                 if (x.op == .eq or x.op == .in) if (c.assignTarget(x.l, env, path)) |i| {
                     if (x.op == .eq) {
                         c.unassigned = false;
+                        if (c.final) if (c.tryPackedExceptAssign(i, x.r, env, path) catch |e| {
+                            if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
+                            return e;
+                        }) |pcode| {
+                            const nm = try c.fresh("n");
+                            var p2 = try c.copyPath(path);
+                            p2.nx[i] = nm;
+                            p2.same[i] = false;
+                            p2.packed_nx[i] = true;
+                            const body = try c.cont(rest, &p2);
+                            return c.pr("{{ const {s}: {s} = {s}; rt.touch({s}); {s}}} ", .{ nm, c.var_pack_zt[i].?, pcode, nm, body });
+                        };
                         var v = c.expr(x.r, env, path, c.vty[i]) catch |e| {
                             if (c.canDefer(e, rest, path, deferred_at)) return c.runDeferred(n, env, rest.?, path);
                             return e;
@@ -4632,6 +5176,7 @@ pub const Compiler = struct {
                         var p2 = try c.copyPath(path);
                         p2.nx[i] = nm;
                         p2.same[i] = false;
+                        p2.packed_nx[i] = false;
                         const body = try c.cont(rest, &p2);
                         if (!c.final) return "";
                         v = try c.coerce(n.line, v, c.vty[i]);
@@ -4647,6 +5192,7 @@ pub const Compiler = struct {
                         var p2 = try c.copyPath(path);
                         p2.nx[i] = nm;
                         p2.same[i] = false;
+                        p2.packed_nx[i] = false;
                         const body = try c.cont(rest, &p2);
                         if (!c.final) return "";
                         if (sv.ty.* == .bitset) {
@@ -4683,12 +5229,23 @@ pub const Compiler = struct {
                     var p2 = try c.copyPath(path);
                     var conds: std.ArrayList(u8) = .empty;
                     for (l.items) |i| {
-                        const cur = try c.readCurVar(n, i);
                         if (p2.nx[i]) |nx| {
-                            if (c.final) try conds.print(c.a, "{s}rt.eql({s}, {s}, {s})", .{ if (conds.items.len > 0) " and " else "", try c.zt(c.vty[i]), nx, cur });
+                            if (c.final) {
+                                if (p2.packed_nx[i] and c.cur_nx == null) {
+                                    try conds.print(c.a, "{s}rt.eql({s}, {s}, s.@\"{s}\")", .{ if (conds.items.len > 0) " and " else "", c.var_pack_zt[i].?, nx, c.p.var_names[i] });
+                                } else {
+                                    const cur = try c.readCurVar(n, i);
+                                    const lhs = if (p2.packed_nx[i])
+                                        try c.pr("(try rt.unpackValAlloc({s}, c.a, {s}))", .{ try c.zt(c.vty[i]), nx })
+                                    else
+                                        nx;
+                                    try conds.print(c.a, "{s}rt.eql({s}, {s}, {s})", .{ if (conds.items.len > 0) " and " else "", try c.zt(c.vty[i]), lhs, cur });
+                                }
+                            }
                         } else {
-                            p2.nx[i] = cur;
+                            p2.nx[i] = try c.readCurVar(n, i);
                             p2.same[i] = c.cur_nx == null;
+                            p2.packed_nx[i] = false;
                         }
                     }
                     const body = try c.cont(rest, &p2);
@@ -4705,9 +5262,14 @@ pub const Compiler = struct {
 
     fn freshPath(c: *Compiler) Err!Path {
         const n = c.p.var_names.len;
-        const p = Path{ .nx = try c.a.alloc(?[]const u8, n), .same = try c.a.alloc(bool, n) };
+        const p = Path{
+            .nx = try c.a.alloc(?[]const u8, n),
+            .same = try c.a.alloc(bool, n),
+            .packed_nx = try c.a.alloc(bool, n),
+        };
         @memset(p.nx, null);
         @memset(p.same, false);
+        @memset(p.packed_nx, false);
         return p;
     }
 
@@ -5756,9 +6318,10 @@ fn collectSeqMaxBounds(c: *Compiler, n: *Node, depth: u32, seq_max: []?u32) void
     if (depth > 16) return;
     switch (n.data) {
         .conj => |xs| for (xs) |x| collectSeqMaxBounds(c, x, depth + 1, seq_max),
+        .forall => |q| collectSeqMaxBounds(c, q.body, depth + 1, seq_max),
         .ident => |x| if (x.ref == .op and x.ref.op.params.len == 0) collectSeqMaxBounds(c, x.ref.op.body, depth + 1, seq_max),
         .binop => |b| {
-            // Match `Len(v) <= K` or `Len(v) < K` (and symmetric `K >= Len(v)` / `K > Len(v)`)
+            // Match `Len(v) <= K`, `Len(v[p]) <= K`, `Len(v[p][q]) <= K` (and `<`, `>=`, `>`)
             var len_node: ?*Node = null;
             var bound_node: ?*Node = null;
             var strict = false;
@@ -5772,15 +6335,22 @@ fn collectSeqMaxBounds(c: *Compiler, n: *Node, depth: u32, seq_max: []?u32) void
                 strict = (b.op == .gt);
             }
             if (len_node) |ln| if (bound_node) |bn| {
-                if (ln.data.app.args.len == 1 and ln.data.app.args[0].data == .ident and ln.data.app.args[0].data.ident.ref == .variable) {
-                    const vi = ln.data.app.args[0].data.ident.ref.variable;
-                    if (c.evalConstNode(bn)) |kv| if (kv == .int) {
-                        const raw = kv.int - @as(i64, if (strict) 1 else 0);
-                        if (raw >= 0 and raw <= 64) {
-                            const cap: u32 = @intCast(raw);
-                            seq_max[vi] = if (seq_max[vi]) |cur| @min(cur, cap) else cap;
-                        }
-                    };
+                if (ln.data.app.args.len == 1) {
+                    var target = ln.data.app.args[0];
+                    var steps: u8 = 0;
+                    while (target.data == .apply and target.data.apply.args.len == 1 and steps < 2) : (steps += 1) {
+                        target = target.data.apply.f;
+                    }
+                    if (target.data == .ident and target.data.ident.ref == .variable) {
+                        const vi = target.data.ident.ref.variable;
+                        if (c.evalConstNode(bn)) |kv| if (kv == .int) {
+                            const raw = kv.int - @as(i64, if (strict) 1 else 0);
+                            if (raw >= 0 and raw <= 64) {
+                                const cap: u32 = @intCast(raw);
+                                seq_max[vi] = if (seq_max[vi]) |cur| @min(cur, cap) else cap;
+                            }
+                        };
+                    }
                 }
             };
         },
@@ -5964,6 +6534,17 @@ fn inferPackedZt(c: *Compiler, ty: T, hint0: ?*Node, ib: ?IntBounds, pb: *const 
             var any_shape = false;
             const fzts = try c.a.alloc([]const u8, fs.len);
             const fshs = try c.a.alloc(?[]const u8, fs.len);
+            // If `hint` is a finite union/set of records (e.g. `Message == ReqMsg \cup AckMsg \cup RelMsg`),
+            // evaluate it once to extract exact per-field integer bounds and string enum domains.
+            var rec_set_vals: ?[]const Value = null;
+            if (hint) |h| if (h.data != .record_set) {
+                if (c.evalConstNode(h)) |hv| if (hv == .set and hv.set.len >= 1 and hv.set.len <= 256) {
+                    const all_rec = for (hv.set) |rv| {
+                        if (rv != .func) break false;
+                    } else true;
+                    if (all_rec) rec_set_vals = hv.set;
+                };
+            };
             for (fs, 0..) |f, j| {
                 var fhint: ?*Node = null;
                 if (hint) |h| if (h.data == .record_set) {
@@ -5972,8 +6553,62 @@ fn inferPackedZt(c: *Compiler, ty: T, hint0: ?*Node, ib: ?IntBounds, pb: *const 
                         break;
                     };
                 };
+                var packed_f: ?PackedInfo = null;
+                if (rec_set_vals) |rvs| {
+                    if (f.ty.* == .int) {
+                        var lo: i64 = std.math.maxInt(i64);
+                        var hi: i64 = std.math.minInt(i64);
+                        var ok_int = true;
+                        for (rvs) |rv| {
+                            const fv = V.apply(rv.func, .{ .str = f.id }) orelse {
+                                ok_int = false;
+                                break;
+                            };
+                            if (fv != .int) {
+                                ok_int = false;
+                                break;
+                            }
+                            lo = @min(lo, fv.int);
+                            hi = @max(hi, fv.int);
+                        }
+                        if (ok_int and hi >= lo) if (narrowIntType(lo, hi, true)) |nt| {
+                            packed_f = .{ .zt = nt };
+                        };
+                    } else if (f.ty.* == .str) {
+                        var strs: std.ArrayList(Value) = .empty;
+                        var ok_str = true;
+                        for (rvs) |rv| {
+                            const fv = V.apply(rv.func, .{ .str = f.id }) orelse {
+                                ok_str = false;
+                                break;
+                            };
+                            if (fv != .str and fv != .model) {
+                                ok_str = false;
+                                break;
+                            }
+                            const dup = for (strs.items) |ex| {
+                                if (V.eql(ex, fv)) break true;
+                            } else false;
+                            if (!dup) try strs.append(c.a, fv);
+                        }
+                        if (ok_str and strs.items.len >= 1 and strs.items.len <= 64) {
+                            const sv = Value{ .set = V.normalize(strs.items) };
+                            if (try c.registerDom(sv, null)) |dom_id| {
+                                const dm = c.doms.items[dom_id];
+                                if (dm.elem == t_str) {
+                                    var has_models = false;
+                                    for (dm.vals) |e| if (e == .model) {
+                                        has_models = true;
+                                        break;
+                                    };
+                                    packed_f = .{ .zt = try c.pr("rt.EnumStr({s}, {})", .{ try c.domPtr(dom_id), has_models }) };
+                                }
+                            }
+                        }
+                    }
+                }
                 const fib: ?IntBounds = if (fn_depth == 0) pb.field_b.get((@as(u64, vi) << 32) | f.id) else null;
-                if (try inferPackedZt(c, f.ty, fhint, fib, pb, vi, 2)) |p| {
+                if (packed_f orelse try inferPackedZt(c, f.ty, fhint, fib, pb, vi, 2)) |p| {
                     fzts[j] = p.zt;
                     fshs[j] = p.shape;
                     any_packed = true;
@@ -6039,13 +6674,25 @@ fn inferPackedZt(c: *Compiler, ty: T, hint0: ?*Node, ib: ?IntBounds, pb: *const 
             return .{ .zt = s.items, .shape = sh_out };
         },
         .seq => |et| {
-            // Pack bounded top-level `Seq[T, max: N]` (detected via `Len(v) <= N` in TypeOK/invariants)
-            // when element type `et` has no heap pointers. Allocate `max + 1` slots so a 1-step
-            // off-by-one push reports a clean `TypeOK` violation rather than `BitSetOverflow`.
-            if (fn_depth == 0) {
+            // Pack bounded `Seq[T, max: N]` (top-level or nested inside 1D/2D `DomFn`,
+            // detected via `Len(v[..]) <= N` in TypeOK/invariants/constraints) when element
+            // type `et` has no heap pointers. Allocate `max + 1` slots so a 1-step off-by-one
+            // push reports a clean invariant violation rather than `BitSetOverflow`.
+            if (fn_depth <= 2) {
                 if (pb.seq_max[vi]) |cap| {
                     if (unpackedReason(et) == null) {
                         const alloc_cap = cap + 1;
+                        const sub_hint: ?*Node = if (hint) |h|
+                            (if (h.data == .app and h.data.app.ref == .builtin and h.data.app.ref.builtin == .seq_set and h.data.app.args.len == 1) h.data.app.args[0] else null)
+                        else
+                            null;
+                        if (try inferPackedZt(c, et, sub_hint, null, pb, vi, 3)) |ep| {
+                            var sh_out: ?[]const u8 = null;
+                            if (ep.shape) |esh| {
+                                sh_out = try c.pr("Q{s}", .{esh});
+                            }
+                            return .{ .zt = try c.pr("rt.BoundedSeq({s}, {d})", .{ ep.zt, alloc_cap }), .shape = sh_out };
+                        }
                         return .{ .zt = try c.pr("rt.BoundedSeq({s}, {d})", .{ try c.zt(et), alloc_cap }) };
                     }
                 }
