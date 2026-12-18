@@ -29,6 +29,7 @@ const tlz_type = @import("tlz_type.zig");
 const lock = @import("lock.zig");
 const audit = @import("audit.zig");
 const mbt = @import("mbt.zig");
+const viz = @import("viz.zig");
 
 const Rep = format.Rep;
 const Prep = prep.Prep;
@@ -42,6 +43,8 @@ const usage =
     \\  tlz lock [-json] LAWS.tlz                write .tlz.lock (human-only)
     \\  tlz audit [--mutate] [options] SPEC      dead-action, witness & single-bin mutation audit
     \\  tlz explain [-profile NAME] [-json] SPEC deterministic summary + Mermaid + witnesses
+    \\  tlz viz [-out FILE.html|-] [--mutate] [--repro FILE.jsonl] SPEC  single-file interactive HTML report
+    \\  tlz studio [-port 7420] [-profile NAME] SPEC  live click-to-step interactive web studio
     \\  tlz fmt [-w] SPEC.tlz                    canonical 2-space .tlz formatter
     \\  tlz eval [-config FILE|-] [-const K=V]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
     \\  tlz conform -trace FILE|- [options] SPEC
@@ -297,6 +300,10 @@ const Opts = struct {
     mutant_max_states: u64 = 100_000,
     mutant_timeout: f64 = 5.0,
     explain_mode: bool = false,
+    viz_mode: bool = false,
+    studio_mode: bool = false,
+    studio_port: u16 = 7420,
+    viz_repro: ?[]const u8 = null,
     lock_mode: bool = false,
     lock_status_mode: bool = false,
     fmt_mode: bool = false,
@@ -799,7 +806,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro" };
+const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -876,6 +883,12 @@ fn realMain(init: std.process.Init) !u8 {
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "explain")) {
         o.explain_mode = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "viz")) {
+        o.viz_mode = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "studio")) {
+        o.studio_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "lock")) {
         o.lock_mode = true;
@@ -971,10 +984,27 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "out")) {
             i += 1;
             if (i >= args.len) {
-                bad = "-out needs an output directory";
+                bad = "-out needs an output path";
                 break;
             }
             o.emit_tla_out = args[i];
+        } else if ((o.viz_mode or o.studio_mode) and eq(u8, name, "repro")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--repro needs a .jsonl file path";
+                break;
+            }
+            o.viz_repro = args[i];
+        } else if (o.studio_mode and eq(u8, name, "port")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--port needs a TCP port number";
+                break;
+            }
+            o.studio_port = std.fmt.parseInt(u16, args[i], 10) catch {
+                bad = "--port must be a valid port (1..65535)";
+                break;
+            };
         } else if (eq(u8, name, "mutate")) {
             o.audit_mutate = true;
         } else if (eq(u8, name, "max-mutants")) {
@@ -1362,6 +1392,47 @@ fn realMain(init: std.process.Init) !u8 {
         const cs = pr.tlz_checked orelse return rep.failAt("config", 151, .{}, "tlz explain requires a .tlz file", .{});
         const lst = try lock.verify(a, io, cs, false);
         return audit.runExplain(a, io, cs, pr, &pr.surface.?, lst, o.json);
+    }
+    if (o.viz_mode) {
+        if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz viz [-out report.html] [--mutate] [--repro FILE.jsonl] SPEC.tlz" }, "no spec file given", .{});
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
+        var po = o.toPrep();
+        po.skip_lock = !o.require_lock;
+        const pr = try a.create(Prep);
+        const pc = try prep.prepare(a, io, po, rep, pr);
+        if (pc != 0) return pc;
+        defer pr.deinit();
+        return viz.runViz(a, io, init.environ_map, pr, .{
+            .out_path = o.emit_tla_out,
+            .repro_path = o.viz_repro,
+            .mutate = o.audit_mutate,
+            .max_mutants = o.max_mutants,
+            .max_states = o.max_states,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
+            .json = o.json,
+            .spec_path = o.spec.?,
+        });
+    }
+    if (o.studio_mode) {
+        if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz studio [-port 7420] [-profile NAME] SPEC.tlz" }, "no spec file given", .{});
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
+        var po = o.toPrep();
+        po.skip_lock = !o.require_lock;
+        const pr = try a.create(Prep);
+        const pc = try prep.prepare(a, io, po, rep, pr);
+        if (pc != 0) return pc;
+        defer pr.deinit();
+        return viz.runStudio(a, io, init.environ_map, pr, .{
+            .port = o.studio_port,
+            .repro_path = o.viz_repro,
+            .mutate = o.audit_mutate,
+            .max_mutants = o.max_mutants,
+            .max_states = o.max_states,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
+            .spec_path = o.spec.?,
+        });
     }
     if (o.audit_mode) {
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz audit [--mutate] [-json] SPEC" }, "no spec file given", .{});

@@ -1,0 +1,1516 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>tlz — Formal Verification Workbench</title>
+<style>
+:root {
+  --bg: var(--background, #f6f7f9);
+  --surface: var(--card, #ffffff);
+  --surface-alt: var(--secondary, #eef1f5);
+  --ink: var(--foreground, #101622);
+  --ink-muted: var(--muted-foreground, #526071);
+  --rule: var(--border, #dce2ea);
+  --rule-strong: #c3cdd9;
+  --accent: var(--primary, #1b57d6);
+  --accent-soft: var(--accent-surface, rgba(27, 87, 214, 0.10));
+  --ok: var(--success, #117a4b);
+  --ok-soft: rgba(17, 122, 75, 0.11);
+  --err: var(--destructive, #c42b2b);
+  --err-soft: var(--destructive-surface, rgba(196, 43, 43, 0.11));
+  --chg: var(--warning, #a66208);
+  --chg-soft: var(--warning-surface, rgba(166, 98, 8, 0.12));
+  --code-bg: var(--code-background, #f0f3f7);
+  --radius: 6px;
+  --sans: var(--font-sans, "IBM Plex Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --mono: var(--font-mono, "IBM Plex Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace);
+  --seg-0: #1b57d6;
+  --seg-1: #3b74e8;
+  --seg-2: #6897f0;
+  --seg-3: #9cbbf5;
+  --seg-4: #4d627c;
+  --seg-5: #7d90a6;
+}
+html[data-theme="dark"] {
+  --bg: #0f131a;
+  --surface: #151b24;
+  --surface-alt: #1c2430;
+  --ink: #e8edf4;
+  --ink-muted: #8b98aa;
+  --rule: #283241;
+  --rule-strong: #39465a;
+  --accent: #5c92ff;
+  --accent-soft: rgba(92, 146, 255, 0.15);
+  --ok: #38b778;
+  --ok-soft: rgba(56, 183, 120, 0.15);
+  --err: #f06560;
+  --err-soft: rgba(240, 101, 96, 0.16);
+  --chg: #e3a23a;
+  --chg-soft: rgba(227, 162, 58, 0.16);
+  --code-bg: #111720;
+  --seg-0: #5c92ff;
+  --seg-1: #3c73e6;
+  --seg-2: #7fb0ff;
+  --seg-3: #a9cbff;
+  --seg-4: #5f748f;
+  --seg-5: #889cb5;
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) {
+    --bg: var(--background, #0f131a);
+    --surface: var(--card, #151b24);
+    --surface-alt: var(--secondary, #1c2430);
+    --ink: var(--foreground, #e8edf4);
+    --ink-muted: var(--muted-foreground, #8b98aa);
+    --rule: var(--border, #283241);
+    --rule-strong: #39465a;
+    --accent: var(--primary, #5c92ff);
+    --accent-soft: var(--accent-surface, rgba(92, 146, 255, 0.15));
+    --ok: var(--success, #38b778);
+    --ok-soft: rgba(56, 183, 120, 0.15);
+    --err: var(--destructive, #f06560);
+    --err-soft: var(--destructive-surface, rgba(240, 101, 96, 0.16));
+    --chg: var(--warning, #e3a23a);
+    --chg-soft: var(--warning-surface, rgba(227, 162, 58, 0.16));
+    --code-bg: var(--code-background, #111720);
+    --seg-0: #5c92ff;
+    --seg-1: #3c73e6;
+    --seg-2: #7fb0ff;
+    --seg-3: #a9cbff;
+    --seg-4: #5f748f;
+    --seg-5: #889cb5;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+button, input { font-family: inherit; }
+button:focus-visible, input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.shell {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 20px 18px 40px;
+}
+
+/* Top masthead — clean, editorial, zero card chrome */
+.masthead {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px 24px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--rule);
+}
+.title-group { min-width: 0; }
+.title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+.spec-name {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+}
+.spec-path {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+.status-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  font-size: 13px;
+}
+.status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.dot.ok { background: var(--ok); }
+.dot.err { background: var(--err); }
+.dot.warn { background: var(--chg); }
+.dot.info { background: var(--accent); }
+
+/* Quiet metrics bar directly beneath masthead */
+.facts-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px 20px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+.facts-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+}
+.fact b {
+  color: var(--ink);
+  font-family: var(--mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.fact.err b { color: var(--err); }
+.fact.ok b { color: var(--ok); }
+
+/* Navigation tabs */
+.nav-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--rule);
+  margin-bottom: 20px;
+}
+.tabs {
+  display: flex;
+  gap: 20px;
+  overflow-x: auto;
+}
+.tabs button {
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 11px 2px;
+  margin-bottom: -1px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tabs button:hover { color: var(--ink); }
+.tabs button.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+.theme-btn {
+  background: none;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.theme-btn:hover { color: var(--ink); border-color: var(--rule-strong); }
+
+.pane { display: none; }
+.pane.active { display: block; }
+
+/* Centerpiece: Interactive Execution Timeline */
+.timeline-band {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: 16px 18px 14px;
+  margin-bottom: 20px;
+}
+.timeline-top {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px 16px;
+  margin-bottom: 14px;
+}
+.scenario-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.seg-btn {
+  background: transparent;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  color: var(--ink-muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.seg-btn:hover { color: var(--ink); border-color: var(--rule-strong); }
+.seg-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.seg-btn.err.active {
+  background: var(--err-soft);
+  border-color: var(--err);
+  color: var(--err);
+}
+
+.transport {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ctrl {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  cursor: pointer;
+}
+.ctrl:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.ctrl.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.ctrl.primary:hover:not(:disabled) { opacity: .92; color: #fff; }
+.ctrl:disabled { opacity: .4; cursor: not-allowed; }
+.step-readout {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Visual execution rail */
+.rail {
+  display: flex;
+  align-items: flex-start;
+  overflow-x: auto;
+  padding: 8px 4px 4px;
+}
+.rail-node {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 96px;
+  flex: 1 0 auto;
+  position: relative;
+  background: none;
+  border: none;
+  padding: 0 6px;
+  cursor: pointer;
+  color: var(--ink-muted);
+}
+.rail-node::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 0;
+  right: 50%;
+  height: 2px;
+  background: var(--rule-strong);
+}
+.rail-node::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 50%;
+  right: 0;
+  height: 2px;
+  background: var(--rule-strong);
+}
+.rail-node:first-child::before { display: none; }
+.rail-node:last-child::after { display: none; }
+.rail-node.passed::before,
+.rail-node.passed::after,
+.rail-node.active::before {
+  background: var(--accent);
+}
+.rail-dot {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 2px solid var(--rule-strong);
+  position: relative;
+  z-index: 2;
+  transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+.rail-node.passed .rail-dot {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.rail-node.active .rail-dot {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  transform: scale(1.12);
+}
+.rail-node.violation .rail-dot {
+  border-color: var(--err);
+  background: var(--err);
+}
+.rail-node.violation.active .rail-dot {
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--err-soft);
+}
+.rail-act {
+  margin-top: 7px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.rail-node.active .rail-act { color: var(--ink); }
+.rail-node.violation .rail-act { color: var(--err); }
+.rail-idx {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Main two-column workbench (asymmetric 62% / 38%, ruled, quiet) */
+.workbench {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(260px, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+@media (max-width: 700px) {
+  .workbench { grid-template-columns: 1fr; }
+}
+
+.section-block {
+  padding-bottom: 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--rule);
+}
+.section-block:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+.section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.section-note {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* Conservation balance bar */
+.balance-track {
+  display: flex;
+  height: 24px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--surface-alt);
+  gap: 2px;
+  margin-bottom: 10px;
+}
+.balance-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #ffffff;
+  overflow: hidden;
+  white-space: nowrap;
+  transition: width 0.2s ease;
+}
+.balance-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
+  gap: 5px 14px;
+  font-size: 12.5px;
+}
+.balance-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+}
+.balance-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ink-muted);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+.balance-val {
+  font-family: var(--mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.delta-up { color: var(--ok); font-size: 11.5px; margin-left: 4px; }
+.delta-dn { color: var(--err); font-size: 11.5px; margin-left: 4px; }
+
+/* Tables */
+.tbl-wrap { overflow-x: auto; }
+table.spec-tbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+table.spec-tbl th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 5px 8px 6px 0;
+  border-bottom: 1px solid var(--rule-strong);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+table.spec-tbl td {
+  padding: 6px 8px 6px 0;
+  border-bottom: 1px solid var(--rule);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  vertical-align: top;
+}
+table.spec-tbl tr:last-child td { border-bottom: none; }
+tr.row-added td { background: var(--ok-soft); }
+tr.row-deleted td { background: var(--err-soft); text-decoration: line-through; opacity: .75; }
+td.cell-changed { background: var(--chg-soft); color: var(--ink); font-weight: 600; padding: 5px 6px; border-radius: 3px; }
+td.cell-changed .old-val { display: block; font-size: 10.5px; line-height: 1.25; margin-right: 0; }
+.old-val { color: var(--ink-muted); text-decoration: line-through; margin-right: 5px; font-weight: 400; }
+
+/* Sequence strip */
+.seq-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.seq-slot {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 6px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  min-width: 56px;
+}
+.seq-pos {
+  display: block;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  margin-bottom: 2px;
+}
+
+/* Right-hand diff ledger */
+.ledger {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+.diff-list {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.diff-row {
+  padding: 7px 9px;
+  border-radius: 4px;
+  background: var(--chg-soft);
+  border-left: 3px solid var(--chg);
+  font-family: var(--mono);
+  font-size: 12px;
+  word-break: break-word;
+}
+.diff-path {
+  display: block;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 2px;
+}
+.diff-vals { color: var(--ink); }
+.quiet-list {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.quiet-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--rule);
+  font-family: var(--mono);
+}
+.quiet-row:last-child { border-bottom: none; }
+.quiet-k { color: var(--ink-muted); flex-shrink: 0; }
+.quiet-v { text-align: right; word-break: break-word; color: var(--ink); }
+
+details.raw-toggle { margin-top: 12px; }
+details.raw-toggle summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--ink-muted);
+  user-select: none;
+}
+details.raw-toggle summary:hover { color: var(--ink); }
+pre.code {
+  margin: 8px 0 0;
+  background: var(--code-bg);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 10px 12px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+
+/* Graph explorer */
+.graph-canvas {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  overflow: auto;
+  min-height: 340px;
+  max-height: 540px;
+}
+.g-node { cursor: pointer; }
+.g-node:hover rect { stroke: var(--accent); stroke-width: 2; }
+
+/* Laws, coverage, mutation */
+.law-item {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--rule);
+}
+.law-item:last-child { border-bottom: none; }
+.law-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+.law-name { font-family: var(--mono); font-weight: 600; font-size: 13px; }
+.law-tag { font-size: 11.5px; color: var(--ink-muted); margin-left: 6px; font-weight: 400; }
+.law-status { font-size: 12px; font-weight: 600; }
+.law-status.ok { color: var(--ok); }
+.law-status.err { color: var(--err); }
+
+.cov-row {
+  display: grid;
+  grid-template-columns: 145px 1fr 64px;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.cov-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cov-track { height: 8px; background: var(--surface-alt); border-radius: 3px; overflow: hidden; }
+.cov-fill { height: 100%; background: var(--accent); border-radius: 3px; }
+.cov-fill.dead { background: var(--err); }
+.cov-num { text-align: right; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.cov-num.dead { color: var(--err); font-weight: 600; }
+
+/* Live Studio */
+.studio-group {
+  margin-bottom: 14px;
+}
+.studio-group-hdr {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+  margin-bottom: 6px;
+  display: flex;
+  justify-content: space-between;
+}
+.studio-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fire-btn {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 5px 9px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+}
+.fire-btn:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.disabled-item {
+  padding: 7px 0;
+  border-bottom: 1px dashed var(--rule);
+  font-size: 12px;
+}
+.disabled-item:last-child { border-bottom: none; }
+.guard-fail {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--err);
+  margin-top: 3px;
+  padding-left: 12px;
+}
+.empty-note { color: var(--ink-muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="masthead">
+    <div class="title-group">
+      <div class="title-row">
+        <h1 class="spec-name" id="hdr-title">Spec</h1>
+        <span class="spec-path" id="hdr-path"></span>
+      </div>
+    </div>
+    <div class="status-strip" id="hdr-status"></div>
+  </header>
+
+  <div class="facts-row">
+    <div class="facts-list" id="facts-list"></div>
+  </div>
+
+  <div class="nav-row">
+    <nav class="tabs" id="nav-tabs">
+      <button class="active" data-tab="trace">Execution trace</button>
+      <button data-tab="graph">State graph</button>
+      <button data-tab="laws">Laws &amp; audit</button>
+      <button data-tab="studio" id="tab-studio">Studio</button>
+    </nav>
+    <button class="theme-btn" id="theme-toggle" title="Switch light or dark appearance">Theme</button>
+  </div>
+
+  <!-- TAB 1: Execution Trace & Domain Workbench -->
+  <section class="pane active" id="pane-trace">
+    <div class="timeline-band">
+      <div class="timeline-top">
+        <div class="scenario-tabs" id="scenario-tabs"></div>
+        <div class="transport" id="transport" style="display:none">
+          <button class="ctrl" id="btn-prev" title="Previous step (Left arrow)">Prev</button>
+          <button class="ctrl primary" id="btn-play">Play</button>
+          <button class="ctrl" id="btn-next" title="Next step (Right arrow)">Next</button>
+          <span class="step-readout" id="step-readout">0 / 0</span>
+        </div>
+      </div>
+      <div class="rail" id="rail"></div>
+    </div>
+
+    <div class="workbench">
+      <div id="domain-col"></div>
+      <aside class="ledger" id="ledger-col"></aside>
+    </div>
+
+    <div class="section-block" id="repro-section" style="display:none;margin-top:24px">
+      <div class="section-head">
+        <h2 class="section-title">Conformance divergence replay</h2>
+        <span class="section-note" id="repro-path"></span>
+      </div>
+      <div class="tbl-wrap" id="repro-body"></div>
+    </div>
+  </section>
+
+  <!-- TAB 2: State Graph -->
+  <section class="pane" id="pane-graph">
+    <div class="workbench">
+      <div>
+        <div class="section-head">
+          <h2 class="section-title">Reachable transitions</h2>
+          <span class="section-note" id="graph-meta"></span>
+        </div>
+        <div class="graph-canvas" id="graph-wrap"></div>
+      </div>
+      <aside class="ledger">
+        <div class="section-head">
+          <h2 class="section-title" id="node-title">Select a state</h2>
+          <span class="section-note" id="node-note"></span>
+        </div>
+        <div id="node-body"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- TAB 3: Laws & Audit -->
+  <section class="pane" id="pane-laws">
+    <div class="workbench">
+      <div>
+        <div class="section-block">
+          <div class="section-head">
+            <h2 class="section-title">Declared laws</h2>
+            <span class="section-note" id="laws-count"></span>
+          </div>
+          <div id="laws-list"></div>
+        </div>
+        <div class="section-block">
+          <div class="section-head">
+            <h2 class="section-title">Mutation audit</h2>
+            <div id="mut-actions"></div>
+          </div>
+          <div id="mut-body"></div>
+        </div>
+      </div>
+      <aside class="ledger">
+        <div class="section-head">
+          <h2 class="section-title">Action coverage</h2>
+          <span class="section-note" id="cov-summary"></span>
+        </div>
+        <div id="cov-bars"></div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- TAB 4: Live Studio -->
+  <section class="pane" id="pane-studio">
+    <div id="studio-root"></div>
+  </section>
+</div>
+
+<script>
+const BUNDLE = /*__TLZ_VIZ_DATA__*/null;
+const SEG_VARS = ['var(--seg-0)','var(--seg-1)','var(--seg-2)','var(--seg-3)','var(--seg-4)','var(--seg-5)'];
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function eqJson(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+function fmtShort(v) {
+  if (v === null || v === undefined) return 'none';
+  if (typeof v !== 'object') return String(v);
+  if (Array.isArray(v)) return '[' + v.map(fmtShort).join(', ') + ']';
+  const ks = Object.keys(v);
+  if (ks.length === 0) return '{}';
+  return ks.map(k => `${k}: ${fmtShort(v[k])}`).join(', ');
+}
+function isCoordObj(v) {
+  return v && typeof v === 'object' && !Array.isArray(v)
+    && typeof v.x === 'number' && typeof v.y === 'number'
+    && Object.keys(v).length <= 3;
+}
+
+// Theme toggle
+document.getElementById('theme-toggle').onclick = () => {
+  const cur = document.documentElement.getAttribute('data-theme');
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const next = cur ? (cur === 'dark' ? 'light' : 'dark') : (prefersDark ? 'light' : 'dark');
+  document.documentElement.setAttribute('data-theme', next);
+};
+
+// Tabs
+document.querySelectorAll('#nav-tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#nav-tabs button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('pane-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+// Flatten field-level diffs cleanly (no ugly raw JSON dumps)
+function collectLeafDiffs(prev, cur, prefix, out) {
+  if (eqJson(prev, cur)) return;
+  const bothObj = prev && cur && typeof prev === 'object' && typeof cur === 'object' && !Array.isArray(prev) && !Array.isArray(cur);
+  if (bothObj) {
+    const keys = Array.from(new Set([...Object.keys(prev), ...Object.keys(cur)]));
+    for (const k of keys) {
+      const p = prefix ? `${prefix}.${k}` : k;
+      if (!(k in prev)) out.push({ path: p, oldV: undefined, newV: cur[k] });
+      else if (!(k in cur)) out.push({ path: p, oldV: prev[k], newV: undefined });
+      else collectLeafDiffs(prev[k], cur[k], p, out);
+    }
+    return;
+  }
+  out.push({ path: prefix, oldV: prev, newV: cur });
+}
+
+function renderDomainColumn(container, state, prevState, traceSlice, isViolation) {
+  if (!state) { container.innerHTML = '<div class="empty-note">No state to display.</div>'; return; }
+  const varMeta = {};
+  (BUNDLE.vars || []).forEach(v => varMeta[v.name] = v);
+  let html = '';
+
+  // 1. 2D Coordinate Plot (when any variable has {x, y})
+  Object.keys(state).forEach(k => {
+    const v = state[k];
+    if (!isCoordObj(v)) return;
+    let maxX = Math.max(4, v.x), maxY = Math.max(4, v.y);
+    const trail = [];
+    if (traceSlice) {
+      traceSlice.forEach(st => {
+        if (st && st.state && isCoordObj(st.state[k])) {
+          trail.push(st.state[k]);
+          maxX = Math.max(maxX, st.state[k].x);
+          maxY = Math.max(maxY, st.state[k].y);
+        }
+      });
+    }
+    const cell = 42, padL = 28, padT = 22, padR = 16, padB = 16;
+    const W = padL + (maxX + 1) * cell + padR;
+    const H = padT + (maxY + 1) * cell + padB;
+    let svg = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" style="display:block;max-width:100%;height:auto">`;
+    for (let x = 0; x <= maxX; x++) {
+      svg += `<text x="${padL + x * cell + cell/2}" y="13" text-anchor="middle" fill="var(--ink-muted)" font-size="10.5" font-family="var(--mono)">${x}</text>`;
+    }
+    for (let y = 0; y <= maxY; y++) {
+      svg += `<text x="12" y="${padT + y * cell + cell/2 + 4}" text-anchor="middle" fill="var(--ink-muted)" font-size="10.5" font-family="var(--mono)">${y}</text>`;
+      for (let x = 0; x <= maxX; x++) {
+        svg += `<rect x="${padL + x * cell + 1}" y="${padT + y * cell + 1}" width="${cell - 2}" height="${cell - 2}" rx="3" fill="var(--surface)" stroke="var(--rule)"/>`;
+      }
+    }
+    if (trail.length > 1) {
+      const pts = trail.map(p => `${padL + p.x * cell + cell/2},${padT + p.y * cell + cell/2}`).join(' ');
+      svg += `<polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-dasharray="4 3"/>`;
+      const s0 = trail[0];
+      svg += `<circle cx="${padL + s0.x * cell + cell/2}" cy="${padT + s0.y * cell + cell/2}" r="4.5" fill="var(--surface)" stroke="var(--accent)" stroke-width="2"/>`;
+    }
+    const px = padL + v.x * cell + cell/2, py = padT + v.y * cell + cell/2;
+    const col = isViolation ? 'var(--err)' : 'var(--accent)';
+    svg += `<circle cx="${px}" cy="${py}" r="11" fill="${col}"/>`;
+    svg += `<text x="${px}" y="${py + 4}" text-anchor="middle" fill="#fff" font-size="11" font-weight="700" font-family="var(--mono)">P</text>`;
+    svg += `</svg>`;
+    html += `<div class="section-block"><div class="section-head"><h3 class="section-title">Coordinate plot (${esc(k)})</h3><span class="section-note">x = ${v.x}, y = ${v.y}</span></div>${svg}</div>`;
+  });
+
+  // 2. Proportional Balance / Conservation Meter (observable numeric maps & scalars, excluding stock/qty/id/ttl)
+  const moneySegs = [];
+  const otherNums = [];
+  let totalMain = 0;
+  Object.keys(state).forEach(k => {
+    const v = state[k];
+    const m = varMeta[k] || {};
+    if (m.kind === 'internal') return;
+    if (k === 'next_id' || k.endsWith('_id') || k.endsWith('_ttl')) return;
+    const isSecondary = /stock|qty|count|attempt|remaining/i.test(k);
+    if (typeof v === 'number') {
+      const pv = prevState ? prevState[k] : undefined;
+      if (isSecondary) otherNums.push({ label: k, val: v, prev: pv });
+      else { moneySegs.push({ label: k, val: v, prev: pv }); if (v > 0) totalMain += v; }
+    } else if (v && typeof v === 'object' && !Array.isArray(v) && !m.isTable && !isCoordObj(v)) {
+      const vals = Object.values(v);
+      if (vals.length > 0 && vals.every(x => typeof x === 'number')) {
+        Object.entries(v).forEach(([ek, ev]) => {
+          const pv = (prevState && prevState[k]) ? prevState[k][ek] : undefined;
+          if (isSecondary) otherNums.push({ label: `${k}[${ek}]`, val: ev, prev: pv });
+          else { moneySegs.push({ label: `${k}[${ek}]`, val: ev, prev: pv }); if (ev > 0) totalMain += ev; }
+        });
+      }
+    }
+  });
+  if (moneySegs.length >= 2 && totalMain > 0) {
+    html += `<div class="section-block"><div class="section-head"><h3 class="section-title">Balance distribution</h3><span class="section-note">sum = ${totalMain}</span></div>`;
+    html += `<div class="balance-track">`;
+    moneySegs.forEach((s, i) => {
+      if (s.val <= 0) return;
+      const pct = (s.val * 100 / totalMain).toFixed(2);
+      html += `<div class="balance-seg" style="width:${pct}%;background:${SEG_VARS[i % SEG_VARS.length]}" title="${esc(s.label)} = ${s.val}">${s.val}</div>`;
+    });
+    html += `</div><div class="balance-list">`;
+    moneySegs.forEach((s, i) => {
+      const d = (typeof s.prev === 'number' && s.prev !== s.val)
+        ? `<span class="${s.val > s.prev ? 'delta-up' : 'delta-dn'}">${s.val > s.prev ? '+' : ''}${s.val - s.prev}</span>` : '';
+      html += `<div class="balance-item"><span class="balance-key"><span class="swatch" style="background:${SEG_VARS[i % SEG_VARS.length]}"></span>${esc(s.label)}</span><span class="balance-val">${s.val}${d}</span></div>`;
+    });
+    html += `</div></div>`;
+  }
+
+  // 3. Entity Tables (Table[K, V])
+  Object.keys(state).forEach(k => {
+    const m = varMeta[k] || {};
+    if (!m.isTable && m.typeKind !== 'table') return;
+    const prevObj = (prevState && prevState[k] && typeof prevState[k] === 'object') ? prevState[k] : {};
+    const curObj = (state[k] && typeof state[k] === 'object') ? state[k] : {};
+    const allKeys = Array.from(new Set([...Object.keys(prevObj), ...Object.keys(curObj)]));
+    html += `<div class="section-block"><div class="section-head"><h3 class="section-title">Table: ${esc(k)}</h3><span class="section-note">${Object.keys(curObj).length} active</span></div>`;
+    if (allKeys.length === 0) {
+      html += `<div class="empty-note">No entries in ${esc(k)}.</div>`;
+    } else {
+      const sample = curObj[allKeys[0]] || prevObj[allKeys[0]];
+      html += `<div class="tbl-wrap"><table class="spec-tbl">`;
+      if (sample && typeof sample === 'object' && !Array.isArray(sample)) {
+        const cols = Array.from(new Set(allKeys.flatMap(rk => Object.keys(curObj[rk] || prevObj[rk] || {}))));
+        html += `<thead><tr><th>id</th>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>`;
+        allKeys.forEach(rk => {
+          const curR = curObj[rk], prevR = prevObj[rk];
+          const cls = !prevR ? 'row-added' : (!curR ? 'row-deleted' : '');
+          const row = curR || prevR;
+          html += `<tr class="${cls}"><td><b>${esc(rk)}</b></td>`;
+          cols.forEach(c => {
+            const chg = curR && prevR && !eqJson(curR[c], prevR[c]);
+            html += `<td class="${chg ? 'cell-changed' : ''}">${chg ? `<span class="old-val">${esc(fmtShort(prevR[c]))}</span>` : ''}${esc(fmtShort(row[c]))}</td>`;
+          });
+          html += `</tr>`;
+        });
+      } else {
+        html += `<thead><tr><th>key</th><th>value</th></tr></thead><tbody>`;
+        allKeys.forEach(rk => {
+          const curV = curObj[rk], prevV = prevObj[rk];
+          const cls = prevV === undefined ? 'row-added' : (curV === undefined ? 'row-deleted' : '');
+          const chg = curV !== undefined && prevV !== undefined && !eqJson(curV, prevV);
+          html += `<tr class="${cls}"><td><b>${esc(rk)}</b></td><td class="${chg ? 'cell-changed' : ''}">${chg ? `<span class="old-val">${esc(fmtShort(prevV))}</span>` : ''}${esc(fmtShort(curV !== undefined ? curV : prevV))}</td></tr>`;
+        });
+      }
+      html += `</tbody></table></div>`;
+    }
+    html += `</div>`;
+  });
+
+  // 4. Sequences (Seq[T, max: N])
+  Object.keys(state).forEach(k => {
+    const m = varMeta[k] || {};
+    if (m.typeKind !== 'seq' || !Array.isArray(state[k])) return;
+    const arr = state[k];
+    html += `<div class="section-block"><div class="section-head"><h3 class="section-title">Sequence: ${esc(k)}</h3><span class="section-note">length ${arr.length}</span></div>`;
+    if (arr.length === 0) html += `<div class="empty-note">Empty sequence.</div>`;
+    else html += `<div class="seq-row">${arr.map((el, i) => `<div class="seq-slot"><span class="seq-pos">[${i+1}]</span>${esc(fmtShort(el))}</div>`).join('')}</div>`;
+    html += `</div>`;
+  });
+
+  // Fallback when a spec has only simple scalars/enums
+  if (!html) {
+    html += `<div class="section-block"><div class="section-head"><h3 class="section-title">State snapshot</h3><span class="section-note">${Object.keys(state).length} variables</span></div>`;
+    html += `<div class="tbl-wrap"><table class="spec-tbl"><thead><tr><th>variable</th><th>value</th></tr></thead><tbody>`;
+    Object.keys(state).forEach(k => {
+      const chg = prevState && !eqJson(state[k], prevState[k]);
+      html += `<tr><td><b>${esc(k)}</b></td><td class="${chg ? 'cell-changed' : ''}">${chg ? `<span class="old-val">${esc(fmtShort(prevState[k]))}</span>` : ''}${esc(fmtShort(state[k]))}</td></tr>`;
+    });
+    html += `</tbody></table></div></div>`;
+  }
+
+  container.innerHTML = html;
+}
+
+function renderLedger(container, state, prevState, actionName, laws) {
+  if (!state) { container.innerHTML = ''; return; }
+  const varMeta = {};
+  (BUNDLE.vars || []).forEach(v => varMeta[v.name] = v);
+
+  const diffs = [];
+  if (prevState) collectLeafDiffs(prevState, state, '', diffs);
+
+  let html = `<div class="section-head"><h3 class="section-title">${actionName ? `Changed by ${esc(actionName)}` : 'Initial state'}</h3><span class="section-note">${prevState ? `${diffs.length} change${diffs.length === 1 ? '' : 's'}` : `${Object.keys(state).length} vars`}</span></div>`;
+
+  if (laws && laws.length) {
+    html += `<div style="display:flex;flex-wrap:wrap;gap:10px 14px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--rule)">`;
+    laws.forEach(l => {
+      html += `<span class="status-item" style="font-size:12px"><span class="dot ${l.ok ? 'ok' : 'err'}"></span>${esc(l.name)}</span>`;
+    });
+    html += `</div>`;
+  }
+
+  if (prevState) {
+    if (diffs.length === 0) {
+      html += `<div class="empty-note" style="margin-bottom:12px">Stuttering step (no state variables changed).</div>`;
+    } else {
+      html += `<div class="diff-list">`;
+      diffs.forEach(d => {
+        const rhs = d.oldV === undefined
+          ? `<span style="color:var(--ok)">+ ${esc(fmtShort(d.newV))}</span>`
+          : (d.newV === undefined
+            ? `<span style="color:var(--err);text-decoration:line-through">${esc(fmtShort(d.oldV))}</span>`
+            : `<span class="old-val">${esc(fmtShort(d.oldV))}</span>${esc(fmtShort(d.newV))}`);
+        html += `<div class="diff-row"><span class="diff-path">${esc(d.path)}</span><span class="diff-vals">${rhs}</span></div>`;
+      });
+      html += `</div>`;
+    }
+  }
+
+  // Quiet summary of non-table variables
+  const quietKeys = Object.keys(state).filter(k => !(varMeta[k] && varMeta[k].isTable));
+  if (quietKeys.length > 0) {
+    html += `<div class="quiet-list">`;
+    quietKeys.forEach(k => {
+      html += `<div class="quiet-row"><span class="quiet-k">${esc(k)}</span><span class="quiet-v">${esc(fmtShort(state[k]))}</span></div>`;
+    });
+    html += `</div>`;
+  }
+
+  html += `<details class="raw-toggle"><summary>Inspect raw JSON state</summary><pre class="code">${esc(JSON.stringify(state, null, 2))}</pre></details>`;
+  container.innerHTML = html;
+}
+
+// Masthead & facts
+function renderMasthead() {
+  const sp = BUNDLE.spec || {};
+  const ck = BUNDLE.check || {};
+  const lk = BUNDLE.lock || {};
+  document.getElementById('hdr-title').textContent = sp.name || 'Spec';
+  const rawPath = sp.path || '';
+  const shortPath = rawPath.length > 48 ? '…/' + rawPath.split('/').slice(-2).join('/') : rawPath;
+  const pathEl = document.getElementById('hdr-path');
+  pathEl.textContent = sp.profile ? `${shortPath} (${sp.profile})` : shortPath;
+  pathEl.title = rawPath;
+
+  const statusHtml = [];
+  if (ck.status === 'ok') {
+    statusHtml.push(`<span class="status-item"><span class="dot ok"></span>All laws hold</span>`);
+  } else if (ck.status === 'incomplete') {
+    statusHtml.push(`<span class="status-item"><span class="dot warn"></span>Bounded check</span>`);
+  } else {
+    statusHtml.push(`<span class="status-item" style="color:var(--err)"><span class="dot err"></span>${esc(ck.violationName || ck.status || 'Violation')}</span>`);
+  }
+
+  if (lk.status === 'ok') statusHtml.push(`<span class="status-item"><span class="dot ok"></span>Contract locked</span>`);
+  else if (lk.status === 'tampered') statusHtml.push(`<span class="status-item" style="color:var(--err)"><span class="dot err"></span>Lock tampered</span>`);
+  else if (lk.status === 'missing') statusHtml.push(`<span class="status-item" style="color:var(--ink-muted)"><span class="dot warn"></span>Unlocked</span>`);
+
+  if (BUNDLE.mode === 'studio') statusHtml.push(`<span class="status-item"><span class="dot info"></span>Live studio</span>`);
+  document.getElementById('hdr-status').innerHTML = statusHtml.join('');
+
+  const wits = BUNDLE.witnesses || [];
+  const wOk = wits.filter(w => w.status === 'reachable').length;
+  const dead = (ck.deadActions || []).length;
+  const facts = [
+    `<span class="fact"><b>${(ck.distinct || 0).toLocaleString()}</b> distinct states</span>`,
+    `<span class="fact"><b>${(ck.generated || 0).toLocaleString()}</b> transitions</span>`,
+    `<span class="fact">depth <b>${ck.depth || 0}</b></span>`,
+    wits.length ? `<span class="fact ${wOk === wits.length ? 'ok' : 'err'}"><b>${wOk}/${wits.length}</b> witnesses</span>` : null,
+    `<span class="fact ${dead === 0 ? '' : 'err'}"><b>${dead}</b> dead actions</span>`,
+    BUNDLE.mutation ? `<span class="fact ${BUNDLE.mutation.survived === 0 ? 'ok' : ''}"><b>${BUNDLE.mutation.score}%</b> mutation score</span>` : null,
+    `<span class="fact"><b>${((ck.elapsed || 0) * 1000).toFixed(1)} ms</b></span>`,
+  ].filter(Boolean);
+  document.getElementById('facts-list').innerHTML = facts.join('');
+}
+
+// Execution timeline state
+const traces = [];
+let activeTraceIdx = 0;
+let activeStep = 0;
+let playTimer = null;
+
+function initTraces() {
+  const ck = BUNDLE.check || {};
+  if (ck.trace && ck.trace.length > 0) {
+    traces.push({ label: `Counterexample: ${ck.violationName || ck.status}`, kind: 'err', steps: ck.trace });
+  }
+  (BUNDLE.witnesses || []).forEach(w => {
+    if (w.trace && w.trace.length > 0) {
+      traces.push({ label: `Witness: ${w.name}`, kind: 'ok', steps: w.trace });
+    }
+  });
+  if (traces.length === 0 && (BUNDLE.initialStates || []).length > 0) {
+    traces.push({
+      label: 'Initial state',
+      kind: 'info',
+      steps: [{ action: null, state: BUNDLE.initialStates[0].state, changed: [] }],
+    });
+  }
+
+  const tabsEl = document.getElementById('scenario-tabs');
+  tabsEl.innerHTML = traces.map((t, i) =>
+    `<button class="seg-btn ${t.kind === 'err' ? 'err' : ''} ${i === 0 ? 'active' : ''}" data-tidx="${i}"><span class="dot ${t.kind}"></span>${esc(t.label)}</button>`
+  ).join('');
+  tabsEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+    stopPlay();
+    activeTraceIdx = Number(b.dataset.tidx);
+    activeStep = traces[activeTraceIdx].steps.length - 1;
+    tabsEl.querySelectorAll('button').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    renderTraceStep();
+  }));
+
+  if (traces.length > 0) {
+    activeStep = traces[0].steps.length - 1;
+    document.getElementById('transport').style.display = traces[0].steps.length > 1 ? 'inline-flex' : 'none';
+    renderTraceStep();
+  }
+}
+
+function stopPlay() {
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  document.getElementById('btn-play').textContent = 'Play';
+}
+
+function renderTraceStep() {
+  const tr = traces[activeTraceIdx];
+  if (!tr) return;
+  const steps = tr.steps;
+  activeStep = Math.max(0, Math.min(activeStep, steps.length - 1));
+  document.getElementById('transport').style.display = steps.length > 1 ? 'inline-flex' : 'none';
+  document.getElementById('step-readout').textContent = `${activeStep} / ${steps.length - 1}`;
+  document.getElementById('btn-prev').disabled = activeStep === 0;
+  document.getElementById('btn-next').disabled = activeStep >= steps.length - 1;
+
+  const rail = document.getElementById('rail');
+  rail.innerHTML = steps.map((s, i) => {
+    const isErr = tr.kind === 'err' && i === steps.length - 1;
+    const cls = [
+      'rail-node',
+      i < activeStep ? 'passed' : '',
+      i === activeStep ? 'active' : '',
+      isErr ? 'violation' : '',
+    ].filter(Boolean).join(' ');
+    return `<button class="${cls}" data-step="${i}"><span class="rail-dot"></span><span class="rail-act">${esc(s.action || 'Init')}</span><span class="rail-idx">step ${i}</span></button>`;
+  }).join('');
+  rail.querySelectorAll('.rail-node').forEach(el => el.addEventListener('click', () => {
+    stopPlay();
+    activeStep = Number(el.dataset.step);
+    renderTraceStep();
+  }));
+
+  const cur = steps[activeStep];
+  const prev = activeStep > 0 ? steps[activeStep - 1] : null;
+  const isViol = tr.kind === 'err' && activeStep === steps.length - 1;
+  renderDomainColumn(document.getElementById('domain-col'), cur.state, prev ? prev.state : null, steps.slice(0, activeStep + 1), isViol);
+  renderLedger(document.getElementById('ledger-col'), cur.state, prev ? prev.state : null, cur.action, null);
+}
+
+document.getElementById('btn-prev').onclick = () => { stopPlay(); activeStep--; renderTraceStep(); };
+document.getElementById('btn-next').onclick = () => { stopPlay(); activeStep++; renderTraceStep(); };
+document.getElementById('btn-play').onclick = () => {
+  if (playTimer) { stopPlay(); return; }
+  const steps = traces[activeTraceIdx]?.steps || [];
+  if (activeStep >= steps.length - 1) activeStep = 0;
+  document.getElementById('btn-play').textContent = 'Pause';
+  playTimer = setInterval(() => {
+    if (activeStep < steps.length - 1) { activeStep++; renderTraceStep(); }
+    else stopPlay();
+  }, 800);
+};
+document.addEventListener('keydown', e => {
+  if (!document.getElementById('pane-trace').classList.contains('active')) return;
+  if (e.key === 'ArrowLeft') { stopPlay(); activeStep--; renderTraceStep(); }
+  else if (e.key === 'ArrowRight') { stopPlay(); activeStep++; renderTraceStep(); }
+});
+
+// MBT Repro
+function renderRepro() {
+  const rep = BUNDLE.repro;
+  if (!rep || !rep.lines || rep.lines.length === 0) return;
+  document.getElementById('repro-section').style.display = 'block';
+  document.getElementById('repro-path').textContent = rep.path;
+  let html = `<table class="spec-tbl"><thead><tr><th>step</th><th>action</th><th>observed state</th><th>divergence</th></tr></thead><tbody>`;
+  rep.lines.forEach((ln, i) => {
+    const act = ln.action ? `${ln.action}(${ln.args ? fmtShort(ln.args) : ''})` : (ln.op || 'init');
+    const div = ln.divergence || ln.expected || ln.error || null;
+    html += `<tr class="${div ? 'row-deleted' : ''}"><td>${i}</td><td><b>${esc(act)}</b></td><td>${esc(fmtShort(ln.state || ln))}</td><td>${div ? esc(JSON.stringify(div)) : 'matched'}</td></tr>`;
+  });
+  html += `</tbody></table>`;
+  document.getElementById('repro-body').innerHTML = html;
+}
+
+// Interactive SVG State Graph
+function summarizeNode(nd) {
+  const st = nd.state || {};
+  const parts = [];
+  for (const [k, v] of Object.entries(st)) {
+    if (parts.length >= 2) break;
+    if (typeof v !== 'object' || v === null) parts.push(`${k}=${v}`);
+    else if (Array.isArray(v)) parts.push(`${k}[${v.length}]`);
+    else parts.push(`${k}{${Object.keys(v).length}}`);
+  }
+  return parts.join(', ') || `S${nd.id}`;
+}
+
+function renderGraph() {
+  const g = BUNDLE.graph || { nodes: [], edges: [] };
+  document.getElementById('graph-meta').textContent = `${g.nodes.length} states, ${g.edges.length} edges${g.truncated ? ` (subset of ${g.totalDistinct})` : ''}`;
+  if (g.nodes.length === 0) {
+    document.getElementById('graph-wrap').innerHTML = '<div class="empty-note" style="padding:16px">No reachable states.</div>';
+    return;
+  }
+  const depth = {};
+  const q = [];
+  g.nodes.forEach(n => { if (n.isInit) { depth[n.id] = 0; q.push(n.id); } });
+  if (q.length === 0) { depth[g.nodes[0].id] = 0; q.push(g.nodes[0].id); }
+  const adj = {};
+  g.edges.forEach(e => { (adj[e.from] = adj[e.from] || []).push(e.to); });
+  while (q.length) {
+    const u = q.shift();
+    (adj[u] || []).forEach(v => { if (depth[v] === undefined) { depth[v] = depth[u] + 1; q.push(v); } });
+  }
+  const layers = {};
+  g.nodes.forEach(n => { const d = depth[n.id] ?? 0; (layers[d] = layers[d] || []).push(n); });
+  const colW = 200, rowH = 74, nodeW = 156, nodeH = 44, pad = 24;
+  const pos = {};
+  let maxX = 420, maxY = 260;
+  Object.keys(layers).sort((a,b) => a - b).forEach(d => {
+    layers[d].forEach((n, idx) => {
+      const x = pad + Number(d) * colW, y = pad + idx * rowH;
+      pos[n.id] = { x, y };
+      maxX = Math.max(maxX, x + nodeW + pad);
+      maxY = Math.max(maxY, y + nodeH + pad);
+    });
+  });
+
+  let svg = `<svg width="${maxX}" height="${maxY}" viewBox="0 0 ${maxX} ${maxY}" style="display:block">
+    <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--ink-muted)"/></marker></defs>`;
+  g.edges.forEach(e => {
+    const a = pos[e.from], b = pos[e.to];
+    if (!a || !b) return;
+    if (e.from === e.to) {
+      svg += `<path d="M ${a.x+nodeW-16} ${a.y} C ${a.x+nodeW+16} ${a.y-24}, ${a.x+nodeW+26} ${a.y+10}, ${a.x+nodeW} ${a.y+16}" fill="none" stroke="var(--rule-strong)" stroke-width="1.3" marker-end="url(#arr)"/>`;
+    } else {
+      const x1 = a.x + nodeW, y1 = a.y + nodeH/2, x2 = b.x, y2 = b.y + nodeH/2, mx = (x1 + x2)/2;
+      svg += `<path d="M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}" fill="none" stroke="var(--rule-strong)" stroke-width="1.3" marker-end="url(#arr)"/>`;
+      svg += `<text x="${mx}" y="${(y1+y2)/2 - 4}" text-anchor="middle" fill="var(--ink-muted)" font-size="10" font-family="var(--mono)">${esc(e.action)}</text>`;
+    }
+  });
+  g.nodes.forEach(n => {
+    const p = pos[n.id];
+    const fail = (n.laws || []).some(l => !l.ok);
+    const stroke = fail ? 'var(--err)' : (n.isInit ? 'var(--ok)' : 'var(--rule-strong)');
+    const fill = fail ? 'var(--err-soft)' : (n.isInit ? 'var(--ok-soft)' : 'var(--surface)');
+    svg += `<g class="g-node" data-nid="${n.id}">
+      <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="5" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>
+      <text x="${p.x+10}" y="${p.y+17}" fill="var(--ink)" font-size="11.5" font-weight="700" font-family="var(--mono)">S${n.id}${n.isInit ? ' (Init)' : ''}</text>
+      <text x="${p.x+10}" y="${p.y+33}" fill="var(--ink-muted)" font-size="10.5" font-family="var(--mono)">${esc(summarizeNode(n).slice(0, 20))}</text>
+    </g>`;
+  });
+  svg += `</svg>`;
+  const wrap = document.getElementById('graph-wrap');
+  wrap.innerHTML = svg;
+
+  function selectNode(nid) {
+    const nd = g.nodes.find(x => x.id === nid);
+    if (!nd) return;
+    document.getElementById('node-title').textContent = `State S${nd.id}`;
+    document.getElementById('node-note').textContent = nd.isInit ? 'initial' : '';
+    renderLedger(document.getElementById('node-body'), nd.state, null, null, nd.laws);
+  }
+  wrap.querySelectorAll('.g-node').forEach(el => el.addEventListener('click', () => selectNode(Number(el.dataset.nid))));
+  selectNode(g.nodes[0].id);
+}
+
+// Laws, coverage & mutation
+function renderLawsAndAudit() {
+  const laws = BUNDLE.laws || [];
+  const ck = BUNDLE.check || {};
+  document.getElementById('laws-count').textContent = `${laws.length} total`;
+  document.getElementById('laws-list').innerHTML = laws.length === 0
+    ? '<div class="empty-note">No laws declared in this spec.</div>'
+    : laws.map(l => {
+      const violated = ck.violationName === l.name;
+      return `<div class="law-item">
+        <div class="law-head">
+          <span class="law-name">${esc(l.name)}${l.alwaysStep ? '<span class="law-tag">(step law)</span>' : ''}</span>
+          <span class="law-status ${violated ? 'err' : 'ok'}">${violated ? 'Violated' : 'Holds'}</span>
+        </div>
+        ${l.expr ? `<pre class="code">${esc(l.expr)}</pre>` : ''}
+      </div>`;
+    }).join('');
+
+  const hits = ck.actionHits || {};
+  const deadSet = new Set(ck.deadActions || []);
+  const actions = BUNDLE.actions || [];
+  const maxH = Math.max(1, ...Object.values(hits));
+  document.getElementById('cov-summary').textContent = `${actions.length - deadSet.size}/${actions.length} reached`;
+  document.getElementById('cov-bars').innerHTML = actions.map(a => {
+    const h = hits[a.name] || 0;
+    const dead = deadSet.has(a.name) || h === 0;
+    const pct = dead ? 100 : Math.max(4, Math.round(h * 100 / maxH));
+    return `<div class="cov-row">
+      <span class="cov-name" title="${esc(a.name)}">${esc(a.name)}${a.isFault ? ' (fault)' : ''}</span>
+      <div class="cov-track"><div class="cov-fill ${dead ? 'dead' : ''}" style="width:${pct}%"></div></div>
+      <span class="cov-num ${dead ? 'dead' : ''}">${dead ? 'dead' : h.toLocaleString()}</span>
+    </div>`;
+  }).join('');
+
+  renderMutation(BUNDLE.mutation);
+}
+
+function renderMutation(mut) {
+  const actDiv = document.getElementById('mut-actions');
+  if (BUNDLE.mode === 'studio') {
+    actDiv.innerHTML = `<button class="ctrl primary" id="btn-run-mut">Run mutation audit</button>`;
+    document.getElementById('btn-run-mut').onclick = async () => {
+      const b = document.getElementById('btn-run-mut');
+      b.disabled = true; b.textContent = 'Running…';
+      try {
+        const res = await fetch('/api/audit', { method: 'POST' });
+        const d = await res.json();
+        BUNDLE.mutation = d.mutation;
+        renderMutation(d.mutation);
+        renderMasthead();
+      } finally { b.disabled = false; b.textContent = 'Run mutation audit'; }
+    };
+  } else {
+    actDiv.innerHTML = mut ? `<span class="section-note">${mut.killed} killed, ${mut.survived} survived, ${mut.evalError} type/eval error</span>` : '';
+  }
+
+  const body = document.getElementById('mut-body');
+  if (!mut) {
+    body.innerHTML = `<div class="empty-note">Run <code>tlz viz --mutate ${esc(BUNDLE.spec?.path || 'model.tlz')}</code> to include mutation testing.</div>`;
+    return;
+  }
+  let html = `<div class="tbl-wrap"><table class="spec-tbl"><thead><tr><th>#</th><th>action</th><th>line</th><th>mutation</th><th>outcome</th><th>caught by</th></tr></thead><tbody>`;
+  (mut.mutants || []).forEach(m => {
+    const col = m.outcome === 'killed' ? 'var(--ok)' : (m.outcome === 'survived' ? 'var(--err)' : 'var(--ink-muted)');
+    html += `<tr><td>${m.id}</td><td><b>${esc(m.action)}</b></td><td>${m.line}</td><td>${esc(m.desc)}</td><td style="color:${col};font-weight:600">${esc(m.outcome)}</td><td>${esc(m.law || '—')}</td></tr>`;
+  });
+  html += `</tbody></table></div>`;
+  body.innerHTML = html;
+}
+
+// Live Click-to-Step Studio
+const studioHist = [];
+function initStudio() {
+  const root = document.getElementById('studio-root');
+  if (BUNDLE.mode !== 'studio') {
+    root.innerHTML = `<div class="section-block">
+      <div class="section-head"><h2 class="section-title">Interactive stepping requires a local studio server</h2></div>
+      <p class="empty-note" style="margin:0 0 10px">Start the local server to click through transitions live, check every law on each step, and see failing guard expressions on disabled actions.</p>
+      <pre class="code">tlz studio ${esc(BUNDLE.spec?.path || 'model.tlz')}</pre>
+    </div>`;
+    return;
+  }
+  root.innerHTML = `
+    <div class="timeline-band">
+      <div class="timeline-top">
+        <div class="status-strip" id="st-laws"></div>
+        <div class="transport">
+          <button class="ctrl" id="st-undo">Undo</button>
+          <button class="ctrl" id="st-reset">Reset</button>
+        </div>
+      </div>
+      <div class="rail" id="st-rail"></div>
+    </div>
+    <div class="workbench">
+      <div>
+        <div class="section-block">
+          <div class="section-head"><h2 class="section-title">Available transitions</h2><span class="section-note" id="st-en-cnt"></span></div>
+          <div id="st-enabled"></div>
+        </div>
+        <div class="section-block">
+          <div class="section-head"><h2 class="section-title">Disabled actions</h2><span class="section-note">failing guards</span></div>
+          <div id="st-disabled"></div>
+        </div>
+      </div>
+      <div>
+        <div id="st-domain"></div>
+        <aside class="ledger" id="st-ledger" style="margin-top:16px"></aside>
+      </div>
+    </div>`;
+
+  async function stepTo(stateId, actLabel, prevState) {
+    const res = await fetch('/api/step', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stateId }),
+    });
+    const d = await res.json();
+    if (!d.ok) return;
+    studioHist.push({ stateId: d.stateId, action: actLabel, state: d.state, data: d });
+    renderStudio(prevState);
+  }
+
+  function renderStudio(prevOverride) {
+    const cur = studioHist[studioHist.length - 1];
+    const prev = prevOverride !== undefined ? prevOverride : (studioHist.length > 1 ? studioHist[studioHist.length - 2].state : null);
+    const d = cur.data;
+
+    document.getElementById('st-undo').disabled = studioHist.length <= 1;
+    document.getElementById('st-laws').innerHTML = (d.laws || []).map(l =>
+      `<span class="status-item"><span class="dot ${l.ok ? 'ok' : 'err'}"></span>${esc(l.name)}</span>`
+    ).join('') || '<span class="empty-note">No state laws</span>';
+
+    const rail = document.getElementById('st-rail');
+    rail.innerHTML = studioHist.map((h, i) =>
+      `<button class="rail-node ${i < studioHist.length - 1 ? 'passed' : 'active'}" data-hi="${i}"><span class="rail-dot"></span><span class="rail-act">${esc(h.action || 'Init')}</span><span class="rail-idx">step ${i}</span></button>`
+    ).join('');
+    rail.querySelectorAll('.rail-node').forEach(el => el.onclick = () => {
+      studioHist.length = Number(el.dataset.hi) + 1;
+      renderStudio();
+    });
+
+    // Group transitions by action name for clean scannability
+    const groups = {};
+    (d.transitions || []).forEach((t, idx) => {
+      (groups[t.action] = groups[t.action] || []).push({ t, idx });
+    });
+    document.getElementById('st-en-cnt').textContent = `${(d.transitions || []).length} enabled`;
+    const enEl = document.getElementById('st-enabled');
+    if ((d.transitions || []).length === 0) {
+      enEl.innerHTML = '<div class="status-item" style="color:var(--err)"><span class="dot err"></span>Deadlock: no enabled transitions from this state.</div>';
+    } else {
+      enEl.innerHTML = Object.entries(groups).map(([aname, items]) => `
+        <div class="studio-group">
+          <div class="studio-group-hdr"><span>${esc(aname)}</span><span class="section-note">${items.length}</span></div>
+          <div class="studio-chips">${items.map(({ t, idx }) => {
+            const label = (t.args && t.args.length) ? `(${t.args.join(', ')})` : 'fire';
+            return `<button class="fire-btn" data-ti="${idx}" title="Changes: ${esc(t.changed.join(', ') || 'none')}">${esc(label)}</button>`;
+          }).join('')}</div>
+        </div>`).join('');
+      enEl.querySelectorAll('.fire-btn').forEach(btn => btn.onclick = () => {
+        const t = d.transitions[Number(btn.dataset.ti)];
+        const argStr = (t.args && t.args.length) ? `(${t.args.join(', ')})` : '';
+        stepTo(t.nextStateId, `${t.action}${argStr}`, d.state);
+      });
+    }
+
+    const disEl = document.getElementById('st-disabled');
+    disEl.innerHTML = (d.disabledActions || []).length === 0
+      ? '<div class="empty-note">All actions are enabled from this state.</div>'
+      : d.disabledActions.map(da => `<div class="disabled-item">
+          <div><b>${esc(da.action)}</b></div>
+          ${(da.failedGuards || []).slice(0, 3).map(g => `<div class="guard-fail">${esc(g.expr)} = ${esc(g.value)}</div>`).join('') || '<div class="guard-fail">No parameter binding satisfies guards</div>'}
+        </div>`).join('');
+
+    renderDomainColumn(document.getElementById('st-domain'), d.state, prev, studioHist.map(h => ({ state: h.state })), (d.laws || []).some(l => !l.ok));
+    renderLedger(document.getElementById('st-ledger'), d.state, prev, cur.action, null);
+  }
+
+  document.getElementById('st-undo').onclick = () => { if (studioHist.length > 1) { studioHist.pop(); renderStudio(); } };
+  document.getElementById('st-reset').onclick = () => { studioHist.length = 0; stepTo(0, 'Init', null); };
+  if ((BUNDLE.initialStates || []).length > 0) stepTo(BUNDLE.initialStates[0].stateId, 'Init', null);
+}
+
+if (BUNDLE) {
+  renderMasthead();
+  initTraces();
+  renderRepro();
+  renderGraph();
+  renderLawsAndAudit();
+  initStudio();
+  if (BUNDLE.mode === 'studio') document.getElementById('tab-studio').click();
+}
+</script>
+</body>
+</html>

@@ -215,9 +215,17 @@ set -e
 test "$rc" -eq 15
 python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="audit-failed" and d["kind"]=="unreachable-witness", d' "$j_bw"
 
-# 6e. --strict-pack fails on dynamic Seq (JobQueue has Seq[Job, max: 3]) -> exit 150
+# 6e. --strict-pack fails on oversized dynamic Seq (max > 64 falls back to heap Seq) -> exit 150
+cat > "$TMP/huge_seq.tlz" <<'EOF'
+spec HugeSeq:
+  state:
+    q : Seq[1..2, max: 100] = []
+  on push:
+    when q.len < 2
+    q.push(1)
+EOF
 set +e
-j_sp=$("$TLZ" check -json -deadlock -compiled --strict-pack "$ROOT/tests/tlz/JobQueue.tlz" | tail -1)
+j_sp=$("$TLZ" check -json -deadlock -compiled --strict-pack "$TMP/huge_seq.tlz" | tail -1)
 rc=$?
 set -e
 test "$rc" -eq 150
@@ -466,5 +474,161 @@ rc=$?
 set -e
 test "$rc" -eq 13
 python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="action-property", d' "$j_pb"
+
+echo "[10/10] Testing Tier 1 fixes: BoundedSeq --strict-pack, compiled Table JSON unwrap, Option/Seq lint & methods, audit source-mapping..."
+# 1. BoundedSeq passes --strict-pack and matches interp state counts identically
+j_jq_c=$("$TLZ" check -json --strict-pack -compiled -deadlock "$ROOT/tests/tlz/JobQueue.tlz" | tail -1)
+j_jq_i=$("$TLZ" check -json -interp -deadlock "$ROOT/tests/tlz/JobQueue.tlz" | tail -1)
+python3 -c '
+import sys, json
+c, i = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert c["status"] == "ok" and c["path"] == "compiled", c
+assert i["status"] == "ok" and i["path"] == "interp", i
+assert c["distinct"] == i["distinct"] and c["generated"] == i["generated"], (c, i)
+' "$j_jq_c" "$j_jq_i"
+
+# 2. let _ = ..., standalone pop_front/pop_back, pop_back let, and .slice() work in both interp and --strict-pack compiled
+cat > "$TMP/SeqOps.tlz" <<'EOF'
+spec SeqOps:
+  state:
+    q : Seq[1..3, max: 3] = []
+    last_v : 0..3 = 0
+  on push_v(v in 1..3):
+    when q.len < 3
+    q.push(v)
+  on drop_front_stmt:
+    when q.len > 0
+    q.pop_front()
+  on drop_front_discard:
+    when q.len > 0
+    let _ = q.pop_front()
+  on pop_back_let:
+    when q.len > 0
+    let x = q.pop_back()
+    last_v = x
+  on drop_back_stmt:
+    when q.len > 0
+    q.pop_back()
+  on keep_prefix:
+    when q.len >= 2
+    q = q.slice(1, q.len - 1)
+  witness reached_pop: last_v == 3
+  law bounded: q.len <= 3
+EOF
+j_so_c=$("$TLZ" check -json --strict-pack -compiled "$TMP/SeqOps.tlz" | tail -1)
+j_so_i=$("$TLZ" check -json -interp "$TMP/SeqOps.tlz" | tail -1)
+python3 -c '
+import sys, json
+c, i = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert c["status"] == "ok" and i["status"] == "ok", (c, i)
+assert c["distinct"] == i["distinct"] and c["generated"] == i["generated"], (c, i)
+' "$j_so_c" "$j_so_i"
+
+# 3. Compiled mode unwraps Table[K, V] SurfaceMap cleanly in JSON traces (no __present/__val leak)
+cat > "$TMP/TableTrace.tlz" <<'EOF'
+spec TableTrace:
+  const Seat = {:window, :aisle}
+  const Guest = {:ada, :bea}
+  state:
+    booked : Table[Seat, Guest] = {=>}
+  on reserve(s in Seat, g in Guest):
+    when s not in booked
+    booked[s] = g
+EOF
+set +e
+j_tt=$("$TLZ" check -json --strict-pack -compiled "$TMP/TableTrace.tlz" | tail -1)
+rc=$?
+set -e
+test "$rc" -eq 11
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "deadlock" and d["path"] == "compiled", d
+assert d["trace"][0]["state"]["booked"] == {}, d["trace"][0]
+last = d["trace"][-1]["state"]["booked"]
+assert set(last.keys()) == {"window", "aisle"}, last
+assert all(isinstance(v, str) for v in last.values()), last
+' "$j_tt"
+
+# 4. Static lint catches Option[T] = :none, collection literal mismatches, and unknown variant tag in init
+cat > "$TMP/OptBadInit.tlz" <<'EOF'
+spec OptBadInit:
+  state:
+    v : Option[1..2] = :none
+  on set_v:
+    v = Some(1)
+EOF
+set +e
+j_obi=$("$TLZ" lint -json "$TMP/OptBadInit.tlz" | tail -1)
+rc=$?
+set -e
+test "$rc" -eq 150
+python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="setup-error" and "None" in (d.get("hint") or ""), d' "$j_obi"
+
+# 5. tlz audit --mutate reports single-action name + .tlz line and skips dead const-guarded branches
+cat > "$TMP/AuditMap.tlz" <<'EOF'
+spec AuditMap:
+  const Wrap = false
+  state:
+    x : 0..3 = 0
+  on move_x:
+    when x < 2
+    let nx = if Wrap then (x + 1) % 4 else x + 1
+    x = nx
+  witness reaches_two: x == 2
+  law never_three: x <= 2
+  check safe: Wrap = false
+EOF
+j_am=$("$TLZ" audit -json --mutate -profile safe "$TMP/AuditMap.tlz" | tail -1)
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "ok", d
+muts = d["mutation"]["mutants"]
+assert len(muts) > 0, d
+assert all(m["action"] == "move_x" and m["line"] == 5 for m in muts), muts
+assert d["mutation"]["survived"] == 0, d
+' "$j_am"
+
+# 6. tlz guide documents match arms with colon, Option None/Some, and 1-indexed Seq
+"$TLZ" guide | grep -q "match\` arms use \`case Pat:\`"
+"$TLZ" guide | grep -q "Option\[T\]"
+"$TLZ" guide | grep -q "1-indexed"
+
+echo "[11/11] Testing tlz viz (single-file HTML + --mutate + --repro) and tlz studio (live HTTP click-to-step + why-not)..."
+printf '{"op":"reset","state":{"wallet":{"b1":20,"b2":20},"orders":{}}}\n{"action":"checkout","args":{"id":1},"state":{"wallet":{"b1":10,"b2":20},"orders":{}},"divergence":{"kind":"state-mismatch"}}\n' > "$TMP/repro.jsonl"
+j_vz=$("$TLZ" viz -json -deadlock --repro "$TMP/repro.jsonl" -out "$TMP/mkt.viz.html" "$ROOT/tests/tlz/market/model.tlz" | tail -1)
+python3 -c '
+import sys, json, re
+d = json.loads(sys.argv[1])
+assert d["status"] == "ok" and d["bytes"] > 10000, d
+html = open(d["out"]).read()
+m = re.search(r"const BUNDLE = (.*?);\n", html)
+assert m, "missing embedded BUNDLE"
+b = json.loads(m.group(1))
+assert b["spec"]["name"] == "Marketplace" and b["check"]["status"] == "ok", b
+assert any(w["name"] == "can_fulfill" and len(w["trace"]) >= 2 for w in b["witnesses"]), b["witnesses"]
+assert b["repro"] is not None and len(b["repro"]["lines"]) == 2, b["repro"]
+' "$j_vz"
+
+# Live studio HTTP API test (/api/health, /, /api/step)
+"$TLZ" studio -port 17429 -deadlock "$ROOT/tests/tlz/market/model.tlz" > "$TMP/studio.log" 2>&1 &
+ST_PID=$!
+for _ in $(seq 1 40); do
+  if curl -fsS http://127.0.0.1:17429/api/health >/dev/null 2>&1; then break; fi
+  sleep 0.2
+done
+st_h=$(curl -fsS http://127.0.0.1:17429/api/health)
+st_0=$(curl -fsS -X POST http://127.0.0.1:17429/api/step -H 'content-type: application/json' -d '{"stateId":0}')
+kill "$ST_PID" 2>/dev/null || true
+wait "$ST_PID" 2>/dev/null || true
+python3 -c '
+import sys, json
+h, d = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert h["ok"] is True and h["mode"] == "studio", h
+assert d["ok"] is True and d["transitions"][0]["action"] == "checkout", d
+dis = [x["action"] for x in d["disabledActions"]]
+assert "checkout" not in dis and "fulfill" in dis, dis
+' "$st_h" "$st_0"
 
 echo "ALL .tlz v0.7.0 END-TO-END TESTS PASSED!"
