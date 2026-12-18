@@ -261,8 +261,44 @@ const Site = struct {
     line: u32,
 };
 
+fn evalConstBool(pr: *const prep.Prep, n: *const ast.Node, depth: u32) ?bool {
+    if (depth > 8) return null;
+    return switch (n.data) {
+        .boolean => |b| b,
+        .ident => |id| switch (id.ref) {
+            .constant => |ci| if (ci < pr.p.consts.len and pr.p.consts[ci] == .boolean) pr.p.consts[ci].boolean else null,
+            .op => |def| if (def.params.len == 0) evalConstBool(pr, def.body, depth + 1) else null,
+            else => null,
+        },
+        .unop => |u| if (u.op == .lnot)
+            if (evalConstBool(pr, u.e, depth + 1)) |b| !b else null
+        else
+            null,
+        .conj => |xs| blk: {
+            var all_true = true;
+            for (xs) |x| {
+                const v = evalConstBool(pr, x, depth + 1);
+                if (v == false) break :blk false;
+                if (v != true) all_true = false;
+            }
+            break :blk if (all_true) true else null;
+        },
+        .disj => |xs| blk: {
+            var all_false = true;
+            for (xs) |x| {
+                const v = evalConstBool(pr, x, depth + 1);
+                if (v == true) break :blk true;
+                if (v != false) all_false = false;
+            }
+            break :blk if (all_false) false else null;
+        },
+        else => null,
+    };
+}
+
 fn collectMutantSites(
     a: std.mem.Allocator,
+    pr: *const prep.Prep,
     n: *const ast.Node,
     action_name: []const u8,
     out: *std.ArrayList(Site),
@@ -274,8 +310,8 @@ fn collectMutantSites(
         .conj => |xs| {
             for (xs) |x| {
                 if (out.items.len >= limit) return;
-                // Pure guard conjunct (no primes / UNCHANGED) -> drop guard (replace with TRUE)
-                if (!hasPrime(x) and x.data != .boolean) {
+                // Pure guard conjunct (no primes / UNCHANGED, not a static constant) -> drop guard (replace with TRUE)
+                if (!hasPrime(x) and x.data != .boolean and evalConstBool(pr, x, 0) == null) {
                     const tr = try a.create(ast.Node);
                     tr.* = .{ .line = x.line, .data = .{ .boolean = true } };
                     try out.append(a, .{
@@ -287,19 +323,30 @@ fn collectMutantSites(
                         .line = x.line,
                     });
                 }
-                try collectMutantSites(a, x, action_name, out, limit, depth + 1);
+                try collectMutantSites(a, pr, x, action_name, out, limit, depth + 1);
             }
         },
-        .disj => |xs| for (xs) |x| try collectMutantSites(a, x, action_name, out, limit, depth + 1),
-        .exists => |q| try collectMutantSites(a, q.body, action_name, out, limit, depth + 1),
+        .disj => |xs| for (xs) |x| try collectMutantSites(a, pr, x, action_name, out, limit, depth + 1),
+        .exists => |q| try collectMutantSites(a, pr, q.body, action_name, out, limit, depth + 1),
         .let => |l| {
-            for (l.defs) |d| try collectMutantSites(a, d.body, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, l.body, action_name, out, limit, depth + 1);
+            for (l.defs) |d| try collectMutantSites(a, pr, d.body, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, l.body, action_name, out, limit, depth + 1);
         },
         .if_ => |x| {
-            try collectMutantSites(a, x.c, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, x.t, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, x.e, action_name, out, limit, depth + 1);
+            // Skip unreachable constant-folded branches (e.g. `if FeatureFlag then ... else ...`
+            // when FeatureFlag is FALSE in the active check profile) so dead code doesn't produce
+            // spurious surviving mutants.
+            if (evalConstBool(pr, x.c, 0)) |cb| {
+                if (cb) {
+                    try collectMutantSites(a, pr, x.t, action_name, out, limit, depth + 1);
+                } else {
+                    try collectMutantSites(a, pr, x.e, action_name, out, limit, depth + 1);
+                }
+                return;
+            }
+            try collectMutantSites(a, pr, x.c, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, x.t, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, x.e, action_name, out, limit, depth + 1);
         },
         .binop => |b| {
             if (flipBinop(b.op)) |fl| {
@@ -316,8 +363,8 @@ fn collectMutantSites(
                     });
                 }
             }
-            try collectMutantSites(a, b.l, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, b.r, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, b.l, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, b.r, action_name, out, limit, depth + 1);
         },
         else => {},
     }
@@ -432,21 +479,27 @@ fn generateMutants(a: std.mem.Allocator, pr: *prep.Prep, max_mutants: usize) ![]
             expanded.data.disj;
         for (expanded.data.disj, 0..) |branch, bi| {
             const aname = if (bi < orig_disj.len) branchName(orig_disj[bi]) else "Next";
-            try collectMutantSites(a, branch, aname, &sites, max_mutants, 0);
+            try collectMutantSites(a, pr, branch, aname, &sites, max_mutants, 0);
         }
     } else {
-        try collectMutantSites(a, expanded, "Next", &sites, max_mutants, 0);
+        const orig_root = if (pr.p.next.data == .ident and pr.p.next.data.ident.ref == .op)
+            pr.p.next.data.ident.ref.op.body
+        else
+            pr.p.next;
+        const aname = branchName(orig_root);
+        try collectMutantSites(a, pr, expanded, aname, &sites, max_mutants, 0);
     }
 
     var out = try a.alloc(MutantSpec, sites.items.len);
     for (sites.items, 0..) |st, i| {
         const cloned = try cloneWithSub(a, expanded, st.target, st.replacement);
+        const mapped_line = if (pr.surface) |*sm| (sm.actionLine(st.action) orelse st.line) else st.line;
         out[i] = .{
             .id = @intCast(i + 1),
             .action = st.action,
             .kind = st.kind,
             .desc = st.desc,
-            .line = st.line,
+            .line = mapped_line,
             .node = cloned,
         };
     }

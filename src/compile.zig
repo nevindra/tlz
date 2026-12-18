@@ -1566,6 +1566,7 @@ pub const Compiler = struct {
         const vname = c.p.var_names[i];
         if (c.var_pack_zt[i] == null) return c.pr("{s}.@\"{s}\"", .{ src, vname });
         if (c.vty[i].* == .int) return c.pr("@as(i64, {s}.@\"{s}\")", .{ src, vname });
+        if (c.vty[i].* == .seq) return c.pr("{s}.@\"{s}\".slice()", .{ src, vname });
         return c.pr("rt.unpackVal({s}, {s}.@\"{s}\")", .{ try c.zt(c.vty[i]), src, vname });
     }
 
@@ -5740,6 +5741,7 @@ const PackBounds = struct {
     var_b: []IntBounds,
     fn_b: []IntBounds,
     fn2_b: []IntBounds,
+    seq_max: []?u32,
     field_b: std.AutoHashMapUnmanaged(u64, IntBounds) = .empty,
 
     fn addField(pb: *PackBounds, a: std.mem.Allocator, vi: u32, fid: u32, val: i64) !void {
@@ -5749,6 +5751,42 @@ const PackBounds = struct {
         gop.value_ptr.add(val);
     }
 };
+
+fn collectSeqMaxBounds(c: *Compiler, n: *Node, depth: u32, seq_max: []?u32) void {
+    if (depth > 16) return;
+    switch (n.data) {
+        .conj => |xs| for (xs) |x| collectSeqMaxBounds(c, x, depth + 1, seq_max),
+        .ident => |x| if (x.ref == .op and x.ref.op.params.len == 0) collectSeqMaxBounds(c, x.ref.op.body, depth + 1, seq_max),
+        .binop => |b| {
+            // Match `Len(v) <= K` or `Len(v) < K` (and symmetric `K >= Len(v)` / `K > Len(v)`)
+            var len_node: ?*Node = null;
+            var bound_node: ?*Node = null;
+            var strict = false;
+            if ((b.op == .le or b.op == .lt) and b.l.data == .app and b.l.data.app.ref == .builtin and b.l.data.app.ref.builtin == .len) {
+                len_node = b.l;
+                bound_node = b.r;
+                strict = (b.op == .lt);
+            } else if ((b.op == .ge or b.op == .gt) and b.r.data == .app and b.r.data.app.ref == .builtin and b.r.data.app.ref.builtin == .len) {
+                len_node = b.r;
+                bound_node = b.l;
+                strict = (b.op == .gt);
+            }
+            if (len_node) |ln| if (bound_node) |bn| {
+                if (ln.data.app.args.len == 1 and ln.data.app.args[0].data == .ident and ln.data.app.args[0].data.ident.ref == .variable) {
+                    const vi = ln.data.app.args[0].data.ident.ref.variable;
+                    if (c.evalConstNode(bn)) |kv| if (kv == .int) {
+                        const raw = kv.int - @as(i64, if (strict) 1 else 0);
+                        if (raw >= 0 and raw <= 64) {
+                            const cap: u32 = @intCast(raw);
+                            seq_max[vi] = if (seq_max[vi]) |cur| @min(cur, cap) else cap;
+                        }
+                    };
+                }
+            };
+        },
+        else => {},
+    }
+}
 
 fn addBoundTarget(c: *Compiler, lhs0: *Node, val: i64, pb: *PackBounds) Err!void {
     const lhs = if (lhs0.data == .prime) lhs0.data.prime else lhs0;
@@ -6000,6 +6038,20 @@ fn inferPackedZt(c: *Compiler, ty: T, hint0: ?*Node, ib: ?IntBounds, pb: *const 
             }
             return .{ .zt = s.items, .shape = sh_out };
         },
+        .seq => |et| {
+            // Pack bounded top-level `Seq[T, max: N]` (detected via `Len(v) <= N` in TypeOK/invariants)
+            // when element type `et` has no heap pointers. Allocate `max + 1` slots so a 1-step
+            // off-by-one push reports a clean `TypeOK` violation rather than `BitSetOverflow`.
+            if (fn_depth == 0) {
+                if (pb.seq_max[vi]) |cap| {
+                    if (unpackedReason(et) == null) {
+                        const alloc_cap = cap + 1;
+                        return .{ .zt = try c.pr("rt.BoundedSeq({s}, {d})", .{ try c.zt(et), alloc_cap }) };
+                    }
+                }
+            }
+            return null;
+        },
         else => return null,
     }
 }
@@ -6026,7 +6078,8 @@ fn checkStrictPack(c: *Compiler) Err!void {
     if (!c.strict_pack) return;
     var msg: std.ArrayList(u8) = .empty;
     var bad: usize = 0;
-    for (c.vty, c.p.var_names) |t, nm| {
+    for (c.vty, c.p.var_names, 0..) |t, nm, vi| {
+        if (t.* == .seq and c.var_pack_zt[vi] != null and unpackedReason(t.seq) == null) continue;
         if (unpackedReason(t)) |reason| {
             if (bad > 0) try msg.appendSlice(c.a, "; ");
             try msg.print(c.a, "variable '{s}': {s}", .{ nm, reason });
@@ -6058,10 +6111,19 @@ fn inferStatePacking(c: *Compiler) Err!void {
         .var_b = try c.a.alloc(IntBounds, c.vty.len),
         .fn_b = try c.a.alloc(IntBounds, c.vty.len),
         .fn2_b = try c.a.alloc(IntBounds, c.vty.len),
+        .seq_max = try c.a.alloc(?u32, c.vty.len),
     };
     @memset(pb.var_b, .{});
     @memset(pb.fn_b, .{});
     @memset(pb.fn2_b, .{});
+    @memset(pb.seq_max, null);
+    for (c.cands.items) |cd| {
+        if (cd.excluded) continue;
+        if (cd.in_cfg or std.mem.indexOf(u8, cd.name, "TypeOK") != null or std.mem.indexOf(u8, cd.name, "TypeInv") != null) {
+            collectSeqMaxBounds(c, cd.node, 0, pb.seq_max);
+        }
+    }
+    for (c.p.constraints) |cn| collectSeqMaxBounds(c, cn, 0, pb.seq_max);
     try collectPackBounds(c, c.p.init, 0, &pb);
     try collectPackBounds(c, c.p.next, 0, &pb);
     for (c.cands.items) |cd| {
@@ -6156,6 +6218,12 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
             try c.shape(&sh, t);
             try out.print(a, "\"{s}\", ", .{sh.items});
         }
+    }
+    try out.appendSlice(a, "};\n");
+    try out.appendSlice(a, "pub const table_vars = [_]bool{ ");
+    for (0..c.p.var_names.len) |vi| {
+        const is_tbl = vi < c.p.table_vars.len and c.p.table_vars[vi];
+        try out.print(a, "{s}, ", .{if (is_tbl) "true" else "false"});
     }
     try out.appendSlice(a, "};\n\n// the cfg's constants, read at startup\n");
     var load: std.ArrayList(u8) = .empty;

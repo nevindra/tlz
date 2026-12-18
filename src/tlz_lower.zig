@@ -31,12 +31,24 @@ pub const SurfaceMap = struct {
     law_names: []const []const u8 = &.{},
     witness_names: []const []const u8 = &.{},
     action_names: []const []const u8 = &.{},
+    action_lines: []const u32 = &.{},
     fault_names: []const []const u8 = &.{},
+    fault_lines: []const u32 = &.{},
     has_constraints: bool = false,
 
     pub fn isTableVar(sm: *const SurfaceMap, name: []const u8) bool {
         for (sm.vars) |v| if (std.mem.eql(u8, v.name, name)) return v.is_table;
         return false;
+    }
+
+    pub fn actionLine(sm: *const SurfaceMap, name: []const u8) ?u32 {
+        for (sm.action_names, 0..) |nm, i| {
+            if (std.mem.eql(u8, nm, name) and i < sm.action_lines.len) return sm.action_lines[i];
+        }
+        for (sm.fault_names, 0..) |nm, i| {
+            if (std.mem.eql(u8, nm, name) and i < sm.fault_lines.len) return sm.fault_lines[i];
+        }
+        return null;
     }
 };
 
@@ -101,6 +113,11 @@ const Lowerer = struct {
     fn fresh(l: *Lowerer, prefix: []const u8) ![]const u8 {
         l.uniq += 1;
         return std.fmt.allocPrint(l.a, "__{s}_{d}", .{ prefix, l.uniq });
+    }
+
+    fn safeLetName(l: *Lowerer, name: []const u8) Err![]const u8 {
+        if (std.mem.eql(u8, name, "_")) return l.fresh("discard");
+        return name;
     }
 
     fn fail(l: *Lowerer, line: u32, col: u32, comptime fmt: []const u8, args: anytype) Err {
@@ -439,8 +456,9 @@ const Lowerer = struct {
                 if (l.resolveExprType(le.val, 0)) |lty| {
                     try l.local_types.append(l.a, .{ .name = le.name, .ty = lty });
                 }
+                const lname = try l.safeLetName(le.name);
                 return std.fmt.allocPrint(l.a, "(LET {s} == {s} IN {s})", .{
-                    le.name,
+                    lname,
                     val_s,
                     try l.lowerExpr(le.body, env),
                 });
@@ -612,6 +630,15 @@ const Lowerer = struct {
                         try s.append(l.a, ')');
                     }
                     return s.items;
+                }
+                if (cl.callee.data == .field) {
+                    const fd = cl.callee.data.field;
+                    if (std.mem.eql(u8, fd.name, "slice") and cl.args.len == 2) {
+                        const tgt = try l.lowerExpr(fd.target, env);
+                        const lo = try l.lowerExpr(cl.args[0].val, env);
+                        const hi = try l.lowerExpr(cl.args[1].val, env);
+                        return std.fmt.allocPrint(l.a, "SubSeq({s}, {s}, {s})", .{ tgt, lo, hi });
+                    }
                 }
                 return l.fail(e.line, e.col, "unsupported call expression", .{});
             },
@@ -1146,6 +1173,22 @@ const Lowerer = struct {
                 env.written[vi] = true;
                 return;
             }
+            if (std.mem.eql(u8, fd.name, "pop_front") and cl.args.len == 0 and lv.elems.len == 0) {
+                const new_val = try std.fmt.allocPrint(l.a, "Tail({s})", .{env.cur[vi]});
+                const ssa = try l.fresh(vinfo.name);
+                try env.lets.append(l.a, .{ .name = ssa, .expr = new_val });
+                env.cur[vi] = ssa;
+                env.written[vi] = true;
+                return;
+            }
+            if (std.mem.eql(u8, fd.name, "pop_back") and cl.args.len == 0 and lv.elems.len == 0) {
+                const new_val = try std.fmt.allocPrint(l.a, "SubSeq({s}, 1, Len({s}) - 1)", .{ env.cur[vi], env.cur[vi] });
+                const ssa = try l.fresh(vinfo.name);
+                try env.lets.append(l.a, .{ .name = ssa, .expr = new_val });
+                env.cur[vi] = ssa;
+                env.written[vi] = true;
+                return;
+            }
             return l.fail(cl_expr.line, cl_expr.col, "unsupported mutating method '.{s}'", .{fd.name});
         }
         // `step` helper call
@@ -1253,9 +1296,12 @@ const Lowerer = struct {
         defer l.local_types.shrinkRetainingCapacity(saved_locals);
         for (stmts) |s| switch (s.data) {
             .let_ => |le| {
-                try env.lets.append(l.a, .{ .name = le.name, .expr = try l.lowerExpr(le.val, env) });
-                if (l.resolveExprType(le.val, 0)) |lty| {
-                    try l.local_types.append(l.a, .{ .name = le.name, .ty = lty });
+                const lname = try l.safeLetName(le.name);
+                try env.lets.append(l.a, .{ .name = lname, .expr = try l.lowerExpr(le.val, env) });
+                if (!std.mem.eql(u8, le.name, "_")) {
+                    if (l.resolveExprType(le.val, 0)) |lty| {
+                        try l.local_types.append(l.a, .{ .name = le.name, .ty = lty });
+                    }
                 }
             },
             .assign => |as| try l.applyAssign(env, as.target, as.op, as.val),
@@ -1297,19 +1343,39 @@ const Lowerer = struct {
             switch (s.data) {
                 .when => |e| try env.guards.append(l.a, try l.lowerExpr(e, env)),
                 .let_ => |le| {
-                    // Handle pop/pop_front idioms: `let job = queue.pop_front()` or `let job = running.pop(w)`
+                    const lname = try l.safeLetName(le.name);
+                    const is_discard = std.mem.eql(u8, le.name, "_");
+                    // Handle pop/pop_front/pop_back idioms: `let job = queue.pop_front()`, `let last = stack.pop_back()`, or `let job = running.pop(w)`
                     if (le.val.data == .call and le.val.data.call.callee.data == .field) {
                         const fd = le.val.data.call.callee.data.field;
                         if (std.mem.eql(u8, fd.name, "pop_front") and le.val.data.call.args.len == 0) {
                             const lv = try l.resolveLVal(fd.target);
                             const vi = lv.root_var;
                             const cur_q = env.cur[vi];
-                            try env.lets.append(l.a, .{ .name = le.name, .expr = try std.fmt.allocPrint(l.a, "Head({s})", .{cur_q}) });
-                            if (l.resolveExprType(fd.target, 0)) |tty| {
-                                if (tty.data == .seq) try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(tty.data.seq.elem, 0) });
+                            if (!is_discard) {
+                                try env.lets.append(l.a, .{ .name = lname, .expr = try std.fmt.allocPrint(l.a, "Head({s})", .{cur_q}) });
+                                if (l.resolveExprType(fd.target, 0)) |tty| {
+                                    if (tty.data == .seq) try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(tty.data.seq.elem, 0) });
+                                }
                             }
                             const ssa = try l.fresh(l.cs.vars[vi].name);
                             try env.lets.append(l.a, .{ .name = ssa, .expr = try std.fmt.allocPrint(l.a, "Tail({s})", .{cur_q}) });
+                            env.cur[vi] = ssa;
+                            env.written[vi] = true;
+                            continue;
+                        }
+                        if (std.mem.eql(u8, fd.name, "pop_back") and le.val.data.call.args.len == 0) {
+                            const lv = try l.resolveLVal(fd.target);
+                            const vi = lv.root_var;
+                            const cur_q = env.cur[vi];
+                            if (!is_discard) {
+                                try env.lets.append(l.a, .{ .name = lname, .expr = try std.fmt.allocPrint(l.a, "{s}[Len({s})]", .{ cur_q, cur_q }) });
+                                if (l.resolveExprType(fd.target, 0)) |tty| {
+                                    if (tty.data == .seq) try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(tty.data.seq.elem, 0) });
+                                }
+                            }
+                            const ssa = try l.fresh(l.cs.vars[vi].name);
+                            try env.lets.append(l.a, .{ .name = ssa, .expr = try std.fmt.allocPrint(l.a, "SubSeq({s}, 1, Len({s}) - 1)", .{ cur_q, cur_q }) });
                             env.cur[vi] = ssa;
                             env.written[vi] = true;
                             continue;
@@ -1319,16 +1385,18 @@ const Lowerer = struct {
                             const vi = lv.root_var;
                             const cur_t = env.cur[vi];
                             const k = try l.lowerExpr(le.val.data.call.args[0].val, env);
-                            const val_e = if (l.cs.vars[vi].is_table)
-                                try std.fmt.allocPrint(l.a, "{s}[{s}].__val", .{ cur_t, k })
-                            else
-                                try std.fmt.allocPrint(l.a, "{s}[{s}]", .{ cur_t, k });
-                            try env.lets.append(l.a, .{ .name = le.name, .expr = val_e });
-                            if (l.resolveExprType(fd.target, 0)) |tty| {
-                                switch (tty.data) {
-                                    .table => |m| try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(m.v, 0) }),
-                                    .map => |m| try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(m.v, 0) }),
-                                    else => {},
+                            if (!is_discard) {
+                                const val_e = if (l.cs.vars[vi].is_table)
+                                    try std.fmt.allocPrint(l.a, "{s}[{s}].__val", .{ cur_t, k })
+                                else
+                                    try std.fmt.allocPrint(l.a, "{s}[{s}]", .{ cur_t, k });
+                                try env.lets.append(l.a, .{ .name = lname, .expr = val_e });
+                                if (l.resolveExprType(fd.target, 0)) |tty| {
+                                    switch (tty.data) {
+                                        .table => |m| try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(m.v, 0) }),
+                                        .map => |m| try l.local_types.append(l.a, .{ .name = le.name, .ty = l.resolveTypeAlias(m.v, 0) }),
+                                        else => {},
+                                    }
                                 }
                             }
                             const ssa = try l.fresh(l.cs.vars[vi].name);
@@ -1338,9 +1406,11 @@ const Lowerer = struct {
                             continue;
                         }
                     }
-                    try env.lets.append(l.a, .{ .name = le.name, .expr = try l.lowerExpr(le.val, env) });
-                    if (l.resolveExprType(le.val, 0)) |lty| {
-                        try l.local_types.append(l.a, .{ .name = le.name, .ty = lty });
+                    try env.lets.append(l.a, .{ .name = lname, .expr = try l.lowerExpr(le.val, env) });
+                    if (!is_discard) {
+                        if (l.resolveExprType(le.val, 0)) |lty| {
+                            try l.local_types.append(l.a, .{ .name = le.name, .ty = lty });
+                        }
                     }
                 },
                 .pick => |pk| {
@@ -1678,11 +1748,19 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
 
     // Actions & faults
     var action_names: std.ArrayList([]const u8) = .empty;
+    var action_lines: std.ArrayList(u32) = .empty;
     var fault_names: std.ArrayList([]const u8) = .empty;
+    var fault_lines: std.ArrayList(u32) = .empty;
     var next_disj: std.ArrayList([]const u8) = .empty;
 
     for (cs.actions) |act| {
-        if (act.is_fault) try fault_names.append(a, act.name) else try action_names.append(a, act.name);
+        if (act.is_fault) {
+            try fault_names.append(a, act.name);
+            try fault_lines.append(a, act.line);
+        } else {
+            try action_names.append(a, act.name);
+            try action_lines.append(a, act.line);
+        }
         var env = try l.newStateEnv();
         const body_s = try l.lowerStmtList(&env, act.body);
 
@@ -1953,7 +2031,9 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             .law_names = law_names.items,
             .witness_names = witness_names.items,
             .action_names = action_names.items,
+            .action_lines = action_lines.items,
             .fault_names = fault_names.items,
+            .fault_lines = fault_lines.items,
             .has_constraints = cs.constraints.len > 0,
         },
     };

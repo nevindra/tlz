@@ -160,6 +160,79 @@ const Checker = struct {
         }
     }
 
+    /// Static check for obvious literal initializer mismatches so `tlz lint`
+    /// catches agent mistakes (e.g. `:none` for `Option[T]`, `{}` for `Table`,
+    /// typos in enum symbols) before BFS hits `TypeOK`.
+    fn checkInitLiteral(c: *Checker, file: []const u8, var_name: []const u8, ty0: *P.TypeExpr, init_e: *const P.Expr) Err!void {
+        const ty = c.resolveAlias(ty0, 0);
+        switch (ty.data) {
+            .option => {
+                switch (init_e.data) {
+                    .sym => |s| {
+                        const hint: []const u8 = if (std.mem.eql(u8, s, "none"))
+                            "use 'None' (without leading colon) or 'Some(val)' for Option[T]"
+                        else
+                            "initialize Option[T] with 'None' or 'Some(val)'";
+                        return c.fail(file, init_e.line, init_e.col, hint, "invalid initializer ':{s}' for Option variable '{s}'", .{ s, var_name });
+                    },
+                    .num, .boolean, .str, .set_lit, .seq_lit, .map_lit, .rec_lit => {
+                        return c.fail(file, init_e.line, init_e.col, "initialize Option[T] with 'None' or 'Some(val)'", "invalid literal initializer for Option variable '{s}'", .{var_name});
+                    },
+                    .call => |cl| {
+                        if (cl.callee.data == .ident and !std.mem.eql(u8, cl.callee.data.ident, "Some")) {
+                            return c.fail(file, init_e.line, init_e.col, "wrap values in 'Some(...)' or use 'None'", "Option variable '{s}' initialized with '{s}(...)' instead of 'Some(...)'", .{ var_name, cl.callee.data.ident });
+                        }
+                    },
+                    else => {},
+                }
+            },
+            .bool_ => switch (init_e.data) {
+                .num, .str, .sym, .set_lit, .seq_lit, .map_lit, .rec_lit => return c.fail(
+                    file,
+                    init_e.line,
+                    init_e.col,
+                    "use 'true' or 'false' for Bool variables",
+                    "invalid non-boolean initializer for Bool variable '{s}'",
+                    .{var_name},
+                ),
+                else => {},
+            },
+            .set => switch (init_e.data) {
+                .seq_lit => return c.fail(file, init_e.line, init_e.col, "use '{}' for an empty Set (not '[]')", "Set variable '{s}' initialized with a sequence literal", .{var_name}),
+                .map_lit => return c.fail(file, init_e.line, init_e.col, "use '{}' for an empty Set (not '{=>}')", "Set variable '{s}' initialized with a map literal", .{var_name}),
+                .rec_lit => return c.fail(file, init_e.line, init_e.col, "use '{}' for a Set literal", "Set variable '{s}' initialized with a record literal", .{var_name}),
+                else => {},
+            },
+            .seq => switch (init_e.data) {
+                .set_lit => return c.fail(file, init_e.line, init_e.col, "use '[]' for an empty Seq (not '{}')", "Seq variable '{s}' initialized with a set literal", .{var_name}),
+                .map_lit => return c.fail(file, init_e.line, init_e.col, "use '[]' for an empty Seq (not '{=>}')", "Seq variable '{s}' initialized with a map literal", .{var_name}),
+                .rec_lit => return c.fail(file, init_e.line, init_e.col, "use '[]' for a Seq literal", "Seq variable '{s}' initialized with a record literal", .{var_name}),
+                else => {},
+            },
+            .table, .map => switch (init_e.data) {
+                .set_lit => return c.fail(file, init_e.line, init_e.col, "use '{=>}' for an empty Table/Map (not '{}')", "Table/Map variable '{s}' initialized with a set literal", .{var_name}),
+                .seq_lit => return c.fail(file, init_e.line, init_e.col, "use '{=>}' for an empty Table/Map (not '[]')", "Table/Map variable '{s}' initialized with a sequence literal", .{var_name}),
+                else => {},
+            },
+            .variant => |arms| {
+                if (init_e.data == .sym) {
+                    const s = init_e.data.sym;
+                    var found = false;
+                    for (arms) |arm| {
+                        if (arm == .sym and std.mem.eql(u8, arm.sym, s)) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        return c.fail(file, init_e.line, init_e.col, "check the allowed enum tags in the variable's type declaration", "unknown variant tag ':{s}' in initializer for '{s}'", .{ s, var_name });
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+
     fn collectCtors(c: *Checker, out: *std.ArrayList(VariantCtor), type_name: []const u8, ty: *P.TypeExpr) Err!void {
         switch (ty.data) {
             .variant => |arms| for (arms) |arm| switch (arm) {
@@ -196,7 +269,14 @@ const Checker = struct {
                     if (in_step) return c.fail(c.spec_path, s.line, s.col, null, "'pick' is not allowed inside 'step {s}'", .{owner});
                     if (mutated) return c.fail(c.spec_path, s.line, s.col, "place 'pick' before state assignments", "'pick' cannot appear after a state mutation in '{s}'", .{owner});
                 },
-                .let_ => {},
+                .let_ => |le| {
+                    if (le.val.data == .call and le.val.data.call.callee.data == .field) {
+                        const m = le.val.data.call.callee.data.field.name;
+                        if (std.mem.eql(u8, m, "pop_front") or std.mem.eql(u8, m, "pop_back") or std.mem.eql(u8, m, "pop")) {
+                            mutated = true;
+                        }
+                    }
+                },
                 .noop, .reject => {
                     if (!is_last) return c.fail(c.spec_path, s.line, s.col, null, "'{s}' must be the last statement in its branch", .{if (s.data == .noop) "noop" else "reject"});
                     return true;
@@ -370,6 +450,7 @@ pub fn check(
             if (init_e == null) {
                 return ck.fail(spec_path, spec_file.line, spec_file.col, "initialize every observable variable from 'laws' inside 'state:'", "spec '{s}' does not initialize observable '{s}' from '{s}'", .{ spec_file.name, obs.name, lf.name });
             }
+            try ck.checkInitLiteral(spec_path, obs.name, ty, init_e.?);
             const rty = ck.resolveAlias(ty, 0);
             try vars.append(a, .{
                 .name = obs.name,
@@ -394,6 +475,7 @@ pub fn check(
         const ty = st.ty orelse return ck.fail(spec_path, st.line, st.col, "specify ': Type' on state variables not declared in 'observable:'", "state variable '{s}' is missing an explicit type", .{st.name});
         const init_e = st.init orelse return ck.fail(spec_path, st.line, st.col, null, "state variable '{s}' is missing an initial value '= ...'", .{st.name});
         try ck.checkFiniteType(spec_path, st.name, ty, 0);
+        try ck.checkInitLiteral(spec_path, st.name, ty, init_e);
         try ck.collectCtors(&ctors, st.name, ty);
         const rty = ck.resolveAlias(ty, 0);
         try vars.append(a, .{
@@ -418,6 +500,7 @@ pub fn check(
         const ty = it.ty orelse return ck.fail(spec_path, it.line, it.col, null, "internal variable '{s}' must have an explicit type", .{it.name});
         const init_e = it.init orelse return ck.fail(spec_path, it.line, it.col, null, "internal variable '{s}' must have an initial value", .{it.name});
         try ck.checkFiniteType(spec_path, it.name, ty, 0);
+        try ck.checkInitLiteral(spec_path, it.name, ty, init_e);
         try ck.collectCtors(&ctors, it.name, ty);
         const rty = ck.resolveAlias(ty, 0);
         try vars.append(a, .{

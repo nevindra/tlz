@@ -153,6 +153,28 @@ pub fn EnumStr(comptime dom_ptr: *const []const Str, comptime has_models: bool) 
     };
 }
 
+/// Inline fixed-capacity sequence for bounded `Seq[T, max: N]` / `Len(v) <= N`
+/// state variables so they stay on the flat zero-allocation fixed-state fast path.
+pub fn BoundedSeq(comptime Elem: type, comptime max_len: usize) type {
+    return struct {
+        len: u16 = 0,
+        items: [max_len]Elem = @splat(zero(Elem)),
+        pub const is_bounded_seq = true;
+        pub const ElemT = Elem;
+        pub const cap: usize = max_len;
+        pub inline fn slice(self: *const @This()) []const Elem {
+            return self.items[0..self.len];
+        }
+        pub inline fn fromSliceChecked(s: []const Elem) error{BitSetOverflow}!@This() {
+            if (s.len > max_len) return error.BitSetOverflow;
+            var out: @This() = .{};
+            out.len = @intCast(s.len);
+            for (s, 0..) |e, i| out.items[i] = e;
+            return out;
+        }
+    };
+}
+
 pub inline fn asStrVal(v: anytype) Str {
     if (comptime isEnumStr(@TypeOf(v))) return v.toStr();
     return v;
@@ -167,6 +189,9 @@ pub inline fn packVal(comptime Dst: type, v: anytype) error{BitSetOverflow}!Dst 
     }
     if (comptime isEnumStr(Dst) and Src == Str) {
         return Dst.fromStrChecked(v);
+    }
+    if (comptime isBoundedSeq(Dst) and @typeInfo(Src) == .pointer) {
+        return Dst.fromSliceChecked(v);
     }
     if (comptime isDomFn(Dst) and isDomFn(Src)) {
         var out: Dst = undefined;
@@ -615,6 +640,8 @@ pub fn toValS(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, n
                 break :blk .{ .set = out };
             } else if (comptime isDomFn(T)) {
                 break :blk try toValS(Fn(T.Key, T.ValT), sh, a, names, .{ .keys = T.keys(), .vals = &v.vals });
+            } else if (comptime isBoundedSeq(T)) {
+                break :blk try toValS([]const T.ElemT, sh, a, names, v.slice());
             } else if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -877,6 +904,10 @@ fn isDomFn(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_dom_fn");
 }
 
+fn isBoundedSeq(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct" and @hasDecl(T, "is_bounded_seq");
+}
+
 pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
     switch (@typeInfo(T)) {
         .bool => return std.math.order(@intFromBool(a), @intFromBool(b)),
@@ -928,6 +959,9 @@ pub fn cmp(comptime T: type, a: T, b: T) std.math.Order {
                     if (o != .eq) return o;
                 }
                 return .eq;
+            }
+            if (comptime isBoundedSeq(T)) {
+                return cmp([]const T.ElemT, a.slice(), b.slice());
             }
             inline for (s.field_names, s.field_types) |f, FT| {
                 const o = cmp(FT, @field(a, f), @field(b, f));
@@ -983,6 +1017,9 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
                 for (a.vals, b.vals) |x, y| if (!eql(T.ValT, x, y)) return false;
                 return true;
             }
+            if (comptime isBoundedSeq(T)) {
+                return eql([]const T.ElemT, a.slice(), b.slice());
+            }
             inline for (s.field_names, s.field_types) |f, FT| {
                 if (!eql(FT, @field(a, f), @field(b, f))) return false;
             }
@@ -1023,6 +1060,7 @@ pub fn zero(comptime T: type) T {
             if (comptime isWideBitSet(T)) return .{ .words = @splat(0) };
             if (comptime isEnumStr(T)) return .{ .idx = 0 };
             if (comptime isBitSet(T)) return .{ .bits = 0 };
+            if (comptime isBoundedSeq(T)) return .{};
             var v: T = undefined;
             inline for (s.field_names, s.field_types) |f, FT| @field(v, f) = zero(FT);
             return v;
@@ -1084,6 +1122,9 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
                 var x = mix(h, T.dom_len);
                 for (v.vals) |e| x = hash(T.ValT, x, e);
                 return x;
+            }
+            if (comptime isBoundedSeq(T)) {
+                return hash([]const T.ElemT, h, v.slice());
             }
             var x = h;
             if (comptime @hasField(T, "$has")) {
@@ -1231,6 +1272,9 @@ fn encodedLenImpl(comptime T: type, v: T, comptime compact: bool) usize {
                 for (v.vals) |e| n += encodedLenImpl(T.ValT, e, compact);
                 return n;
             }
+            if (comptime isBoundedSeq(T)) {
+                return encodedLenImpl([]const T.ElemT, v.slice(), compact);
+            }
             if (comptime compact and isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -1299,6 +1343,10 @@ fn writeImpl(comptime T: type, out: *std.ArrayList(u8), v: T, comptime compact: 
             }
             if (comptime isDomFn(T)) {
                 for (v.vals) |e| writeImpl(T.ValT, out, e, compact);
+                return;
+            }
+            if (comptime isBoundedSeq(T)) {
+                writeImpl([]const T.ElemT, out, v.slice(), compact);
                 return;
             }
             if (comptime compact and isFn(T)) {
@@ -1399,6 +1447,13 @@ pub const Reader = struct {
                 if (comptime isDomFn(T)) {
                     var res: T = undefined;
                     for (&res.vals) |*x| x.* = try r.readImpl(T.ValT, a, compact);
+                    return res;
+                }
+                if (comptime isBoundedSeq(T)) {
+                    var res: T = .{};
+                    const n: usize = @intCast(r.getVar());
+                    res.len = @intCast(n);
+                    for (0..n) |i| res.items[i] = try r.readImpl(T.ElemT, a, compact);
                     return res;
                 }
                 if (comptime compact and isFn(T)) {
@@ -1820,6 +1875,14 @@ pub fn print(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Write
                 return;
             } else if (comptime isDomFn(T)) {
                 return print(Fn(T.Key, T.ValT), .{ .keys = T.keys(), .vals = &v.vals }, names, w);
+            } else if (comptime isBoundedSeq(T)) {
+                try w.writeAll("<<");
+                for (v.slice(), 0..) |e, i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try print(T.ElemT, e, names, w);
+                }
+                try w.writeAll(">>");
+                return;
             } else if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 // the empty function is <<>>
@@ -1964,6 +2027,7 @@ fn hasIds(comptime T: type) bool {
             if (comptime isEnumStr(T)) break :blk T.may_have_models;
             if (comptime isBitSet(T)) break :blk hasIds(T.Elem);
             if (comptime isDomFn(T)) break :blk hasIds(T.Key) or hasIds(T.ValT);
+            if (comptime isBoundedSeq(T)) break :blk hasIds(T.ElemT);
             inline for (s.field_types) |FT| {
                 if (hasIds(FT)) break :blk true;
             }
@@ -2036,6 +2100,13 @@ pub fn permute(comptime T: type, comptime sh: []const u8, a: std.mem.Allocator, 
                     const ni = indexOf(T.Key, dom, nk).?;
                     out.vals[ni] = try permute(T.ValT, vsh, a, v.vals[i], p);
                 }
+                return out;
+            }
+            if (comptime isBoundedSeq(T)) {
+                const esh = comptime sh[1..][0..shapeEnd(sh[1..])];
+                var out: T = .{};
+                out.len = v.len;
+                for (0..v.len) |i| out.items[i] = try permute(T.ElemT, esh, a, v.items[i], p);
                 return out;
             }
             if (comptime isFn(T)) {
@@ -2200,6 +2271,9 @@ fn invHashT(comptime T: type, comptime sh: []const u8, v: T, self_slot: ?u32, co
                 }
                 return mix(mix(0x77 +% T.dom_len, acc), xr);
             }
+            if (comptime isBoundedSeq(T)) {
+                return invHashT([]const T.ElemT, sh, v.slice(), self_slot, colors, oi);
+            }
             if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -2313,6 +2387,10 @@ fn accumSigsT(comptime T: type, comptime sh: []const u8, v: T, ctx: u64, sigs: [
                         accumSigsT(T.ValT, vsh, val, mix(fc, kh ^ 0x56414c00), sigs, used, colors, oi);
                     }
                 }
+                return;
+            }
+            if (comptime isBoundedSeq(T)) {
+                accumSigsT([]const T.ElemT, sh, v.slice(), ctx, sigs, used, colors, oi);
                 return;
             }
             if (comptime isFn(T)) {
@@ -2649,6 +2727,9 @@ pub fn printS(comptime T: type, comptime sh: []const u8, v: T, names: []const []
             if (comptime isDomFn(T)) {
                 return printS(Fn(T.Key, T.ValT), sh, .{ .keys = T.keys(), .vals = &v.vals }, names, w);
             }
+            if (comptime isBoundedSeq(T)) {
+                return printS([]const T.ElemT, sh, v.slice(), names, w);
+            }
             if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -2761,6 +2842,8 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
                 return;
             } else if (comptime isDomFn(T)) {
                 return printJson(Fn(T.Key, T.ValT), .{ .keys = T.keys(), .vals = &v.vals }, names, w);
+            } else if (comptime isBoundedSeq(T)) {
+                return printJson([]const T.ElemT, v.slice(), names, w);
             } else if (comptime isFn(T)) {
                 const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
                 const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
@@ -2867,6 +2950,57 @@ pub fn printJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.W
         },
         else => @compileError("cannot print " ++ @typeName(T)),
     }
+}
+
+/// Unwraps a `.tlz` `Table[K, V]` lowered function (`[__present |-> TRUE, __val |-> v]`)
+/// into a clean sparse JSON object containing only present entries, matching `format.zig`.
+pub fn printTableJson(comptime T: type, v: T, names: []const []const u8, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (comptime isDomFn(T)) {
+        return printTableEntriesJson(T.Key, T.ValT, T.keys(), &v.vals, names, w);
+    } else if (comptime isFn(T)) {
+        const KT = @typeInfo(@TypeOf(v.keys)).pointer.child;
+        const VT = @typeInfo(@TypeOf(v.vals)).pointer.child;
+        return printTableEntriesJson(KT, VT, v.keys, v.vals, names, w);
+    }
+    return printJson(T, v, names, w);
+}
+
+fn printTableEntriesJson(
+    comptime KT: type,
+    comptime VT: type,
+    keys: []const KT,
+    vals: []const VT,
+    names: []const []const u8,
+    w: *std.Io.Writer,
+) std.Io.Writer.Error!void {
+    if (comptime @typeInfo(VT) == .@"struct" and @hasField(VT, "__present") and @hasField(VT, "__val")) {
+        try w.writeByte('{');
+        var first = true;
+        for (keys, vals) |k, x| {
+            if (!x.__present) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            switch (@typeInfo(KT)) {
+                .int => try w.print("\"{d}\"", .{k}),
+                .@"enum" => try jsonStr(w, names[strId(k)]),
+                else => {
+                    if (comptime isEnumStr(KT)) {
+                        try jsonStr(w, names[strId(k.toStr())]);
+                    } else {
+                        var aw: std.Io.Writer.Allocating = .init(std.heap.smp_allocator);
+                        defer aw.deinit();
+                        try print(KT, k, names, &aw.writer);
+                        try jsonStr(w, aw.written());
+                    }
+                },
+            }
+            try w.writeByte(':');
+            try printJson(@FieldType(VT, "__val"), x.__val, names, w);
+        }
+        try w.writeByte('}');
+        return;
+    }
+    return printJson(Fn(KT, VT), .{ .keys = keys, .vals = vals }, names, w);
 }
 
 // ------------------------------------------------------------------ search
@@ -7202,7 +7336,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                         if (fi > 0) try w.writeByte(',');
                         try jsonStr(w, f);
                         try w.writeByte(':');
-                        try printJson(FT, @field(st, f), S.names, w);
+                        if (comptime @hasDecl(S, "table_vars") and fi < S.table_vars.len and S.table_vars[fi]) {
+                            try printTableJson(FT, @field(st, f), S.names, w);
+                        } else {
+                            try printJson(FT, @field(st, f), S.names, w);
+                        }
                     }
                     try w.writeAll("},\"stateText\":{");
                     inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {
@@ -7338,7 +7476,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                     if (fi > 0) try w.writeByte(',');
                     try jsonStr(w, f);
                     try w.writeByte(':');
-                    try printJson(FT, @field(st, f), S.names, w);
+                    if (comptime @hasDecl(S, "table_vars") and fi < S.table_vars.len and S.table_vars[fi]) {
+                        try printTableJson(FT, @field(st, f), S.names, w);
+                    } else {
+                        try printJson(FT, @field(st, f), S.names, w);
+                    }
                 }
                 try w.writeAll("},\"stateText\":{");
                 inline for (fields.field_names, fields.field_types, 0..) |f, FT, fi| {

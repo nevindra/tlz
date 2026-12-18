@@ -27,10 +27,12 @@ tlz fmt model.tlz                          # canonical 2-space formatting
   - Atomic enum tags: `:working`, `:paid` (leading colon, no space)
   - Data variants: `TitleCase(field: val)` (e.g. `Prepared(rm: r)`)
   - Pure return type: `pure f(x: Int) -> Bool:` (`->` is ONLY for return types; `: Type` is for `pure`/`step` params)
-  - Implication: `a implies b` (`=>` is for maps and `match` arms)
+  - Implication: `a implies b` (`=>` is ONLY for maps/tables; `match` arms use `case Pat:`)
   - Floor integer division: `//`
   - Quantifiers: `all x in S: P`, `any x in S: P`, `no x in S: P`
   - Record spread: `{ ...r, field: new_val }`
+  - `Option[T]` values: `None` (NOT `:none`) and `Some(val)`; pattern match with `case Some(x):` / `case None:`
+  - `Seq` is **1-indexed** (`q[1]..q[q.len]`, matching TLA+): `.len`, `.push(x)`, `.pop_front()`, `.pop_back()`, `.slice(lo, hi)` (both `let x = q.pop_front()` and standalone `q.pop_front()` / `q.pop_back()` are supported)
 - Actions (`on` / `fault`):
   - Parameterized actions bind from domains with `in`, NOT `: Type`: `on add(i in Id, k in Kind):` (also `i, j in Id`).
   - Statements execute sequentially inside a branch (swap with `a, b = b, a`).
@@ -51,11 +53,11 @@ State/observable variables MUST have explicit finite bounds (use constants bound
 - `Bool`, `lo..hi` (e.g. `0..MaxCash`), `:a | :b`, `symmetric Ident`
 - Guard minimum model sizes on `symmetric` sets or constants with `min_check:` (lowers to `ASSUME`):
   - `min_check: Id.len >= 3` (or multi-line `min_check:` block)
-- `{ k1: T1, k2: T2 }`, `Tag(k: T) | :empty`, `Option[T]`
+- `{ k1: T1, k2: T2 }`, `Tag(k: T) | :empty`, `Option[T]` (`Some(val)` / `None`)
 - `Set[T]` (`BitSet` <= 64 / `WideBitSet` <= 512)
 - `Map[K, V]` (inline `DomFn`)
 - `Table[K, V]` (sparse partial map; `k in tbl`, `tbl.delete(k)`, `tbl.keys`, `tbl.values`, reset `tbl = {=>}`; symmetry-safe packed variant `DomFn`)
-- `Seq[T, max: N]` (bounded sequence)
+- `Seq[T, max: N]` (inline packed `BoundedSeq`, 1-indexed `q[1]..q[q.len]`)
 
 ## Minimal Example
 ```ruby
