@@ -29,6 +29,12 @@ pub const stdlib = @import("stdlib.zig");
 pub const hint = @import("hint.zig");
 pub const evalcmd = @import("evalcmd.zig");
 pub const mcp = @import("mcp.zig");
+pub const guide = @import("guide.zig");
+pub const tlz_parse = @import("tlz_parse.zig");
+pub const tlz_type = @import("tlz_type.zig");
+pub const tlz_lower = @import("tlz_lower.zig");
+pub const lock = @import("lock.zig");
+pub const audit = @import("audit.zig");
 
 pub const version = rt.version;
 pub const schema = rt.schema;
@@ -562,4 +568,96 @@ test "issue #54: Partial Order Reduction (Sleep-Set + Ample-Set) soundness" {
     const rdl = try sp_dl.runCheck(io, .{ .workers = 1 });
     try std.testing.expectEqual(check.Outcome.deadlock, rdl.outcome);
     try std.testing.expect(rdl.trace != null and rdl.trace.?.len == 5);
+}
+
+test "tlz v0.1 parse, typecheck, lower, and canonical lock hashing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const src1 =
+        \\# comment ignored by lock
+        \\spec Counter:
+        \\  const Max = 4
+        \\  state:
+        \\    x : 0..Max = 0
+        \\  on inc:
+        \\    when x < Max
+        \\    x += 1
+        \\  witness hits_max: x == Max
+        \\  law bounded: x >= 0 and x <= Max
+        \\  check small: Max = 4
+        \\
+    ;
+    const src2_reformatted =
+        \\spec Counter:
+        \\  const Max = 4
+        \\  state:
+        \\    x : 0..Max = 0
+        \\  on inc:
+        \\    when x < Max
+        \\    x += 1
+        \\  witness hits_max:
+        \\    x == Max
+        \\  law bounded:
+        \\    x >= 0 and x <= Max
+        \\  check small: Max = 4
+        \\
+    ;
+    const src3_weakened =
+        \\spec Counter:
+        \\  const Max = 4
+        \\  state:
+        \\    x : 0..Max = 0
+        \\  on inc:
+        \\    when x < Max
+        \\    x += 1
+        \\  witness hits_max: x == Max
+        \\  law bounded: x >= 0 and x <= 999
+        \\  check small: Max = 4
+        \\
+    ;
+
+    var pd = tlz_parse.Diag{};
+    const f1 = try tlz_parse.parse(a, src1, &pd);
+    const f2 = try tlz_parse.parse(a, src2_reformatted, &pd);
+    const f3 = try tlz_parse.parse(a, src3_weakened, &pd);
+
+    const d1 = try lock.computeDigests(a, &f1, "Counter.tlz");
+    const d2 = try lock.computeDigests(a, &f2, "Counter.tlz");
+    const d3 = try lock.computeDigests(a, &f3, "Counter.tlz");
+
+    // Whitespace & comments must produce identical canonical AST digests
+    try std.testing.expectEqualStrings(&d1.laws[0].digest, &d2.laws[0].digest);
+    try std.testing.expectEqualStrings(&d1.witnesses[0].digest, &d2.witnesses[0].digest);
+    // Semantic weakening MUST change the law digest
+    try std.testing.expect(!std.mem.eql(u8, &d1.laws[0].digest, &d3.laws[0].digest));
+
+    // Typecheck & lower to standard TLA+ and check in interpreter
+    var td = tlz_type.Diag{};
+    const cs = try tlz_type.check(a, &f1, "Counter.tlz", null, null, &td);
+    var ld = tlz_lower.Diag{};
+    const lowered = try tlz_lower.lower(a, &cs, null, &ld);
+
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var sp = try Spec.loadSource(std.testing.allocator, io, lowered.tla_src, lowered.cfg_src, .{ .no_deadlock = true });
+    defer sp.deinit();
+    const res = try sp.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, res.outcome);
+    try std.testing.expectEqual(@as(u64, 5), res.distinct);
+
+    // Unbounded Nat on state variable must be rejected
+    const bad_nat =
+        \\spec Bad:
+        \\  state:
+        \\    x : Nat = 0
+        \\  on inc:
+        \\    x += 1
+        \\
+    ;
+    const fbad = try tlz_parse.parse(a, bad_nat, &pd);
+    try std.testing.expectError(error.TypeFailed, tlz_type.check(a, &fbad, "Bad.tlz", null, null, &td));
 }

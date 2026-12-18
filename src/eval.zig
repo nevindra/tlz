@@ -82,6 +82,8 @@ pub const Program = struct {
     action_constraint_names: []const []const u8 = &.{},
     /// the module's name, for messages
     var_names: []const []const u8 = &.{},
+    /// SurfaceMap: true for `.tlz` `Table[K, V]` variables lowered with `[__present, __val]` slots
+    table_vars: []const bool = &.{},
     err_msg: []const u8 = "",
     err_line: u32 = 0,
     /// the unknown name of an "unknown identifier" error, and a suggestion

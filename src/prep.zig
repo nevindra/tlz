@@ -17,6 +17,10 @@ const evalcmd = @import("evalcmd.zig");
 const hint = @import("hint.zig");
 const format = @import("format.zig");
 const cache = @import("cache.zig");
+const tlz_parse = @import("tlz_parse.zig");
+const tlz_type = @import("tlz_type.zig");
+const tlz_lower = @import("tlz_lower.zig");
+const lock = @import("lock.zig");
 
 const Loc = format.Loc;
 const Rep = format.Rep;
@@ -38,6 +42,10 @@ pub const Opts = struct {
     auto_symmetry: bool = false,
     auto_canonicalize: bool = false,
     por: bool = false,
+    profile: ?[]const u8 = null,
+    require_lock: bool = false,
+    strict_pack: bool = false,
+    skip_lock: bool = false,
 };
 
 /// Everything the interpreter and the compiler need, built from a spec and its cfg.
@@ -54,6 +62,14 @@ pub const Prep = struct {
     order_dep_builtin: ?[]const u8 = null,
     /// tlz eval: the first line of the appended definitions (0: none)
     line_base: u32 = 0,
+    /// `.tlz` surface language metadata (null for `.tla` specs)
+    surface: ?tlz_lower.SurfaceMap = null,
+    tlz_checked: ?*tlz_type.CheckedSpec = null,
+    lowered_tla: ?[]const u8 = null,
+    lowered_cfg: ?[]const u8 = null,
+    lock_status: ?lock.VerifyStatus = null,
+    strict_pack: bool = false,
+    strict_pack_err: bool = false,
 
     pub fn deinit(pr: *Prep) void {
         pr.p.deinit();
@@ -267,22 +283,145 @@ pub fn loadModules(a: std.mem.Allocator, io: std.Io, rep: Rep, spath: []const u8
     return 0;
 }
 
+pub fn resolveTlzLawsFile(
+    a: std.mem.Allocator,
+    io: std.Io,
+    spec_path: []const u8,
+    follows: []const u8,
+    imports: []const []const u8,
+    search_paths: []const []const u8,
+) !?struct { path: []const u8, src: []const u8 } {
+    const dir = std.fs.path.dirname(spec_path);
+    var cands: std.ArrayList([]const u8) = .empty;
+    // 1. Explicit imports first
+    for (imports) |imp| {
+        const with_ext = if (std.mem.endsWith(u8, imp, ".tlz")) imp else try std.fmt.allocPrint(a, "{s}.tlz", .{imp});
+        if (dir) |d| try cands.append(a, try std.fmt.allocPrint(a, "{s}/{s}", .{ d, with_ext }));
+        try cands.append(a, with_ext);
+    }
+    // 2. `<dir>/<follows>.tlz` and `<dir>/LAWS.tlz`
+    if (dir) |d| {
+        try cands.append(a, try std.fmt.allocPrint(a, "{s}/{s}.tlz", .{ d, follows }));
+        try cands.append(a, try std.fmt.allocPrint(a, "{s}/LAWS.tlz", .{d}));
+    } else {
+        try cands.append(a, try std.fmt.allocPrint(a, "{s}.tlz", .{follows}));
+        try cands.append(a, "LAWS.tlz");
+    }
+    for (search_paths) |sp| {
+        try cands.append(a, try std.fmt.allocPrint(a, "{s}/{s}.tlz", .{ sp, follows }));
+        try cands.append(a, try std.fmt.allocPrint(a, "{s}/LAWS.tlz", .{sp}));
+    }
+    for (cands.items) |cand| {
+        const src = std.Io.Dir.cwd().readFileAlloc(io, cand, a, .limited(1 << 24)) catch continue;
+        // Confirm it declares `laws <follows>:` (or matches path)
+        return .{ .path = cand, .src = src };
+    }
+    return null;
+}
+
+/// Loads, parses, type-checks, and optionally lock-checks a `.tlz` spec from disk.
+pub fn loadTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: Rep, spath: []const u8, pr: *Prep) !u8 {
+    const src0 = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 24)) catch
+        return rep.failAt("semantic", 150, .{ .file = spath }, "Cannot read .tlz specification file '{s}'.", .{spath});
+
+    var pdiag = tlz_parse.Diag{};
+    const sf_ptr = try a.create(tlz_parse.File);
+    sf_ptr.* = tlz_parse.parse(a, src0, &pdiag) catch |e| switch (e) {
+        error.ParseFailed => return rep.failAt("parse", 150, .{ .file = spath, .line = pdiag.line, .col = pdiag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, pdiag.line, pdiag.col, pdiag.msg, pdiag.near }),
+        else => return e,
+    };
+
+    var lf_ptr: ?*tlz_parse.File = null;
+    var lf_path: ?[]const u8 = null;
+    if (sf_ptr.follows) |fl| {
+        const found = (try resolveTlzLawsFile(a, io, spath, fl, sf_ptr.imports, o.search_paths)) orelse
+            return rep.failAt("semantic", 150, .{ .file = spath, .line = sf_ptr.line, .hint = "create LAWS.tlz or <LawsName>.tlz next to the spec (or pass -I DIR)" }, "cannot find followed laws module '{s}'", .{fl});
+        var ldiag = tlz_parse.Diag{};
+        const lp = try a.create(tlz_parse.File);
+        lp.* = tlz_parse.parse(a, found.src, &ldiag) catch |e| switch (e) {
+            error.ParseFailed => return rep.failAt("parse", 150, .{ .file = found.path, .line = ldiag.line, .col = ldiag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ found.path, ldiag.line, ldiag.col, ldiag.msg, ldiag.near }),
+            else => return e,
+        };
+        lf_ptr = lp;
+        lf_path = found.path;
+    }
+
+    var tdiag = tlz_type.Diag{};
+    const cs_ptr = try a.create(tlz_type.CheckedSpec);
+    cs_ptr.* = tlz_type.check(a, sf_ptr, spath, lf_ptr, lf_path, &tdiag) catch |e| switch (e) {
+        error.TypeFailed => return rep.failAt("semantic", 150, .{ .file = tdiag.file, .line = tdiag.line, .col = tdiag.col, .hint = tdiag.hint }, "{s}:{d}:{d}: {s}", .{ tdiag.file, tdiag.line, tdiag.col, tdiag.msg }),
+        else => return e,
+    };
+    pr.tlz_checked = cs_ptr;
+
+    if (!o.skip_lock) {
+        const lst = try lock.verify(a, io, cs_ptr, o.require_lock);
+        pr.lock_status = lst;
+        if (!lst.ok) {
+            if (rep.json) {
+                try lock.printLockStatusJson(io, lst);
+            } else {
+                std.debug.print("Error: LAW TAMPERED: {s}\n", .{lst.reason orelse "lock mismatch"});
+            }
+            return 14;
+        }
+    }
+
+    var ldiag = tlz_lower.Diag{};
+    const lowered = tlz_lower.lower(a, cs_ptr, o.profile, &ldiag) catch |e| switch (e) {
+        error.LowerFailed => return rep.failAt("semantic", 150, .{ .file = ldiag.file, .line = ldiag.line, .col = ldiag.col, .hint = ldiag.hint }, "{s}:{d}:{d}: {s}", .{ ldiag.file, ldiag.line, ldiag.col, ldiag.msg }),
+        else => return e,
+    };
+    pr.surface = lowered.surface;
+    pr.lowered_tla = lowered.tla_src;
+    pr.lowered_cfg = lowered.cfg_src;
+    pr.strict_pack = o.strict_pack;
+
+    const csrc = o.cfg_content orelse lowered.cfg_src;
+    const cpath = if (o.cfg_content != null) "<stdin>" else o.cfg_path orelse spath;
+    const rc = try prepareBuffers(a, io, o, rep, spath, cpath, lowered.tla_src, csrc, pr);
+    if (rc == 0) {
+        const tv = try a.alloc(bool, pr.p.var_names.len);
+        for (pr.p.var_names, 0..) |vn, vi| tv[vi] = lowered.surface.isTableVar(vn);
+        pr.p.table_vars = tv;
+    }
+    return rc;
+}
+
 /// Parses, resolves and checks the spec and cfg from disk. 0 when `pr` is ready,
 /// else the exit code (the problem has been reported via `rep`).
 pub fn prepare(a: std.mem.Allocator, io: std.Io, o: Opts, rep: Rep, pr: *Prep) !u8 {
+    pr.strict_pack = o.strict_pack;
+    pr.strict_pack_err = false;
+    pr.surface = null;
+    pr.tlz_checked = null;
+    pr.lowered_tla = null;
+    pr.lowered_cfg = null;
+    pr.lock_status = null;
+
     const arg = o.spec.?;
+    if (std.mem.endsWith(u8, arg, ".tlz")) {
+        return loadTlz(a, io, o, rep, arg, pr);
+    }
     var base = arg;
     var spath = arg;
     if (std.mem.endsWith(u8, arg, ".tla")) {
         base = arg[0 .. arg.len - 4];
     } else {
-        const t = try std.fmt.allocPrint(a, "{s}.tla", .{arg});
-        if (cache.exists(io, t) or !cache.exists(io, arg)) spath = t;
+        const tlz_cand = try std.fmt.allocPrint(a, "{s}.tlz", .{arg});
+        const tla_cand = try std.fmt.allocPrint(a, "{s}.tla", .{arg});
+        if (cache.exists(io, tla_cand)) {
+            spath = tla_cand;
+        } else if (cache.exists(io, tlz_cand)) {
+            return loadTlz(a, io, o, rep, tlz_cand, pr);
+        } else if (!cache.exists(io, arg)) {
+            spath = tla_cand;
+        }
     }
     const cpath = if (o.cfg_content != null) "<stdin>" else o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
 
     const src0 = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
-        return rep.failAt("semantic", 150, .{ .file = spath, .hint = "tlz reads SPEC.tla (and SPEC.cfg next to it); check the path" }, "Cannot find source file for module {s} ({s}).", .{ std.fs.path.stem(spath), spath });
+        return rep.failAt("semantic", 150, .{ .file = spath, .hint = "tlz reads SPEC.tla (and SPEC.cfg next to it) or SPEC.tlz; check the path" }, "Cannot find source file for module {s} ({s}).", .{ std.fs.path.stem(spath), spath });
     const csrc = o.cfg_content orelse (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22)) catch if (o.eval_mode) @as([]const u8, "") else return rep.failAt("config", 151, .{ .file = cpath, .hint = "write a cfg with INIT and NEXT (or SPECIFICATION) next to the spec, or pass -config FILE" }, "TLC encountered the following error reading the configuration file {s}:\nFile not found.", .{cpath}));
 
     return prepareBuffers(a, io, o, rep, spath, cpath, src0, csrc, pr);
@@ -1036,7 +1175,9 @@ pub fn emitZig(a: std.mem.Allocator, pr: *Prep, why: *[]const u8) ?cache.Emitted
         return null;
     };
     if (pr.prop_nodes.len > 0) comp.live = &pr.live;
+    comp.strict_pack = pr.strict_pack;
     const code = compile.emit(&comp, pr.check_deadlock, pr.spath, pr.cpath) catch |e| {
+        pr.strict_pack_err = comp.strict_pack_err;
         const fl = ast.fileLine(pr.p.src_files, pr.spath, comp.err_line);
         why.* = if (e == error.CompileFailed) std.fmt.allocPrint(a, "{s}:{d}: {s}", .{ fl.file, fl.line, comp.err_msg }) catch "compile failed" else @errorName(e);
         return null;

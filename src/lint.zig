@@ -11,6 +11,9 @@ const prep = @import("prep.zig");
 const format = @import("format.zig");
 const cache = @import("cache.zig");
 const rt = @import("rt.zig");
+const tlz_parse = @import("tlz_parse.zig");
+const tlz_type = @import("tlz_type.zig");
+const tlz_lower = @import("tlz_lower.zig");
 
 const Node = ast.Node;
 const Def = ast.Def;
@@ -19,6 +22,7 @@ pub const Opts = struct {
     spec: []const u8,
     cfg_path: ?[]const u8 = null,
     cfg_content: ?[]const u8 = null,
+    profile: ?[]const u8 = null,
     const_overrides: []const []const u8 = &.{},
     search_paths: []const []const u8 = &.{},
     json: bool = false,
@@ -640,15 +644,577 @@ fn isCommonSpecDef(name: []const u8) bool {
     return false;
 }
 
+const TlzLinter = struct {
+    a: std.mem.Allocator,
+    spath: []const u8,
+    vars: std.StringHashMapUnmanaged(void) = .empty,
+    consts: std.StringHashMapUnmanaged(void) = .empty,
+    used: std.StringHashMapUnmanaged(void) = .empty,
+    diags: std.ArrayList(Diagnostic) = .empty,
+
+    fn emit(self: *TlzLinter, code: []const u8, line: u32, col: u32, msg: []const u8) !void {
+        const c = if (col == 0) 1 else col;
+        for (self.diags.items) |d| {
+            if (d.line == line and std.mem.eql(u8, d.code, code) and std.mem.eql(u8, d.message, msg)) return;
+        }
+        try self.diags.append(self.a, .{
+            .code = code,
+            .file = self.spath,
+            .line = line,
+            .col = c,
+            .message = msg,
+        });
+    }
+
+    fn isVarOrConst(self: *const TlzLinter, name: []const u8) ?[]const u8 {
+        if (self.vars.contains(name)) return "variable";
+        if (self.consts.contains(name)) return "constant";
+        return null;
+    }
+
+    fn checkShadow(self: *TlzLinter, kind_label: []const u8, name: []const u8, line: u32, col: u32) !void {
+        if (std.mem.eql(u8, name, "_") or std.mem.eql(u8, name, "None")) return;
+        if (self.isVarOrConst(name)) |decl_kind| {
+            try self.emit(
+                "shadowed-name",
+                line,
+                col,
+                try std.fmt.allocPrint(self.a, "{s} '{s}' shadows {s} '{s}'", .{ kind_label, name, decl_kind, name }),
+            );
+        }
+    }
+
+    fn checkBindsShadow(self: *TlzLinter, kind_label: []const u8, binds: []const tlz_parse.BindParam) anyerror!void {
+        for (binds) |b| {
+            try self.checkExprShadow(b.domain);
+            for (b.names) |nm| try self.checkShadow(kind_label, nm, b.line, b.col);
+        }
+    }
+
+    fn checkMatchPatShadow(self: *TlzLinter, pat: tlz_parse.MatchPat, line: u32) !void {
+        switch (pat) {
+            .ident => |nm| try self.checkShadow("match binding", nm, line, 1),
+            .variant => |v| for (v.fields) |fnm| try self.checkShadow("match binding", fnm, line, 1),
+            else => {},
+        }
+    }
+
+    fn checkExprShadow(self: *TlzLinter, e: *const tlz_parse.Expr) anyerror!void {
+        switch (e.data) {
+            .num, .boolean, .str, .sym, .ident => {},
+            .prime => |inner| try self.checkExprShadow(inner),
+            .unop => |u| try self.checkExprShadow(u.e),
+            .binop => |b| {
+                try self.checkExprShadow(b.l);
+                try self.checkExprShadow(b.r);
+            },
+            .if_then_else => |x| {
+                try self.checkExprShadow(x.c);
+                try self.checkExprShadow(x.t);
+                try self.checkExprShadow(x.e);
+            },
+            .let_expr => |le| {
+                try self.checkExprShadow(le.val);
+                try self.checkShadow("let binding", le.name, e.line, e.col);
+                try self.checkExprShadow(le.body);
+            },
+            .quant => |q| {
+                try self.checkBindsShadow("local binding", q.binds);
+                try self.checkExprShadow(q.body);
+            },
+            .agg => |ag| {
+                if (ag.direct) |d| try self.checkExprShadow(d);
+                try self.checkBindsShadow("local binding", ag.binds);
+                if (ag.filter) |f| try self.checkExprShadow(f);
+                if (ag.expr) |ex| try self.checkExprShadow(ex);
+            },
+            .set_lit, .seq_lit, .tuple_lit => |xs| for (xs) |x| try self.checkExprShadow(x),
+            .set_comp => |sc| {
+                try self.checkBindsShadow("local binding", sc.binds);
+                if (sc.filter) |f| try self.checkExprShadow(f);
+                try self.checkExprShadow(sc.expr);
+            },
+            .map_lit => |ms| for (ms) |m| {
+                try self.checkExprShadow(m.key);
+                try self.checkExprShadow(m.val);
+            },
+            .map_comp => |mc| {
+                try self.checkBindsShadow("local binding", mc.binds);
+                if (mc.filter) |f| try self.checkExprShadow(f);
+                try self.checkExprShadow(mc.key);
+                try self.checkExprShadow(mc.val);
+            },
+            .rec_lit => |rc| {
+                if (rc.spread) |sp| try self.checkExprShadow(sp);
+                for (rc.fields) |f| try self.checkExprShadow(f.val);
+            },
+            .call => |cl| {
+                try self.checkExprShadow(cl.callee);
+                for (cl.args) |arg| try self.checkExprShadow(arg.val);
+            },
+            .field => |fd| try self.checkExprShadow(fd.target),
+            .index => |ix| {
+                try self.checkExprShadow(ix.target);
+                try self.checkExprShadow(ix.idx);
+            },
+            .match_expr => |me| {
+                try self.checkExprShadow(me.scrutinee);
+                for (me.arms) |arm| {
+                    try self.checkMatchPatShadow(arm.pat, arm.line);
+                    if (arm.guard) |g| try self.checkExprShadow(g);
+                    try self.checkExprShadow(arm.body);
+                }
+            },
+        }
+    }
+
+    fn checkStmtsShadow(self: *TlzLinter, stmts: []const *tlz_parse.Stmt) anyerror!void {
+        for (stmts) |s| switch (s.data) {
+            .when => |e| try self.checkExprShadow(e),
+            .pick => |pk| {
+                try self.checkExprShadow(pk.domain);
+                try self.checkShadow("pick binding", pk.name, s.line, s.col);
+                if (pk.filter) |f| try self.checkExprShadow(f);
+            },
+            .let_ => |le| {
+                try self.checkExprShadow(le.val);
+                try self.checkShadow("let binding", le.name, s.line, s.col);
+            },
+            .with_ => |w| {
+                try self.checkExprShadow(w.target);
+                try self.checkShadow("with alias", w.alias, s.line, s.col);
+                try self.checkStmtsShadow(w.body);
+            },
+            .if_ => |x| {
+                try self.checkExprShadow(x.cond);
+                try self.checkStmtsShadow(x.then_body);
+                if (x.else_body) |eb| try self.checkStmtsShadow(eb);
+            },
+            .match_ => |m| {
+                try self.checkExprShadow(m.scrutinee);
+                for (m.arms) |arm| {
+                    try self.checkMatchPatShadow(arm.pat, arm.line);
+                    if (arm.guard) |g| try self.checkExprShadow(g);
+                    try self.checkStmtsShadow(arm.body);
+                }
+            },
+            .either_ => |bs| for (bs) |b| try self.checkStmtsShadow(b),
+            .for_where => |fw| {
+                try self.checkExprShadow(fw.iter);
+                try self.checkShadow("for binding", fw.key, s.line, s.col);
+                if (fw.val) |vn| try self.checkShadow("for binding", vn, s.line, s.col);
+                if (fw.filter) |f| try self.checkExprShadow(f);
+                try self.checkStmtsShadow(fw.body);
+            },
+            .noop, .reject => {},
+            .assign => |as| {
+                try self.checkExprShadow(as.target);
+                try self.checkExprShadow(as.val);
+            },
+            .swap => |sw| {
+                try self.checkExprShadow(sw.lhs1);
+                try self.checkExprShadow(sw.lhs2);
+                try self.checkExprShadow(sw.rhs1);
+                try self.checkExprShadow(sw.rhs2);
+            },
+            .expr_call => |cl| try self.checkExprShadow(cl),
+        };
+    }
+
+    fn checkFileShadow(self: *TlzLinter, f: *const tlz_parse.File) !void {
+        for (f.states) |st| if (st.init) |e| try self.checkExprShadow(e);
+        for (f.internals) |it| if (it.init) |e| try self.checkExprShadow(e);
+        for (f.pures) |pr| try self.checkExprShadow(pr.body);
+        for (f.steps) |st| try self.checkStmtsShadow(st.body);
+        for (f.actions) |act| {
+            try self.checkBindsShadow("action parameter", act.params);
+            try self.checkStmtsShadow(act.body);
+        }
+        for (f.fairs) |fr| {
+            try self.checkBindsShadow("fair binding", fr.binds);
+            for (fr.calls) |cl| for (cl.args) |arg| try self.checkExprShadow(arg);
+        }
+        for (f.laws) |lw| try self.checkExprShadow(lw.body);
+        for (f.witnesses) |wt| try self.checkExprShadow(wt.body);
+        for (f.min_checks) |mc| try self.checkExprShadow(mc);
+        for (f.constraints) |cn| try self.checkExprShadow(cn);
+        for (f.views) |vw| try self.checkExprShadow(vw);
+    }
+
+    fn markType(self: *TlzLinter, ty: *const tlz_parse.TypeExpr) anyerror!void {
+        switch (ty.data) {
+            .bool_, .int_, .nat_ => {},
+            .named => |nm| try self.used.put(self.a, nm, {}),
+            .range => |rg| {
+                try self.markExpr(rg.lo);
+                try self.markExpr(rg.hi);
+            },
+            .variant => |arms| for (arms) |arm| switch (arm) {
+                .sym => {},
+                .ctor => |ct| for (ct.fields) |f| try self.markType(f.ty),
+            },
+            .record => |fs| for (fs) |f| try self.markType(f.ty),
+            .tuple => |ts| for (ts) |et| try self.markType(et),
+            .set, .option => |et| try self.markType(et),
+            .map => |m| {
+                try self.markType(m.k);
+                try self.markType(m.v);
+            },
+            .table => |m| {
+                try self.markType(m.k);
+                try self.markType(m.v);
+            },
+            .seq => |sq| {
+                try self.markType(sq.elem);
+                try self.markExpr(sq.max);
+            },
+        }
+    }
+
+    fn markBinds(self: *TlzLinter, binds: []const tlz_parse.BindParam) anyerror!void {
+        for (binds) |b| try self.markExpr(b.domain);
+    }
+
+    fn markExpr(self: *TlzLinter, e: *const tlz_parse.Expr) anyerror!void {
+        switch (e.data) {
+            .num, .boolean, .str, .sym => {},
+            .ident => |nm| try self.used.put(self.a, nm, {}),
+            .prime => |inner| try self.markExpr(inner),
+            .unop => |u| try self.markExpr(u.e),
+            .binop => |b| {
+                try self.markExpr(b.l);
+                try self.markExpr(b.r);
+            },
+            .if_then_else => |x| {
+                try self.markExpr(x.c);
+                try self.markExpr(x.t);
+                try self.markExpr(x.e);
+            },
+            .let_expr => |le| {
+                try self.markExpr(le.val);
+                try self.markExpr(le.body);
+            },
+            .quant => |q| {
+                try self.markBinds(q.binds);
+                try self.markExpr(q.body);
+            },
+            .agg => |ag| {
+                if (ag.direct) |d| try self.markExpr(d);
+                try self.markBinds(ag.binds);
+                if (ag.filter) |f| try self.markExpr(f);
+                if (ag.expr) |ex| try self.markExpr(ex);
+            },
+            .set_lit, .seq_lit, .tuple_lit => |xs| for (xs) |x| try self.markExpr(x),
+            .set_comp => |sc| {
+                try self.markBinds(sc.binds);
+                if (sc.filter) |f| try self.markExpr(f);
+                try self.markExpr(sc.expr);
+            },
+            .map_lit => |ms| for (ms) |m| {
+                try self.markExpr(m.key);
+                try self.markExpr(m.val);
+            },
+            .map_comp => |mc| {
+                try self.markBinds(mc.binds);
+                if (mc.filter) |f| try self.markExpr(f);
+                try self.markExpr(mc.key);
+                try self.markExpr(mc.val);
+            },
+            .rec_lit => |rc| {
+                if (rc.spread) |sp| try self.markExpr(sp);
+                for (rc.fields) |f| try self.markExpr(f.val);
+            },
+            .call => |cl| {
+                try self.markExpr(cl.callee);
+                for (cl.args) |arg| try self.markExpr(arg.val);
+            },
+            .field => |fd| try self.markExpr(fd.target),
+            .index => |ix| {
+                try self.markExpr(ix.target);
+                try self.markExpr(ix.idx);
+            },
+            .match_expr => |me| {
+                try self.markExpr(me.scrutinee);
+                for (me.arms) |arm| {
+                    if (arm.guard) |g| try self.markExpr(g);
+                    try self.markExpr(arm.body);
+                }
+            },
+        }
+    }
+
+    fn markStmts(self: *TlzLinter, stmts: []const *tlz_parse.Stmt) anyerror!void {
+        for (stmts) |s| switch (s.data) {
+            .when => |e| try self.markExpr(e),
+            .pick => |pk| {
+                try self.markExpr(pk.domain);
+                if (pk.filter) |f| try self.markExpr(f);
+            },
+            .let_ => |le| try self.markExpr(le.val),
+            .with_ => |w| {
+                try self.markExpr(w.target);
+                try self.markStmts(w.body);
+            },
+            .if_ => |x| {
+                try self.markExpr(x.cond);
+                try self.markStmts(x.then_body);
+                if (x.else_body) |eb| try self.markStmts(eb);
+            },
+            .match_ => |m| {
+                try self.markExpr(m.scrutinee);
+                for (m.arms) |arm| {
+                    if (arm.guard) |g| try self.markExpr(g);
+                    try self.markStmts(arm.body);
+                }
+            },
+            .either_ => |bs| for (bs) |b| try self.markStmts(b),
+            .for_where => |fw| {
+                try self.markExpr(fw.iter);
+                if (fw.filter) |f| try self.markExpr(f);
+                try self.markStmts(fw.body);
+            },
+            .noop, .reject => {},
+            .assign => |as| {
+                try self.markExpr(as.target);
+                try self.markExpr(as.val);
+            },
+            .swap => |sw| {
+                try self.markExpr(sw.lhs1);
+                try self.markExpr(sw.lhs2);
+                try self.markExpr(sw.rhs1);
+                try self.markExpr(sw.rhs2);
+            },
+            .expr_call => |cl| try self.markExpr(cl),
+        };
+    }
+
+    fn markFileUsage(self: *TlzLinter, f: *const tlz_parse.File) !void {
+        for (f.types) |td| try self.markType(td.ty);
+        for (f.observables) |obs| if (obs.ty) |ty| try self.markType(ty);
+        for (f.states) |st| {
+            if (st.ty) |ty| try self.markType(ty);
+            if (st.init) |e| try self.markExpr(e);
+        }
+        for (f.internals) |it| {
+            if (it.ty) |ty| try self.markType(ty);
+            if (it.init) |e| try self.markExpr(e);
+        }
+        for (f.pures) |pr| {
+            for (pr.params) |pm| try self.markType(pm.ty);
+            try self.markType(pr.ret);
+            try self.markExpr(pr.body);
+        }
+        for (f.steps) |st| {
+            for (st.params) |pm| try self.markType(pm.ty);
+            try self.markStmts(st.body);
+        }
+        for (f.actions) |act| {
+            try self.markBinds(act.params);
+            try self.markStmts(act.body);
+        }
+        for (f.fairs) |fr| {
+            try self.markBinds(fr.binds);
+            for (fr.calls) |cl| {
+                try self.used.put(self.a, cl.name, {});
+                for (cl.args) |arg| try self.markExpr(arg);
+            }
+        }
+        for (f.laws) |lw| try self.markExpr(lw.body);
+        for (f.witnesses) |wt| try self.markExpr(wt.body);
+        for (f.min_checks) |mc| try self.markExpr(mc);
+        for (f.constraints) |cn| try self.markExpr(cn);
+        for (f.views) |vw| try self.markExpr(vw);
+    }
+};
+
+fn writeOutput(io: std.Io, spath: []const u8, diags: []const Diagnostic, json: bool) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    const w = &fw.interface;
+    if (json) {
+        const status = if (diags.len == 0) "ok" else "warn";
+        try w.print("{{\"status\":\"{s}\",\"diagnostics\":[", .{status});
+        for (diags, 0..) |d, di| {
+            if (di > 0) try w.writeByte(',');
+            try w.writeAll("{\"code\":");
+            try rt.jsonStr(w, d.code);
+            try w.writeAll(",\"severity\":");
+            try rt.jsonStr(w, d.severity);
+            try w.writeAll(",\"file\":");
+            try rt.jsonStr(w, d.file);
+            try w.print(",\"line\":{d},\"col\":{d},\"message\":", .{ d.line, d.col });
+            try rt.jsonStr(w, d.message);
+            try w.writeByte('}');
+        }
+        try w.writeByte(']');
+        try format.jsonTail(w);
+        try w.writeAll("}\n");
+    } else {
+        if (diags.len == 0) {
+            try w.print("tlz lint: no issues found in {s}\n", .{spath});
+        } else {
+            for (diags) |d| {
+                try w.print("{s}:{d}:{d}: {s} [{s}]: {s}\n", .{ d.file, d.line, d.col, d.severity, d.code, d.message });
+            }
+            try w.print("{d} warning(s) found.\n", .{diags.len});
+        }
+    }
+    try w.flush();
+}
+
+fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []const u8) !u8 {
+    const src0 = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 24)) catch
+        return rep.failAt("semantic", 150, .{ .file = spath }, "Cannot find source file {s}.", .{spath});
+
+    var pdiag = tlz_parse.Diag{};
+    const sf_ptr = try a.create(tlz_parse.File);
+    sf_ptr.* = tlz_parse.parse(a, src0, &pdiag) catch |e| switch (e) {
+        error.ParseFailed => return rep.failAt("parse", 150, .{ .file = spath, .line = pdiag.line, .col = pdiag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, pdiag.line, pdiag.col, pdiag.msg, pdiag.near }),
+        else => return e,
+    };
+
+    var lf_ptr: ?*tlz_parse.File = null;
+    var lf_path: ?[]const u8 = null;
+
+    if (sf_ptr.kind == .laws) {
+        var tdiag = tlz_type.Diag{};
+        tlz_type.checkLaws(a, sf_ptr, spath, &tdiag) catch |e| switch (e) {
+            error.TypeFailed => return rep.failAt("semantic", 150, .{ .file = tdiag.file, .line = tdiag.line, .col = tdiag.col, .hint = tdiag.hint }, "{s}:{d}:{d}: {s}", .{ tdiag.file, tdiag.line, tdiag.col, tdiag.msg }),
+            else => return e,
+        };
+    } else {
+        if (sf_ptr.follows) |fl| {
+            const found = (try prep.resolveTlzLawsFile(a, io, spath, fl, sf_ptr.imports, o.search_paths)) orelse
+                return rep.failAt("semantic", 150, .{ .file = spath, .line = sf_ptr.line, .hint = "create LAWS.tlz or <LawsName>.tlz next to the spec (or pass -I DIR)" }, "cannot find followed laws module '{s}'", .{fl});
+            var ldiag = tlz_parse.Diag{};
+            const lp = try a.create(tlz_parse.File);
+            lp.* = tlz_parse.parse(a, found.src, &ldiag) catch |e| switch (e) {
+                error.ParseFailed => return rep.failAt("parse", 150, .{ .file = found.path, .line = ldiag.line, .col = ldiag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ found.path, ldiag.line, ldiag.col, ldiag.msg, ldiag.near }),
+                else => return e,
+            };
+            lf_ptr = lp;
+            lf_path = found.path;
+        }
+
+        var tdiag = tlz_type.Diag{};
+        const cs = tlz_type.check(a, sf_ptr, spath, lf_ptr, lf_path, &tdiag) catch |e| switch (e) {
+            error.TypeFailed => return rep.failAt("semantic", 150, .{ .file = tdiag.file, .line = tdiag.line, .col = tdiag.col, .hint = tdiag.hint }, "{s}:{d}:{d}: {s}", .{ tdiag.file, tdiag.line, tdiag.col, tdiag.msg }),
+            else => return e,
+        };
+
+        var low_diag = tlz_lower.Diag{};
+        const lowered = tlz_lower.lower(a, &cs, o.profile, &low_diag) catch |e| switch (e) {
+            error.LowerFailed => return rep.failAt("semantic", 150, .{ .file = low_diag.file, .line = low_diag.line, .col = low_diag.col, .hint = low_diag.hint }, "{s}:{d}:{d}: {s}", .{ low_diag.file, low_diag.line, low_diag.col, low_diag.msg }),
+            else => return e,
+        };
+
+        // Statically parse & resolve lowered TLA+ to catch undefined identifiers and bad arities.
+        var p_diag = parser.Diag{};
+        const module_m = parser.parse(a, lowered.tla_src, &p_diag) catch
+            return rep.failAt("parse", 150, .{ .file = spath }, "{s}: lowered TLA+ parse error: {s} (near '{s}')", .{ spath, p_diag.msg, p_diag.near });
+        var files: std.ArrayList(ast.SrcFile) = .empty;
+        try files.append(a, .{ .path = spath, .module = module_m.name, .src = lowered.tla_src });
+        var p = E.Program{
+            .a = a,
+            .m = module_m,
+            .src_files = files.items,
+            .var_names = module_m.variables,
+        };
+        var r = E.Resolver{ .p = &p };
+        for (p.m.defs) |d| r.def(d) catch
+            return rep.failAt("semantic", 150, .{ .file = spath, .hint = p.err_hint }, "{s}: {s}", .{ spath, p.err_msg });
+        for (p.m.assumes) |as| r.node(as.node) catch
+            return rep.failAt("semantic", 150, .{ .file = spath, .hint = p.err_hint }, "{s}: {s}", .{ spath, p.err_msg });
+    }
+
+    var tl = TlzLinter{ .a = a, .spath = spath };
+    var laws_obs: std.StringHashMapUnmanaged(void) = .empty;
+    if (lf_ptr) |lf| {
+        for (lf.observables) |obs| {
+            try tl.vars.put(a, obs.name, {});
+            try laws_obs.put(a, obs.name, {});
+        }
+        for (lf.consts) |c| try tl.consts.put(a, c.name, {});
+        for (lf.symmetrics) |s| try tl.consts.put(a, s.name, {});
+    }
+    for (sf_ptr.observables) |obs| try tl.vars.put(a, obs.name, {});
+    for (sf_ptr.states) |st| try tl.vars.put(a, st.name, {});
+    for (sf_ptr.internals) |it| try tl.vars.put(a, it.name, {});
+    for (sf_ptr.consts) |c| try tl.consts.put(a, c.name, {});
+    for (sf_ptr.symmetrics) |s| try tl.consts.put(a, s.name, {});
+
+    // 1. Shadowing in the primary `.tlz` file
+    try tl.checkFileShadow(sf_ptr);
+
+    // 2. Usage across both primary file and followed `laws` file
+    if (lf_ptr) |lf| try tl.markFileUsage(lf);
+    try tl.markFileUsage(sf_ptr);
+
+    // 3. Unused vars / consts / defs declared in the primary `.tlz` file
+    if (sf_ptr.kind == .laws) {
+        for (sf_ptr.observables) |obs| {
+            if (!tl.used.contains(obs.name)) {
+                try tl.emit("unused-var", obs.line, obs.col, try std.fmt.allocPrint(a, "declared observable '{s}' is never referenced", .{obs.name}));
+            }
+        }
+    } else {
+        for (sf_ptr.states) |st| {
+            if (laws_obs.contains(st.name)) continue;
+            if (!tl.used.contains(st.name)) {
+                try tl.emit("unused-var", st.line, st.col, try std.fmt.allocPrint(a, "declared state variable '{s}' is never referenced", .{st.name}));
+            }
+        }
+        for (sf_ptr.internals) |it| {
+            if (!tl.used.contains(it.name)) {
+                try tl.emit("unused-var", it.line, it.col, try std.fmt.allocPrint(a, "declared internal variable '{s}' is never referenced", .{it.name}));
+            }
+        }
+    }
+    for (sf_ptr.consts) |c| {
+        if (!tl.used.contains(c.name)) {
+            try tl.emit("unused-const", c.line, c.col, try std.fmt.allocPrint(a, "declared constant '{s}' is never referenced", .{c.name}));
+        }
+    }
+    for (sf_ptr.symmetrics) |s| {
+        if (!tl.used.contains(s.name)) {
+            try tl.emit("unused-const", s.line, s.col, try std.fmt.allocPrint(a, "declared symmetric set '{s}' is never referenced", .{s.name}));
+        }
+    }
+    for (sf_ptr.pures) |pr| {
+        if (!tl.used.contains(pr.name)) {
+            try tl.emit("unused-def", pr.line, pr.col, try std.fmt.allocPrint(a, "pure helper '{s}' is never referenced", .{pr.name}));
+        }
+    }
+    for (sf_ptr.steps) |st| {
+        if (!tl.used.contains(st.name)) {
+            try tl.emit("unused-def", st.line, st.col, try std.fmt.allocPrint(a, "step helper '{s}' is never referenced", .{st.name}));
+        }
+    }
+
+    try writeOutput(io, spath, tl.diags.items, o.json);
+    return 0;
+}
+
 pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
     const rep = format.Rep{ .a = a, .io = io, .json = o.json };
+    if (std.mem.endsWith(u8, o.spec, ".tlz")) {
+        return runTlz(a, io, o, rep, o.spec);
+    }
     var base = o.spec;
     var spath = o.spec;
     if (std.mem.endsWith(u8, o.spec, ".tla")) {
         base = o.spec[0 .. o.spec.len - 4];
     } else {
         const t = try std.fmt.allocPrint(a, "{s}.tla", .{o.spec});
-        if (cache.exists(io, t) or !cache.exists(io, o.spec)) spath = t;
+        if (cache.exists(io, t)) {
+            spath = t;
+        } else {
+            const z = try std.fmt.allocPrint(a, "{s}.tlz", .{o.spec});
+            if (cache.exists(io, z) and !cache.exists(io, o.spec)) {
+                return runTlz(a, io, o, rep, z);
+            }
+            if (!cache.exists(io, o.spec)) spath = t;
+        }
     }
     const cpath = if (o.cfg_content != null) "<stdin>" else o.cfg_path orelse try std.fmt.allocPrint(a, "{s}.cfg", .{base});
 
@@ -788,37 +1354,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
     }
 
     // Output
-    var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
-    const w = &fw.interface;
-    if (o.json) {
-        const status = if (linter.diags.items.len == 0) "ok" else "warn";
-        try w.print("{{\"status\":\"{s}\",\"diagnostics\":[", .{status});
-        for (linter.diags.items, 0..) |d, di| {
-            if (di > 0) try w.writeByte(',');
-            try w.writeAll("{\"code\":");
-            try rt.jsonStr(w, d.code);
-            try w.writeAll(",\"severity\":");
-            try rt.jsonStr(w, d.severity);
-            try w.writeAll(",\"file\":");
-            try rt.jsonStr(w, d.file);
-            try w.print(",\"line\":{d},\"col\":{d},\"message\":", .{ d.line, d.col });
-            try rt.jsonStr(w, d.message);
-            try w.writeByte('}');
-        }
-        try w.writeByte(']');
-        try format.jsonTail(w);
-        try w.writeAll("}\n");
-    } else {
-        if (linter.diags.items.len == 0) {
-            try w.print("tlz lint: no issues found in {s}\n", .{spath});
-        } else {
-            for (linter.diags.items) |d| {
-                try w.print("{s}:{d}:{d}: {s} [{s}]: {s}\n", .{ d.file, d.line, d.col, d.severity, d.code, d.message });
-            }
-            try w.print("{d} warning(s) found.\n", .{linter.diags.items.len});
-        }
-    }
-    try w.flush();
+    try writeOutput(io, spath, linter.diags.items, o.json);
     return 0;
 }

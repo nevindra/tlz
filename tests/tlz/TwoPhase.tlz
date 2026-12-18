@@ -1,0 +1,50 @@
+spec TwoPhase:
+  symmetric RM
+
+  type RmState = :working | :prepared | :committed | :aborted
+  type TmState = :init | :committed | :aborted
+  type Msg     = Prepared(rm: RM) | :commit | :abort
+
+  state:
+    rm_state : Map[RM, RmState] = { r => :working for r in RM }
+    tm_state : TmState          = :init
+    msgs     : Set[Msg]         = {}
+
+  fair weak tm_commit, tm_abort
+  fair weak all r in RM: rm_prepare(r), rm_rcv_commit(r), rm_rcv_abort(r)
+
+  on rm_prepare(r in RM):
+    when rm_state[r] == :working
+    rm_state[r] = :prepared
+    msgs << Prepared(rm: r)
+
+  on tm_commit:
+    when tm_state == :init
+    when all r in RM: Prepared(rm: r) in msgs
+    tm_state = :committed
+    msgs << :commit
+
+  on tm_abort:
+    when tm_state == :init
+    tm_state = :aborted
+    msgs << :abort
+
+  on rm_rcv_commit(r in RM):
+    when :commit in msgs and rm_state[r] != :committed
+    rm_state[r] = :committed
+
+  on rm_rcv_abort(r in RM):
+    when :abort in msgs and rm_state[r] != :aborted
+    rm_state[r] = :aborted
+
+  witness can_commit:
+    tm_state == :committed and all r in RM: rm_state[r] == :committed
+
+  law consistent:
+    no r1, r2 in RM: rm_state[r1] == :aborted and rm_state[r2] == :committed
+
+  law all_decided:
+    eventually all r in RM: rm_state[r] in {:committed, :aborted}
+
+  check small: RM = {:r1, :r2, :r3}
+  check large: RM = {:r1, :r2, :r3, :r4}

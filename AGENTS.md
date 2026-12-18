@@ -6,9 +6,12 @@ JSON it prints, and the exit codes. The README covers the rest.
 ## The loop
 
 ```sh
-tlz lint -json Spec.tla                         # static check before searching
-tlz -json -timeout 120 Spec.tla                 # check; read the last line of stdout
-tlz eval -json Spec.tla 'Inv' -state '…'        # ask why: evaluate in a state from the trace
+tlz guide                                        # version-locked .tlz / .tla / MBT syntax & loop guide
+tlz lint -json Spec.tla                          # static check before searching
+tlz check -json -timeout 120 Spec.tlz            # lint + lock check + witness check + BFS; read last line
+tlz audit -json --mutate Spec.tlz                # dead-action, witness reachability, & single-bin mutation score
+tlz explain -json Spec.tlz                       # deterministic summary + Mermaid graph + witness traces
+tlz eval -json Spec.tla 'Inv' -state '…'         # ask why: evaluate in a state from the trace
 tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard conjuncts
 # fix the spec (or the code), check again
 ```
@@ -17,6 +20,12 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 
 | task | recommended CLI | notes |
 |---|---|---|
+| Learn `.tlz` / `.tla` / MBT loop in 1 call | `tlz guide` / `tlz guide --tla` / `tlz guide --mbt` | Embedded `@embedFile` reference, supports `-json` |
+| Verify `.tlz` with locked `LAWS.tlz` in CI | `tlz check -json --require-lock --strict-pack model.tlz` | Exits `14` on missing/tampered `.tlz.lock` or unapproved `constraint:`; exits `150` if any state variable falls back to heap/`rt.Val` |
+| Select a `.tlz` `check NAME:` profile | `tlz check -json -profile large Spec.tlz` | Defaults to the first `check` block; still accepts `-const K=V` overrides |
+| Audit for vacuous specs or weak laws | `tlz audit -json --mutate model.tlz` | Single-binary parameterized mutation sweep (`killed`, `survived`, `eval-error`, `bound-hit`) + dead actions + witnesses (exit `15` on failure) |
+| Export `.tlz` to standard TLC `.tla` + `.cfg` | `tlz --emit-tla -out dist/ Spec.tlz` | 100% TLC-compatible output with identical distinct/generated state counts |
+| Format `.tlz` canonically (2-space) | `tlz fmt -w Spec.tlz` | Deterministic formatter; safe with `.tlz.lock` (AST-hashed) |
 | Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; ~1 ms / ~12 MB on tiny specs |
 | Default safety check (unknown size) | `tlz -json -timeout 120 Spec.tla` | Hybrid: interprets if `< 2s`, else compiles with auto-packed compact `State` structs, 256-shard 64-byte quotiented visited table, batched `@prefetch`, delta invariants, and branchless BitSet/SIMD lowering |
 | Re-running a large spec (cached binary) | `tlz -json -compiled -timeout 120 Spec.tla` | Skips 2 s interpreter warm-up and hits the warm front-end cache (~2–6 ms startup); fails fast if Zig is missing |
@@ -111,6 +120,8 @@ the interpreter past `-budget` because compilation was unavailable).
 | `deadlock` | 11 | a state has no successor | `trace` |
 | `liveness` | 13 | a temporal property is violated | `name`, `trace`, `loopTo` (the index the lasso loops back to, -1 if it ends stuttering), `hint` when a `VIEW` merged states that are not alike and the trace may not be a behaviour of the spec |
 | `action-property` | 13 | a step breaks a `[][A]_v` property (a refinement `M!Spec`, say) | `name`, `trace` ending with that step |
+| `law-tampered` | 14 | `.tlz.lock` missing under `--require-lock`, locked contract/law modified, or unapproved `constraint:` added | `lockPath`, `tampered`, `message` |
+| `audit-failed` | 15 | dead action, unreachable `witness`, or surviving mutant in `tlz audit` / `tlz check` | `deadActions`, `witnesses`, `mutation` (or `witness` on `tlz check`) |
 | `error` | 255 | evaluation error (e.g. index out of range) | `message`, `file`, `line`, `trace` to the state being expanded, `hint` |
 | `incomplete` | 98 | stopped at a bound, no error found so far | `reason`: `maxstates`, `maxdepth`, `timeout`; `hint` |
 | `incomplete` | 99 | `-interp -budget` ran out | `reason`: `budget` |
@@ -184,11 +195,15 @@ States outside the model are still checked against the invariants.
 
 ## MCP
 
-`tlz mcp` is a Model Context Protocol server over stdio. It offers six tools, each of which runs
-tlz with `-json` and returns its result object, both as text and as `structuredContent` (all six
-support `constants` overrides without editing `.cfg` files):
+`tlz mcp` is a Model Context Protocol server over stdio. It offers ten tools, each of which runs
+tlz with `-json` and returns its result object, both as text and as `structuredContent` (spec tools
+support `constants` overrides and `.tlz` `profile` without editing `.cfg` files):
 
-- `tlz_check`: bounded by `timeout` (120 s default); supports `constants`, `reduce` (`true` or `"sym,dead,por"`), `deterministic`;
+- `tlz_guide`: return the embedded version-locked reference guide (`topic`: `"tlz"`, `"tla"`, or `"mbt"`);
+- `tlz_check`: bounded by `timeout` (120 s default); supports `.tla` and `.tlz`, `profile`, `constants`, `reduce` (`true` or `"sym,dead,por"`), `deterministic`, `requireLock`, `strictPack`, `noWitness`;
+- `tlz_audit`: dead-action coverage, witness reachability, and single-binary parameterized mutation testing (`mutate: true`, `maxMutants`, `mutantMaxStates`, `mutantTimeout`, `requireLock`);
+- `tlz_explain`: deterministic summary of `.tlz` observables, laws, witness reachability, lock status, and Mermaid graph;
+- `tlz_lock_status`: read-only check of `.tlz.lock` (`tlz_lock` is intentionally omitted from MCP so only humans/CI can lock or update contracts);
 - `tlz_eval`: supports `whyNot: true` for guard failure breakdown and `constants`;
 - `tlz_simulate`: supports `constants`;
 - `tlz_conform`: supports `constants`;

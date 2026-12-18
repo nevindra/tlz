@@ -1,0 +1,50 @@
+spec JobQueue:
+  symmetric Worker
+  type JobId = 1..3
+  type Job   = { id: JobId, attempts: 0..2 }
+
+  state:
+    queue   : Seq[Job, max: 3]   = []
+    running : Table[Worker, Job] = {=>}
+    dlq     : Set[JobId]         = {}
+    done    : Set[JobId]         = {}
+    next_id : 1..4               = 1
+
+  constraint:
+    next_id <= 4
+
+  on enqueue:
+    when next_id <= 3
+    when queue.len < 3
+    queue.push({ id: next_id, attempts: 0 })
+    next_id += 1
+
+  on dispatch:
+    when queue.len > 0
+    pick w in Worker where w not in running
+    let job = queue.pop_front()
+    running[w] = job
+
+  on worker_succeed(w in Worker):
+    when w in running
+    let job = running.pop(w)
+    done << job.id
+
+  on worker_fail(w in Worker):
+    when w in running
+    let job = running.pop(w)
+    if job.attempts + 1 >= 2:
+      dlq << job.id
+    else:
+      queue.push({ ...job, attempts: job.attempts + 1 })
+
+  witness can_complete:
+    any id in done
+
+  witness can_dlq:
+    any id in dlq
+
+  law disjoint_outcomes:
+    no id in JobId: id in done and id in dlq
+
+  check small: Worker = {:w1, :w2}

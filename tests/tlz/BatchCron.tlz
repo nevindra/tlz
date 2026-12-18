@@ -1,0 +1,41 @@
+spec BatchCron:
+  type InvId  = 1..2
+  type Status = :pending | :expired | :paid
+  type Inv    = { status: Status, ttl: 0..1 }
+
+  state:
+    invoices : Table[InvId, Inv] = {=>}
+    a        : 0..2              = 1
+    b        : 0..2              = 2
+
+  step mark_paid(id: InvId):
+    invoices[id].status = :paid
+
+  on create_inv(id in InvId):
+    when id not in invoices
+    invoices[id] = { status: :pending, ttl: 1 }
+
+  on tick_or_pay(id in InvId):
+    when id in invoices and invoices[id].status == :pending
+    either:
+      when invoices[id].ttl > 0
+      invoices[id].ttl -= 1
+    or:
+      mark_paid(id)
+
+  on sweep_expired_cron:
+    when any inv in invoices.values: inv.status == :pending and inv.ttl == 0
+    for id, inv in invoices where inv.status == :pending and inv.ttl == 0:
+      invoices[id].status = :expired
+
+  on swap_ab:
+    a, b = b, a
+
+  witness can_expire:
+    any inv in invoices.values: inv.status == :expired
+
+  witness can_pay:
+    any inv in invoices.values: inv.status == :paid
+
+  law ab_sum_constant:
+    a + b == 3

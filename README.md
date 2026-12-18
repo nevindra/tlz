@@ -7,7 +7,7 @@
 Drop-in TLC compatibility. Instant interpreter for small specs. Native Zig AOT compilation for millions of states.<br>
 Built from day one for both formal verification engineers and coding agents.
 
-[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Toolkit](#developer--agent-toolkit) · [Usage](#usage) · [What's supported](#whats-supported) · [Conformance](#conformance-checking)
+[Quick start](#quick-start) · [`.tlz` Language](#tlz-surface-language) · [Benchmarks](#benchmarks) · [Toolkit](#developer--agent-toolkit) · [Usage](#usage) · [What's supported](#whats-supported) · [Conformance](#conformance-checking)
 
 </div>
 
@@ -27,7 +27,7 @@ Finished in 0.21s   (peak RSS: 14.6 MB)
 - **Unmatched memory efficiency (lowest RAM on 13/13 benchmarks).** Auto-packed `State` structs (`u8`/`i8` bounded ints, 1-byte `EnumStr`, `u8`/`u16` `BitSet`, inline `DomFn`, fixed-mask records) + share-nothing 256-shard 10-way SIMD SwissTable `Visited` + lazy parent replay keep peak RAM **1.2×–54× lower** than `warpspec` and **4.6×–93× lower** than `everystate`.
 - **Compiler-grade optimizations & sound reductions.** Partitioned-owner lock-free parallel BFS, batched `@prefetch`, delta invariants (skip invariants unaffected by unchanged variables), branchless BitSet quantifiers/filters, SIMD `@Vector` function quantifiers, and unified `-reduce` (orbit symmetry, dead-variable canonicalization, and Sleep-Set/Ample-Set Partial Order Reduction).
 - **TLC-exact semantics & full liveness.** Matches TLC's generated/distinct/depth counts and exit codes. Compiles `[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` under `WF`/`SF` fairness, plus general temporal formulas (GPVW Büchi product) in the interpreter.
-- **Complete verification toolkit.** Static spec linter (`tlz lint`), guard failure explainer (`tlz eval --why-not`), structural trace diffs (`-trace-diff`), Mermaid/ITF/DOT trace export (`-dumpTrace`), streaming runtime conformance (`tlz conform -trace -`), and a built-in MCP server (`tlz mcp`).
+- **Complete verification toolkit & `.tlz` surface language.** Optional typed, indentation-clean `.tlz` specs (with `LAWS.tlz` contract locking via `tlz lock` / `--require-lock`, single-binary parameterized mutation auditing via `tlz audit --mutate`, deterministic `tlz explain`, `tlz guide`, `tlz fmt`, and lossless `--emit-tla` for TLC), plus static linting (`tlz lint`), `--why-not`, `-trace-diff`, Mermaid/ITF/DOT export, streaming conformance (`tlz conform -trace -`), and a 10-tool MCP server (`tlz mcp`).
 - **One binary, zero JVM.** Only needs [Zig 0.17.1](https://ziglang.org/download/) in `PATH` when compiling big state spaces; runs standalone in interpreter mode without it.
 
 ## Quick start
@@ -46,13 +46,77 @@ zig build -Doptimize=ReleaseFast -Dstrip=true   # zig-out/bin/tlz
 Run your first checks:
 
 ```sh
-tlz check MySpec.tla                                    # uses MySpec.cfg
+tlz guide                                               # embedded .tlz / .tla / MBT reference for humans & agents
+tlz check MySpec.tla                                    # uses MySpec.cfg (or check a typed .tlz spec directly)
+tlz check --require-lock --strict-pack model.tlz        # verify .tlz lock, witnesses, and 100% packed fast path
+tlz audit --mutate model.tlz                            # dead-action, witness reachability, & single-binary mutation score
 tlz -reduce MySpec.tla                                  # sound safety reductions (symmetry, dead-var, POR)
 tlz sim -num 5000 -depth 200 MySpec.tla                 # parallel random simulation
-tlz lint MySpec.tla                                     # catch unprimed updates & missing assignments statically
 tlz eval --why-not MySpec.tla 'Send(3)' -state 'x = 4'  # explain which guard conjuncts failed
 tlz -json -timeout 60 MySpec.tla | tail -1              # bounded, schema-2 JSON for scripts & agents
 ```
+
+## `.tlz` Surface Language
+
+Alongside 100% TLC-compatible `.tla` + `.cfg`, `tlz` ships an optional typed, indentation-clean **`.tlz` v0.1** surface language ([RFC-0001](docs/rfcs/0001-tlz-language-and-dst.md)) designed for rapid human review, explicit finite state packing, and AI-assisted workflows (`AI drafts -> Human explains & locks LAWS -> tlz enforces`):
+
+```ruby
+spec TwoPhase:
+  symmetric RM
+
+  type RmState = :working | :prepared | :committed | :aborted
+  type TmState = :init | :committed | :aborted
+  type Msg     = Prepared(rm: RM) | :commit | :abort
+
+  state:
+    rm_state : Map[RM, RmState] = { r => :working for r in RM }
+    tm_state : TmState          = :init
+    msgs     : Set[Msg]         = {}
+
+  fair weak tm_commit, tm_abort
+  fair weak all r in RM: rm_prepare(r), rm_rcv_commit(r), rm_rcv_abort(r)
+
+  on rm_prepare(r in RM):
+    when rm_state[r] == :working
+    rm_state[r] = :prepared
+    msgs << Prepared(rm: r)
+
+  on tm_commit:
+    when tm_state == :init
+    when all r in RM: Prepared(rm: r) in msgs
+    tm_state = :committed
+    msgs << :commit
+
+  on tm_abort:
+    when tm_state == :init
+    tm_state = :aborted
+    msgs << :abort
+
+  on rm_rcv_commit(r in RM):
+    when :commit in msgs and rm_state[r] != :committed
+    rm_state[r] = :committed
+
+  on rm_rcv_abort(r in RM):
+    when :abort in msgs and rm_state[r] != :aborted
+    rm_state[r] = :aborted
+
+  witness can_commit:
+    tm_state == :committed and all r in RM: rm_state[r] == :committed
+
+  law consistent:
+    no r1, r2 in RM: rm_state[r1] == :aborted and rm_state[r2] == :committed
+
+  law all_decided:
+    eventually all r in RM: rm_state[r] in {:committed, :aborted}
+
+  check small: RM = {:r1, :r2, :r3}
+  check large: RM = {:r1, :r2, :r3, :r4}
+```
+
+- **Zero lock-in:** `tlz --emit-tla -out dist/ TwoPhase.tlz` exports 100% standard TLC-compatible `.tla` + `.cfg` with identical distinct/generated state counts.
+- **Human-locked contracts (`LAWS.tlz` + `model.tlz`):** split pure business invariants into `laws MyLaws:` and implement them in `spec MyModel follows MyLaws:`; run `tlz lock LAWS.tlz` to write `.tlz.lock` (canonical AST SHA-256) and enforce it in CI with `tlz check --require-lock model.tlz` (exit `14` on tamper or missing lock; `tlz_lock` is intentionally omitted from `tlz mcp`).
+- **Guaranteed packed fast path:** explicit finite bounds + `Table[K, V]` symmetry-safe variant lowering + `--strict-pack` keep specs on `tlz`'s 200M states/s SIMD engine with zero heap boxing.
+- Run `tlz guide` for the full version-locked `.tlz` syntax & workflow reference.
 
 ## Benchmarks
 
@@ -86,26 +150,37 @@ Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux) + **NVIDIA RTX 4070 SUPER** (f
 
 | Tool | What it does | Example |
 |---|---|---|
+| **Embedded guide** | Prints version-locked `.tlz`, `.tla`, or MBT syntax & loop docs straight from the binary | `tlz guide` / `tlz guide --tla` |
+| **Contract lock** | Hashes `LAWS.tlz` canonical AST (`const`, `type`, `observable`, `law`, `witness`, `min_check`) into `.tlz.lock`; CI enforces via `--require-lock` (exit `14`) | `tlz lock LAWS.tlz` |
+| **Law & mutation auditor** | Detects dead actions, unreachable `witness`es, and weak laws via single-binary parameterized `--mutate` (`killed` / `survived` / `eval-error` / `bound-hit`) | `tlz audit --mutate model.tlz` |
+| **Deterministic explainer** | Summarizes observables, laws, witness reachability, lock status, and a Mermaid action graph without LLM hallucination | `tlz explain model.tlz` |
+| **Strict packing check** | Fails fast (exit `150`) if any state variable drops off the packed SIMD fast path to `rt.Val` or heap allocation | `tlz check --strict-pack -compiled Spec.tlz` |
+| **Canonical formatter & TLA+ export** | Formats `.tlz` with canonical 2-space style or exports standard TLC-compatible `.tla` + `.cfg` | `tlz fmt -w Spec.tlz` / `tlz --emit-tla -out dist/ Spec.tlz` |
 | **Static linter** | Catches unprimed updates (`x = x + 1`), missing assignments, unused vars/consts/defs, and shadowed names before searching | `tlz lint -json Spec.tla` |
 | **Guard debugger** | Pinpoints every guard conjunct that evaluated to `FALSE` with file, line, expression, and value | `tlz eval --why-not Spec.tla 'Act(1)' -state '…'` |
 | **Spec inspector** | Lists constants, variables, operators, and cfg directives without running a search | `tlz inspect -json Spec.tla` |
 | **Structural trace diffs** | Shows only changed variables (`+added`, `-removed`, changed fields/entries) in counterexamples | `tlz -trace-diff Spec.tla` |
 | **Visual trace export** | Exports safety traces and liveness lassos to Apalache ITF, Graphviz DOT, or Mermaid diagrams | `tlz -dumpTrace mermaid out.mmd Spec.tla` |
 | **Streaming conformance** | Validates live JSON Lines logs from a real system against the spec, fail-fast on `stdin` | `./app \| tlz conform -json -trace - Spec.tla` |
-| **Native MCP server** | Exposes `tlz_check`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint` over stdio | `claude mcp add tlz -- tlz mcp` |
+| **Native MCP server** | Exposes 10 tools (`tlz_check`, `tlz_guide`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) over stdio | `claude mcp add tlz -- tlz mcp` |
 
 ## Usage
 
 ```
-tlz [check] [options] SPEC[.tla]
+tlz [check] [options] SPEC[.tla|.tlz]
 
   Core:
   -config FILE|-      configuration file (default: SPEC.cfg; '-' reads cfg from stdin)
+  -profile NAME       select named `check NAME:` profile in a .tlz spec
   -const NAME=VALUE   override a CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
   -I DIR              add directory to module search path (repeatable; also TLA_LIBRARY)
   -workers N|auto     threads (default: one per core; interp stays 1-thread until >=256 frontier)
   -deadlock           do not check for deadlock
   -seed N             seed for RandomElement (repeatable runs)
+  --require-lock      require valid .tlz.lock (exit 14 if missing or tampered)
+  --strict-pack       fail compilation if any state variable falls back to heap / rt.Val
+  --no-witness        skip witness reachability check during `tlz check`
+  --emit-tla -out DIR export standard TLC-compatible .tla + .cfg from a .tlz spec
 
   Bounds & output:
   -maxstates N        stop after about N distinct states
@@ -126,6 +201,12 @@ tlz [check] [options] SPEC[.tla]
   -v                  print execution path and active reductions
 
   Subcommands:
+  tlz guide [--tla | --mbt] [-json]                     embedded syntax & agent workflow guide
+  tlz lock [-json] LAWS.tlz                             write .tlz.lock (human-only)
+  tlz lock-status [--require-lock] [-json] SPEC.tlz     verify .tlz.lock status (read-only)
+  tlz audit [--mutate] [options] SPEC                   dead-action, witness & single-bin mutation audit
+  tlz explain [-profile NAME] [-json] SPEC.tlz          deterministic summary + Mermaid + witness traces
+  tlz fmt [-w] SPEC.tlz                                 canonical 2-space .tlz formatter
   tlz sim [-num N] [-depth N] [-seed N] [options] SPEC  parallel random simulation (TLC: -simulate)
   tlz conform [options] -trace FILE|- SPEC              check a JSON Lines log (or stdin) against the spec
   tlz eval [options] [--why-not] SPEC 'EXPR'            evaluate an expression (in a state with -state)
@@ -172,6 +253,8 @@ Matches TLC, plus `98`/`99` for bounded runs:
 | `11` | Deadlock |
 | `12` | Invariant violation |
 | `13` | Liveness / action property violation |
+| `14` | Law tampered (`.tlz.lock` missing under `--require-lock` or modified) |
+| `15` | Audit failed (dead action, unreachable witness, or surviving mutant) |
 | `98` | Incomplete: `-maxstates`, `-maxdepth`, or `-timeout` reached |
 | `99` | Incomplete: `-interp -budget` exhausted |
 | `150` / `151` | Spec / config error |
@@ -217,8 +300,8 @@ Exit codes: `0` conforms · `12` invariant violated · `20` non-conforming (repo
 Planned work is tracked on [GitHub Issues](https://github.com/nevindra/tlz/issues):
 
 - **Performance & scalability:** in-RAM LZ4/delta block-compressed frontier ([#71](https://github.com/nevindra/tlz/issues/71)), probabilistic Bloom mode ([#68](https://github.com/nevindra/tlz/issues/68)), on-the-fly liveness product ([#9](https://github.com/nevindra/tlz/issues/9), [#8](https://github.com/nevindra/tlz/issues/8))
-- **Verification & testing:** inductive CTI checking ([#53](https://github.com/nevindra/tlz/issues/53)), coverage-guided fuzzing ([#56](https://github.com/nevindra/tlz/issues/56)), model-based test generation (`tlz testgen`, [#49](https://github.com/nevindra/tlz/issues/49)), `tlz diff` & `tlz codegen` ([#59](https://github.com/nevindra/tlz/issues/59), [#58](https://github.com/nevindra/tlz/issues/58))
-- **Language & ecosystem:** compiled tableau liveness ([#10](https://github.com/nevindra/tlz/issues/10)), C-ABI / `wasm32` target ([#55](https://github.com/nevindra/tlz/issues/55)), optional `.tlz` syntax ([#61](https://github.com/nevindra/tlz/issues/61))
+- **Verification & testing:** Active Model-Based Testing (`tlz mbt`, direct-bound `conform.zig`, causal-aware shrinker — [RFC-0001 Phase 2](docs/rfcs/0001-tlz-language-and-dst.md)), compiled coverage-guided fuzzing ([#56](https://github.com/nevindra/tlz/issues/56)), model-based test generation (`tlz testgen`, [#49](https://github.com/nevindra/tlz/issues/49)), `tlz diff` & `tlz codegen` ([#59](https://github.com/nevindra/tlz/issues/59), [#58](https://github.com/nevindra/tlz/issues/58))
+- **Language & ecosystem:** compiled tableau liveness ([#10](https://github.com/nevindra/tlz/issues/10)), C-ABI / `wasm32` target ([#55](https://github.com/nevindra/tlz/issues/55)), `.tlz` LSP & editor tooling
 
 ## Acknowledgements
 

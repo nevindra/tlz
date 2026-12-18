@@ -139,6 +139,65 @@ pub fn writeStateText(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Progr
     try w.writeAll("}");
 }
 
+/// Unwraps a `.tlz` `Table[K, V]` lowered function (`[__present |-> TRUE, __val |-> v]`)
+/// into a clean sparse JSON object containing only present entries.
+/// Handles both `.func` (arbitrary finite key domain) and `.seq` (`1..n` integer key domain).
+fn writeTableJson(names: []const []const u8, w: *std.Io.Writer, v: V.Value) !void {
+    if (v != .func and v != .seq) return conform.writeValueJson(names, w, v);
+    try w.writeByte('{');
+    var first = true;
+    if (v == .seq) {
+        for (v.seq, 1..) |fv, idx| {
+            if (fv != .func) continue;
+            var present = false;
+            var payload: ?V.Value = null;
+            for (fv.func.keys, fv.func.vals) |sk, sv| {
+                if (sk == .str and sk.str < names.len) {
+                    if (std.mem.eql(u8, names[sk.str], "__present") and sv == .boolean) present = sv.boolean;
+                    if (std.mem.eql(u8, names[sk.str], "__val")) payload = sv;
+                }
+            }
+            if (!present) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.print("\"{d}\":", .{idx});
+            try conform.writeValueJson(names, w, payload orelse fv);
+        }
+        try w.writeByte('}');
+        return;
+    }
+    for (v.func.keys, v.func.vals) |fk, fv| {
+        if (fv != .func) continue;
+        var present = false;
+        var payload: ?V.Value = null;
+        for (fv.func.keys, fv.func.vals) |sk, sv| {
+            if (sk == .str and sk.str < names.len) {
+                if (std.mem.eql(u8, names[sk.str], "__present") and sv == .boolean) present = sv.boolean;
+                if (std.mem.eql(u8, names[sk.str], "__val")) payload = sv;
+            }
+        }
+        if (!present) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        switch (fk) {
+            .int => |x| try w.print("\"{d}\":", .{x}),
+            .str => |id| {
+                try rt.jsonStr(w, names[id]);
+                try w.writeByte(':');
+            },
+            .model => |id| {
+                try rt.jsonStr(w, names[id]);
+                try w.writeByte(':');
+            },
+            else => {
+                try w.writeAll("\"?\":");
+            },
+        }
+        try conform.writeValueJson(names, w, payload orelse fv);
+    }
+    try w.writeByte('}');
+}
+
 /// A state as {"var": JSON value, ...}: the format `tlz conform` reads.
 pub fn writeStateJson(w: *std.Io.Writer, p: *const E.Program, st: []const V.Value) !void {
     try w.writeAll("{");
@@ -146,7 +205,11 @@ pub fn writeStateJson(w: *std.Io.Writer, p: *const E.Program, st: []const V.Valu
         if (k > 0) try w.writeByte(',');
         try rt.jsonStr(w, name);
         try w.writeByte(':');
-        try conform.writeValueJson(p.intern.names.items, w, v);
+        if (k < p.table_vars.len and p.table_vars[k]) {
+            try writeTableJson(p.intern.names.items, w, v);
+        } else {
+            try conform.writeValueJson(p.intern.names.items, w, v);
+        }
     }
     try w.writeAll("}");
 }

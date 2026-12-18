@@ -6481,6 +6481,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     var json = false;
     var no_deadlock = false;
     var sim_mode = false;
+    var mutant_sweep = false;
     var trace_diff = false;
     var sim_num: u64 = 1000;
     var sim_depth: u64 = 100;
@@ -6519,6 +6520,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             ro.fast = false;
         } else if (std.mem.eql(u8, x, "-trace-diff") or std.mem.eql(u8, x, "--trace-diff")) {
             trace_diff = true;
+        } else if (std.mem.eql(u8, x, "-mutant-sweep") or std.mem.eql(u8, x, "--mutant-sweep")) {
+            mutant_sweep = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-simulate")) {
             i += 1;
             sim_mode = true;
@@ -6604,6 +6607,41 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             } else std.debug.print("Error: line {d}: {s}\n", .{ c.err_line % line_stride, c.err_msg });
             return 255;
         };
+    }
+    if (mutant_sweep) {
+        if (comptime @hasDecl(S, "num_mutants") and S.num_mutants > 0) {
+            for (1..S.num_mutants + 1) |mid| {
+                S.active_mutant = @intCast(mid);
+                var mro = ro;
+                mro.progress = false;
+                mro.fast = true;
+                const mres = Search(S).run(mro) catch |e| {
+                    try w.print("{{\"mutant\":{d},\"outcome\":\"eval-error\",\"message\":", .{mid});
+                    try jsonStr(w, @errorName(e));
+                    try w.writeAll(",\"distinct\":0}\n");
+                    continue;
+                };
+                const bucket: []const u8 = switch (mres.outcome) {
+                    .invariant, .property, .deadlock => "killed",
+                    .ok => "survived",
+                    .eval_error => "eval-error",
+                    .bound => "bound-hit",
+                };
+                try w.print("{{\"mutant\":{d},\"outcome\":\"{s}\"", .{ mid, bucket });
+                if (mres.outcome == .invariant or mres.outcome == .property) {
+                    try w.writeAll(",\"law\":");
+                    try jsonStr(w, mres.bad_invariant);
+                } else if (mres.outcome == .deadlock) {
+                    try w.writeAll(",\"law\":\"<deadlock>\"");
+                } else if (mres.outcome == .eval_error) {
+                    try w.writeAll(",\"message\":");
+                    try jsonStr(w, mres.err_msg);
+                }
+                try w.print(",\"distinct\":{d}}}\n", .{mres.distinct});
+            }
+            try w.flush();
+            return 0;
+        }
     }
     if (sim_mode) {
         const sres = try Simulate(S).run(.{

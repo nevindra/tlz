@@ -427,6 +427,12 @@ pub const Compiler = struct {
     lab_fixed: bool = false,
     lab_root: ?*ast.Def = null,
     labs_used: std.ArrayList(u32) = .empty,
+    /// When true, fail compilation if any state variable falls back to boxed
+    /// rt.Val (.any) or heap-allocated dynamic Set/Seq/Func instead of packed fixed-state types.
+    strict_pack: bool = false,
+    strict_pack_err: bool = false,
+    /// Optional mutant Next ASTs compiled into one parameterized binary for `tlz audit --mutate`.
+    mutants: []const *Node = &.{},
 
     pub fn create(a: std.mem.Allocator, p: *E.Program) Err!Compiler {
         const vty = try a.alloc(T, p.var_names.len);
@@ -4476,6 +4482,8 @@ pub const Compiler = struct {
         acts: []const []const u8 = &.{},
         /// the cfg's VIEW, over s
         view: ?Ex = null,
+        /// Per-mutant compiled Next bodies (single-binary `tlz audit --mutate`)
+        mutant_nexts: []const []const u8 = &.{},
         /// #54 (-por): compiled per-action bodies for top-level Next disjuncts
         por_acts: []const []const u8 = &.{},
     };
@@ -4644,6 +4652,24 @@ pub const Compiler = struct {
             }
             parts.por_acts = pacts;
         };
+        if (c.final and c.mutants.len > 0) {
+            const mnexts = try c.a.alloc([]const u8, c.mutants.len);
+            for (c.mutants, mnexts) |mnode, *code| {
+                var pm = try c.freshPath();
+                c.lab_on = true;
+                c.lab = 0;
+                c.lab_branch = false;
+                c.lab_fixed = false;
+                c.lab_root = E.coverageRoot(c.p);
+                code.* = c.act(mnode, null, null, &pm) catch |e| blk: {
+                    c.lab_on = false;
+                    if (e == error.CompileFailed) break :blk "return error.EvalFailed;";
+                    return e;
+                };
+                c.lab_on = false;
+            }
+            parts.mutant_nexts = mnexts;
+        }
         if (c.p.view) |vn| {
             parts.view = try c.expr(vn, null, null, null);
             if (c.final and !known(parts.view.?.ty)) return c.fail(vn.line, "cannot infer the type of the VIEW", .{});
@@ -5046,12 +5072,16 @@ fn usesName(code: []const u8, name: []const u8) bool {
 /// The whole generated program, or error.CompileFailed with c.err_msg set.
 pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path: []const u8) Err![]const u8 {
     const live = c.live;
+    const strict_pack = c.strict_pack;
+    const mutants = c.mutants;
     return emitOnce(c, check_deadlock, spec_path, cfg_path) catch |e| {
-        if (e != error.CompileFailed) return e;
+        if (e != error.CompileFailed or c.strict_pack_err) return e;
         // Functions on 1..n and sequences may have met where neither can become
         // the other: try again with such functions as sequences from the start.
         var c2 = try Compiler.create(c.a, c.p);
         c2.live = live;
+        c2.strict_pack = strict_pack;
+        c2.mutants = mutants;
         c2.seqs = true;
         const code = emitOnce(&c2, check_deadlock, spec_path, cfg_path) catch |e2| return if (e2 == error.CompileFailed) e else e2;
         c.* = c2;
@@ -5731,6 +5761,41 @@ fn inferPackedZt(c: *Compiler, ty: T, hint0: ?*Node, ib: ?IntBounds, pb: *const 
     }
 }
 
+fn unpackedReason(t: T) ?[]const u8 {
+    return switch (t.*) {
+        .unknown => "unresolved type",
+        .any => "falls back to boxed rt.Val (any)",
+        .boolean, .int, .str, .model, .bitset => null,
+        .set => "heap-allocated dynamic Set (provide finite SUBSET S domain <= 512 elements)",
+        .seq => "heap-allocated dynamic Seq",
+        .func => "heap-allocated dynamic Func (use finite domain Map[K, V] / [D -> R])",
+        .dom_fn => |df| unpackedReason(df.v),
+        .tuple => |xs| for (xs) |x| {
+            if (unpackedReason(x)) |r| break r;
+        } else null,
+        .rec => |fs| for (fs) |f| {
+            if (unpackedReason(f.ty)) |r| break r;
+        } else null,
+    };
+}
+
+fn checkStrictPack(c: *Compiler) Err!void {
+    if (!c.strict_pack) return;
+    var msg: std.ArrayList(u8) = .empty;
+    var bad: usize = 0;
+    for (c.vty, c.p.var_names) |t, nm| {
+        if (unpackedReason(t)) |reason| {
+            if (bad > 0) try msg.appendSlice(c.a, "; ");
+            try msg.print(c.a, "variable '{s}': {s}", .{ nm, reason });
+            bad += 1;
+        }
+    }
+    if (bad > 0) {
+        c.strict_pack_err = true;
+        return c.fail(0, "--strict-pack failed ({d} unpacked state variable(s)): {s}", .{ bad, msg.items });
+    }
+}
+
 fn inferStatePacking(c: *Compiler) Err!void {
     @memset(c.var_pack_zt, null);
     @memset(c.var_pack_shape, null);
@@ -5819,6 +5884,7 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
             }
         }
         try inferStatePacking(c);
+        try checkStrictPack(c);
         c.final = true;
         if (try genOrDrop(c)) |p| break :outer p;
     };
@@ -5882,7 +5948,21 @@ fn emitOnce(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
     try out.print(a, "\npub fn setup(c: *rt.Ctx) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n{s}{s}}}\n", .{ wide_setup.items, c.setup.items });
     try emitDensePack(c, &out, parts.view != null or c.p.dead_rules.len > 0 or c.p.por != null);
     try out.print(a, "\npub fn init(c: *rt.Ctx, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.init});
-    try out.print(a, "pub fn next(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.next});
+    if (parts.mutant_nexts.len > 0) {
+        try out.print(a, "pub const num_mutants: usize = {d};\npub var active_mutant: u32 = 0;\n", .{parts.mutant_nexts.len});
+        try out.print(a, "noinline fn mutNext_0(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c); rt.touch(s); rt.touch(w);\n    {s}\n}}\n", .{parts.next});
+        for (parts.mutant_nexts, 0..) |mcode, mi| {
+            try out.print(a, "noinline fn mutNext_{d}(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c); rt.touch(s); rt.touch(w);\n    {s}\n}}\n", .{ mi + 1, mcode });
+        }
+        try out.appendSlice(a, "pub fn next(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {\n    switch (active_mutant) {\n        0 => return mutNext_0(c, s, w),\n");
+        for (0..parts.mutant_nexts.len) |mi| {
+            try out.print(a, "        {d} => return mutNext_{d}(c, s, w),\n", .{ mi + 1, mi + 1 });
+        }
+        try out.appendSlice(a, "        else => unreachable,\n    }\n}\n\n");
+    } else {
+        try out.appendSlice(a, "pub const num_mutants: usize = 0;\n");
+        try out.print(a, "pub fn next(c: *rt.Ctx, s: *const State, w: anytype) anyerror!void {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(w);\n    {s}\n}}\n\n", .{parts.next});
+    }
     if (c.p.por) |pp| {
         try out.print(a, "pub const has_por = true;\npub const por_nactions: usize = {d};\npub const por_ample_ok: u64 = 0x{x};\npub const por_indep = [_]u64{{ ", .{ pp.actions.len, pp.ample_ok });
         for (pp.indep) |m| try out.print(a, "0x{x}, ", .{m});

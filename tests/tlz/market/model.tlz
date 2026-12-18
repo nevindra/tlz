@@ -1,0 +1,84 @@
+spec Marketplace follows MarketplaceLaws:
+  const UnitPrice = 10
+  const FeePct    = 10
+
+  internal:
+    order_ttl    : Map[OrderId, 0..1] = { id => 0 for id in OrderId }
+    voucher_used : Map[Buyer, 0..1]   = { b => 0 for b in Buyer }
+
+  state:
+    wallet   = { b => InitCash for b in Buyer }
+    merchant = { m => 0 for m in Merchant }
+    platform = 0
+    escrow   = 0
+    stock    = { s => InitStock for s in Sku }
+    orders   = {=>}
+
+  on checkout(id in OrderId, b in Buyer, m in Merchant, s in Sku, qty in 1..2, use_voucher in Bool):
+    when id not in orders
+    when stock[s] >= qty
+    when not use_voucher or voucher_used[b] == 0
+    let gross    = qty * UnitPrice
+    let discount = if use_voucher then min(5, gross) else 0
+    let payable  = gross - discount
+    when wallet[b] >= payable
+
+    stock[s]        -= qty
+    wallet[b]       -= payable
+    escrow          += payable
+    voucher_used[b]  = if use_voucher then 1 else voucher_used[b]
+    order_ttl[id]    = 1
+    orders[id]       = {
+      buyer: b, merchant: m, sku: s, qty: qty,
+      paid: payable, refunded: 0, status: :reserved
+    }
+
+  on expire_order(id in OrderId):
+    when id in orders
+    with orders[id] as o:
+      when o.status == :reserved
+      if order_ttl[id] > 0:
+        order_ttl[id] -= 1
+      else:
+        stock[o.sku]    += o.qty
+        escrow          -= o.paid
+        wallet[o.buyer] += o.paid
+        o.status         = :expired
+        o.paid           = 0
+
+  on payment_webhook(id in OrderId):
+    when id in orders
+    match orders[id].status:
+      case :reserved: orders[id].status = :paid
+      case :expired:  noop
+      case _:         reject
+
+  on fulfill(id in OrderId, actor in Merchant):
+    when id in orders
+    with orders[id] as o:
+      when actor == o.merchant and o.status == :paid
+      let remaining = o.paid - o.refunded
+      let fee       = (remaining * FeePct) // 100
+      let net       = remaining - fee
+      escrow          -= remaining
+      platform        += fee
+      merchant[actor] += net
+      o.status         = :fulfilled
+
+  on partial_refund(id in OrderId, actor in Merchant, amt in {5, 10}):
+    when id in orders
+    with orders[id] as o:
+      when actor == o.merchant and o.status == :paid
+      when o.refunded + amt <= o.paid
+      escrow          -= amt
+      wallet[o.buyer] += amt
+      o.refunded      += amt
+      if o.refunded == o.paid:
+        stock[o.sku] += o.qty
+        o.status      = :refunded
+
+  fault duplicate_webhook(id in OrderId):
+    when id in orders and orders[id].status in {:paid, :fulfilled, :expired}
+    noop
+
+  check exhaustive: Buyer = {:b1, :b2}, InitCash = 20, MaxCash = 40, UnitPrice = 10, InitStock = 2

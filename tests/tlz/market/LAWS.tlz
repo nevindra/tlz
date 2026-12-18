@@ -1,0 +1,44 @@
+laws MarketplaceLaws:
+  symmetric Buyer
+  const Merchant  = {:m1, :m2}
+  const Sku       = {:item_a}
+  const InitCash  = 20
+  const InitStock = 2
+  const MaxCash   = 40
+
+  type OrderId = 1..2
+  type Status  = :reserved | :paid | :fulfilled | :refunded | :expired
+  type OrderView = {
+    buyer:    Buyer,
+    merchant: Merchant,
+    sku:      Sku,
+    qty:      1..2,
+    paid:     0..MaxCash,
+    refunded: 0..MaxCash,
+    status:   Status
+  }
+
+  observable:
+    wallet   : Map[Buyer, 0..MaxCash]
+    merchant : Map[Merchant, 0..MaxCash]
+    platform : 0..MaxCash
+    escrow   : 0..MaxCash
+    stock    : Map[Sku, 0..InitStock]
+    orders   : Table[OrderId, OrderView]
+
+  law money_conservation:
+    sum(wallet.values) + sum(merchant.values) + escrow + platform == Buyer.len * InitCash
+
+  law stock_conservation:
+    all s in Sku:
+      let held = sum(o.qty for o in orders.values where o.sku == s and o.status in {:reserved, :paid, :fulfilled})
+      stock[s] + held == InitStock
+
+  law no_over_refund:
+    all o in orders.values: o.refunded <= o.paid
+
+  witness can_fulfill:
+    any o in orders.values: o.status == :fulfilled
+
+  min_check:
+    Buyer.len >= 2 and InitStock >= 2
