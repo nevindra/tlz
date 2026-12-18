@@ -3,7 +3,7 @@
 ## Active Model-Based Testing (`tlz mbt`)
 Drive any real service (Go, TypeScript, Rust, Python, Zig, …) via an NDJSON subprocess (`--cmd`) or HTTP endpoint (`--http`):
 ```sh
-tlz mbt --cmd "./harness" --runs 100 --depth 50 --shrink --require-lock model.tlz
+tlz mbt --cmd "./harness" --guided --runs 100 --depth 50 --shrink --require-lock --require-all-actions --require-witnesses model.tlz
 tlz mbt --http http://127.0.0.1:8080/mbt --runs 50 --shrink model.tlz
 tlz mbt --cmd "./harness" --replay .tlz-repro/no_over_refund_1.jsonl model.tlz
 ```
@@ -28,9 +28,11 @@ On every step, `tlz mbt` performs a **live dual-check**:
 ```
 - Only `observable` state variables need to be returned (private `internal:` spec variables may be omitted).
 - Keep the harness file under `CODEOWNERS` / human review alongside `.tlz.lock` so agents cannot fabricate observable states.
+- Pass `--guided` to enable the coverage-guided & witness-directed scheduler (L1 `(action, state)` coverage bitmap + bounded witness prefix seeding to actively reach deep states and faults).
+- Pass `--require-all-actions`, `--require-all-fields`, and/or `--require-witnesses` to enforce non-vacuous Gate 2 coverage (exits `15` / `"status":"audit-failed"` if unmet; JSON includes `coverageSummary`).
 - Pass `--shrink` to run stability verification (flake detection) + causal-aware `ddmin` + numeric argument minimization.
 - On exit `20` (`non-conforming`), `tlz mbt` automatically emits a structured `divergence` diagnostic (`state-mismatch` with per-variable `expected` vs `actual` diff, `app-rejected` with expected model state, or `guard-violated` with `failedGuards` file/line/expr).
-- Exit codes: `0` ok · `12` invariant `law` violated · `13` `always_step` law violated · `14` lock tampered · `20` non-conforming · `98` timeout · `255` harness/eval error.
+- Exit codes: `0` ok · `12` invariant `law` violated · `13` `always_step` law violated · `14` lock tampered · `15` coverage gate failed · `20` non-conforming · `98` timeout / `-maxmem` · `255` harness/eval error.
 
 ## Streaming Passive Conformance (`tlz conform`)
 Pipe JSON Lines observations from a real service into `tlz conform` (supports $O(1)$ direct binding when `action` + `params` are supplied, `.tlz` `Table[K, V]` SurfaceMap, and `always_step` laws):
@@ -43,8 +45,8 @@ Each line is an observation (`action` omitted on the initial state):
 {"action":"request","params":{"id":1},"state":{"balance":{"alice":40,"bob":50},"committed":[]}}
 {"action":"settle","params":{"id":1},"state":{"balance":{"alice":40,"bob":60},"committed":[1]}}
 ```
-Options: `-hidden N` (unlogged steps), `-stutter`, `-behavior`, `-limit N`, `-noconstraints`.
-Exit codes: `0` conforms · `12` invariant violated · `13` `always_step` violated · `20` non-conforming · `21` malformed · `22` limit · `255` eval error.
+Options: `-hidden N` (unlogged steps), `-stutter`, `-behavior`, `-limit N`, `-noconstraints`, `-maxmem SIZE|PCT`, `--require-all-actions`, `--require-all-fields`, `--require-witnesses`.
+Exit codes: `0` conforms · `12` invariant violated · `13` `always_step` violated · `15` coverage gate failed · `20` non-conforming · `21` malformed · `22` limit · `98` `-maxmem` · `255` eval error.
 
 ## Compiled Coverage-Guided Simulation (`tlz sim -guided`)
 For huge or unbounded specs, run compiled native coverage-guided simulation with a bounded corpus queue:

@@ -69,6 +69,7 @@ const usage =
     \\  -maxstates N             stop after N distinct states (exit 98)
     \\  -maxdepth N              stop at BFS depth N (exit 98)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
+    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE (e.g. 4G, 512M, 50%; env: TLZ_MAXMEM) (exit 98)
     \\  -progress                report progress once a second
     \\  -json[=stream]           schema-2 JSON result (with =stream, emit NDJSON progress lines first)
     \\  -trace-diff              print only changed variables/fields in counterexample traces
@@ -91,7 +92,7 @@ const usage =
     \\  13   temporal / action property violated
     \\  14   law-tampered (.tlz.lock missing with --require-lock or modified)
     \\  15   audit-failed (dead action, unreachable witness, or surviving mutant)
-    \\  98   stopped at -maxstates, -maxdepth or -timeout (no error found so far)
+    \\  98   stopped at -maxstates, -maxdepth, -timeout or -maxmem (no error found so far)
     \\  99   stopped at -budget with -interp
     \\  150  parse / semantic error
     \\  151  config / option error
@@ -113,6 +114,7 @@ const sim_usage =
     \\  -seed N                  PRNG seed for reproducible runs
     \\  -workers N | auto        worker threads (default: all cores)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
+    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE or % of RAM (exit 98)
     \\  -deadlock                do not check for deadlock
     \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
     \\  -const NAME=VALUE        override CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
@@ -141,15 +143,22 @@ const conform_usage =
     \\  -behavior                include one matching behaviour in the output
     \\  -limit N                 stop if the candidate frontier exceeds N (default: 100000)
     \\  -noconstraints           ignore CONSTRAINT / ACTION_CONSTRAINT
+    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE or % of RAM (exit 98)
+    \\  --require-all-actions    fail (exit 15) if any spec action was not observed
+    \\  --require-all-fields     fail (exit 15) if any observable field was not logged
+    \\  --require-witnesses      fail (exit 15) if any .tlz witness was not reached
     \\  -json                    print the result as one JSON object (schema 2)
     \\
     \\Exit codes:
     \\  0   the log conforms to the spec
     \\  12  the log conforms, but a state breaks an INVARIANT
+    \\  13  the log conforms, but a step breaks an action property (`always_step`)
+    \\  15  the log conforms, but a coverage gate (--require-all-*) was not met
     \\  20  an observation does not match the spec
     \\  21  the trace file could not be read or parsed
     \\  22  the candidate frontier exceeded -limit
     \\  23  evaluation error while checking an observation
+    \\  98  stopped at -maxmem
     \\
 ;
 
@@ -167,15 +176,20 @@ const mbt_usage =
     \\  --runs N                 number of test episodes (default: 100)
     \\  --depth N                max steps per episode (default: 50)
     \\  --seed N                 base PRNG seed (default: 1)
+    \\  --guided                 coverage-guided & witness-directed action scheduler
     \\  --shrink                 run causal-aware trace shrinker with flake detection
     \\  --replay FILE            replay a saved .tlz-repro/*.jsonl file deterministically
     \\  --repro-dir DIR          directory for saved reproducers (default: .tlz-repro)
     \\  --no-repro               do not save a reproducer file on failure
     \\  --require-lock           require valid .tlz.lock (exit 14 if missing or tampered)
+    \\  --require-all-actions    fail (exit 15) if any spec action was never accepted
+    \\  --require-all-fields     fail (exit 15) if any observable field was never returned
+    \\  --require-witnesses      fail (exit 15) if any .tlz witness was never reached
     \\  -profile NAME            select named `check NAME:` profile in a .tlz spec
     \\  -config FILE|-           cfg file (default: SPEC.cfg)
     \\  -const NAME=VALUE        override CONSTANT from cfg (repeatable; alias: -D)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
+    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE or % of RAM (exit 98)
     \\  -trace-diff              print only changed variables in counterexample traces
     \\  -dumpTrace FMT FILE      export failing trace (`itf`, `dot`, or `mermaid`)
     \\  -json                    print schema-2 JSON result
@@ -186,8 +200,9 @@ const mbt_usage =
     \\  12   a safety `law` / INVARIANT was violated by the real app
     \\  13   an `always_step` / action property was violated by the real app
     \\  14   .tlz.lock missing (--require-lock) or tampered
+    \\  15   coverage gate (--require-all-actions / --require-all-fields / --require-witnesses) failed
     \\  20   app transition diverged from model (non-conforming)
-    \\  98   stopped at -timeout
+    \\  98   stopped at -timeout or -maxmem
     \\  255  harness or evaluation error
     \\
 ;
@@ -238,6 +253,11 @@ const Opts = struct {
     max_depth: ?u64 = null,
     timeout: ?f64 = null,
     deadline_ns: ?i96 = null,
+    max_mem: ?[]const u8 = null,
+    max_mem_bytes: ?u64 = null,
+    require_all_actions: bool = false,
+    require_all_fields: bool = false,
+    require_witnesses: bool = false,
     progress: bool = false,
     eval_mode: bool = false,
     eval_expr: ?[]const u8 = null,
@@ -364,6 +384,7 @@ fn runInterp(
         .max_states = o.max_states,
         .max_depth = o.max_depth,
         .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
         .progress = if (o.progress) pp.hook() else null,
     }) catch |e| {
         const rep = Rep{ .a = a, .io = io, .json = o.json };
@@ -457,13 +478,20 @@ fn runInterp(
             if (res.jumped) try w.print("Note: {s}.\n\n", .{rt.jumped_note});
         },
         .budget, .bound => {
-            const why = switch (res.bound) {
-                .maxstates => "-maxstates reached",
-                .maxdepth => "-maxdepth reached",
-                .timeout => "-timeout reached",
-                .none => "over the -budget",
-            };
-            try w.print("Search stopped early ({s}): no error was found in the states explored so far, but not every state was explored.\n", .{why});
+            if (res.outcome == .bound and res.bound == .maxmem) {
+                var pbuf: [32]u8 = undefined;
+                var mbuf: [32]u8 = undefined;
+                try w.print("Search stopped early (-maxmem {s} reached, RSS {s}): no error was found in the states explored so far, but not every state was explored.\n", .{ rt.formatMemBytes(&mbuf, res.max_mem_bytes), rt.formatMemBytes(&pbuf, res.peak_rss_bytes) });
+            } else {
+                const why = switch (res.bound) {
+                    .maxstates => "-maxstates reached",
+                    .maxdepth => "-maxdepth reached",
+                    .timeout => "-timeout reached",
+                    .maxmem => "-maxmem reached",
+                    .none => "over the -budget",
+                };
+                try w.print("Search stopped early ({s}): no error was found in the states explored so far, but not every state was explored.\n", .{why});
+            }
         },
         .eval_error => {
             const fl = ast.fileLine(p.src_files, pr.spath, res.err_line);
@@ -505,6 +533,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
         .check_deadlock = pr.check_deadlock,
         .io = io,
         .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
         .workers = o.workers,
         .progress = if (o.progress) pp.hook() else null,
         .guided = o.sim_guided,
@@ -515,7 +544,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
         .invariant => 12,
         .deadlock => 11,
         .eval_error => 255,
-        .timeout => 98,
+        .timeout, .maxmem => 98,
     };
     var buf: [4096]u8 = undefined;
     var fw = std.Io.File.stdout().writer(io, &buf);
@@ -528,7 +557,11 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
             .deadlock => "\"deadlock\"",
             .eval_error => "\"error\"",
             .timeout => "\"incomplete\",\"reason\":\"timeout\"",
+            .maxmem => "\"incomplete\",\"reason\":\"maxmem\"",
         });
+        if (res.outcome == .maxmem) {
+            try w.print(",\"peakRssBytes\":{d},\"maxMemBytes\":{d}", .{ res.peak_rss_bytes, res.max_mem_bytes });
+        }
         if (res.outcome == .invariant) {
             try w.writeAll(",\"name\":");
             try rt.jsonStr(w, res.name);
@@ -543,7 +576,10 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
         }
         try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d}", .{ res.generated, res.depth, res.traces, res.seed });
         if (res.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{res.coverage_buckets});
-        if (res.outcome == .ok or res.outcome == .timeout)
+        if (res.outcome == .maxmem) {
+            var mbuf: [32]u8 = undefined;
+            try w.print(",\"hint\":\"Memory limit ({s}) reached. Try -reduce, narrower constants/bounds, or -maxstates.\"", .{rt.formatMemBytes(&mbuf, res.max_mem_bytes)});
+        } else if (res.outcome == .ok or res.outcome == .timeout)
             try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
         if (pr.prop_nodes.len > 0) {
             try w.writeAll(",\"propertiesNotChecked\":[");
@@ -573,6 +609,10 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
     switch (res.outcome) {
         .ok => try w.print("No error was found in {d} behaviors (this samples the state space; it is not a proof).\n", .{res.traces}),
         .timeout => try w.print("Stopped at -timeout after {d} behaviors: no error was found (not a proof).\n", .{res.traces}),
+        .maxmem => {
+            var mbuf: [32]u8 = undefined;
+            try w.print("Stopped at -maxmem ({s}) after {d} behaviors: no error was found (not a proof).\n", .{ rt.formatMemBytes(&mbuf, res.max_mem_bytes), res.traces });
+        },
         .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{res.name}),
         .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
         .eval_error => {
@@ -621,6 +661,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
                 .max_states = o.max_states,
                 .max_depth = o.max_depth,
                 .deadline_ns = o.deadline_ns,
+                .max_mem_bytes = o.max_mem_bytes,
             }, hit.bin, hit.consts, hit.spath, hit.src_files);
             if (rc != 97) return rc;
         }
@@ -748,6 +789,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .max_states = o.max_states,
         .max_depth = o.max_depth,
         .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
     }, bin.?, cpath, epr.spath, epr.p.src_files);
     if (rc == 97) {
         note(o, "bitset domain exceeded -> interpreter", .{});
@@ -757,7 +799,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro" };
+const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -1011,6 +1053,19 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             o.budget = bval;
+        } else if (eq(u8, name, "maxmem")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-maxmem needs a size (e.g. 4G, 512M, 50%)";
+                break;
+            }
+            o.max_mem = args[i];
+        } else if ((o.conform or o.mbt_mode) and eq(u8, name, "require-all-actions")) {
+            o.require_all_actions = true;
+        } else if ((o.conform or o.mbt_mode) and eq(u8, name, "require-all-fields")) {
+            o.require_all_fields = true;
+        } else if ((o.conform or o.mbt_mode) and eq(u8, name, "require-witnesses")) {
+            o.require_witnesses = true;
         } else if (eq(u8, name, "maxstates") or eq(u8, name, "maxdepth") or eq(u8, name, "timeout")) {
             i += 1;
             if (i >= args.len) {
@@ -1225,6 +1280,17 @@ fn realMain(init: std.process.Init) !u8 {
     const rep = Rep{ .a = a, .io = io, .json = o.json };
     if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
     if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));
+    if (o.max_mem == null) {
+        if (init.environ_map.get("TLZ_MAXMEM")) |em| if (em.len > 0) {
+            o.max_mem = em;
+        };
+    }
+    if (o.max_mem) |ms| {
+        o.max_mem_bytes = rt.parseMemLimit(io, ms) catch |e| switch (e) {
+            error.UnknownTotalMem => return rep.failAt("config", 151, .{ .hint = "specify an absolute byte size like -maxmem 4G or -maxmem 512M" }, "cannot resolve percentage -maxmem '{s}' on this platform", .{ms}),
+            error.InvalidMemLimit => return rep.failAt("config", 151, .{ .hint = "use e.g. -maxmem 4G, -maxmem 512MiB, -maxmem 2048M, or -maxmem 50%" }, "invalid -maxmem value '{s}'", .{ms}),
+        };
+    }
     if (o.lock_mode) {
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz lock LAWS.tlz" }, "no .tlz file given", .{});
         const spath = o.spec.?;
@@ -1311,6 +1377,7 @@ fn realMain(init: std.process.Init) !u8 {
             .mutant_timeout_s = o.mutant_timeout,
             .max_states = o.max_states,
             .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
             .workers = o.workers,
             .interp_only = o.mode == .interp,
             .json = o.json,
@@ -1340,6 +1407,7 @@ fn realMain(init: std.process.Init) !u8 {
             .runs = o.mbt_runs,
             .depth = o.mbt_depth,
             .seed = o.seed orelse 1,
+            .guided = o.sim_guided,
             .do_shrink = o.mbt_shrink,
             .replay_path = o.mbt_replay,
             .repro_dir = o.mbt_repro_dir,
@@ -1349,6 +1417,10 @@ fn realMain(init: std.process.Init) !u8 {
             .dump_trace_fmt = o.dump_trace_fmt,
             .dump_trace_path = o.dump_trace_path,
             .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
+            .require_all_actions = o.require_all_actions,
+            .require_all_fields = o.require_all_fields,
+            .require_witnesses = o.require_witnesses,
             .verbose = o.verbose,
             .spec_path = o.spec.?,
         });
@@ -1367,7 +1439,21 @@ fn realMain(init: std.process.Init) !u8 {
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
         defer pr.deinit();
-        return conform.run(a, io, &pr.p, .{ .trace = o.trace.?, .hidden = o.hidden, .stutter = o.stutter, .behavior = o.behavior, .limit = o.limit, .noconstraints = o.noconstraints, .json = o.json, .live = &pr.live });
+        return conform.run(a, io, &pr.p, .{
+            .trace = o.trace.?,
+            .hidden = o.hidden,
+            .stutter = o.stutter,
+            .behavior = o.behavior,
+            .limit = o.limit,
+            .noconstraints = o.noconstraints,
+            .json = o.json,
+            .live = &pr.live,
+            .surface = if (pr.surface) |*sm| sm else null,
+            .require_all_actions = o.require_all_actions,
+            .require_all_fields = o.require_all_fields,
+            .require_witnesses = o.require_witnesses,
+            .max_mem_bytes = o.max_mem_bytes,
+        });
     }
     if (o.eval_mode) {
         if (o.spec == null or o.eval_expr == null) {
@@ -1580,7 +1666,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     const sm: ?*const @import("tlz_lower.zig").SurfaceMap = if (pr.surface) |*s| s else null;
 
     // 1. Witness reachability gate
-    const wts = try audit.checkWitnesses(a, io, pr, sm, null, o.deadline_ns);
+    const wts = try audit.checkWitnesses(a, io, pr, sm, null, o.deadline_ns, o.max_mem_bytes);
     for (wts) |wt| {
         if (wt.status != .reachable) {
             var obuf: [2048]u8 = undefined;
@@ -1660,6 +1746,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
                 const left = @max(0, dl - std.Io.Timestamp.now(io, .awake).nanoseconds);
                 try argv.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d:.3}", .{@as(f64, @floatFromInt(left)) / 1e9}) });
             }
+            if (o.max_mem_bytes) |mm| try argv.appendSlice(a, &.{ "-maxmem", try std.fmt.allocPrint(a, "{d}", .{mm}) });
 
             const rres = try std.process.run(a, io, .{ .argv = argv.items, .stdout_limit = .limited(8 << 20) });
             const rc: u8 = switch (rres.term) {
@@ -1716,6 +1803,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
                         .live = live,
                         .coverage = true,
                         .deadline_ns = o.deadline_ns,
+                        .max_mem_bytes = o.max_mem_bytes,
                     });
                     if (ires.outcome != .ok or ires.distinct != distinct or ires.generated != generated) {
                         var obuf: [2048]u8 = undefined;
@@ -1739,7 +1827,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
                     const da = try audit.deadActionsFromCoverage(a, pr, sm, ires.cov);
                     dead_actions = da.dead;
                 } else {
-                    const da = try audit.checkDeadActions(a, io, pr, sm, cross_limit, o.deadline_ns);
+                    const da = try audit.checkDeadActions(a, io, pr, sm, cross_limit, o.deadline_ns, o.max_mem_bytes);
                     dead_actions = da.dead;
                 }
             }
@@ -1754,6 +1842,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
             .live = live,
             .coverage = true,
             .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
         });
         const code = format.exitCode(ires);
         if (code != 0) {
@@ -1834,7 +1923,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
 fn checkWitnessGate(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !?u8 {
     const sm = if (pr.surface) |*s| s else return null;
     if (sm.witness_names.len == 0) return null;
-    const wts = try audit.checkWitnesses(a, io, pr, sm, o.max_states, o.deadline_ns);
+    const wts = try audit.checkWitnesses(a, io, pr, sm, o.max_states, o.deadline_ns, o.max_mem_bytes);
     for (wts) |wt| {
         if (wt.status == .unreachable_) {
             var obuf: [2048]u8 = undefined;

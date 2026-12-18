@@ -318,7 +318,12 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
     if (res.outcome == .budget or res.outcome == .bound) {
         try w.writeAll(",\"reason\":");
         try rt.jsonStr(w, if (res.outcome == .budget) "budget" else @tagName(res.bound));
-        try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
+        if (res.outcome == .bound and res.bound == .maxmem) {
+            var mbuf: [32]u8 = undefined;
+            try w.print(",\"peakRssBytes\":{d},\"maxMemBytes\":{d},\"hint\":\"Memory limit ({s}) reached. Try -reduce, narrower constants/bounds, or -maxstates.\"", .{ res.peak_rss_bytes, res.max_mem_bytes, rt.formatMemBytes(&mbuf, res.max_mem_bytes) });
+        } else {
+            try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
+        }
     }
     const at_init = res.outcome == .invariant and trace != null and trace.?.len == 1;
     try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and trace != null) trace.?.len else res.depth });

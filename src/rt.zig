@@ -8,6 +8,7 @@
 //! slices, functions as Fn(K, V). Slices live in a per-state arena.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const G = @import("graph.zig");
 
 /// The tlz version, and the version of the JSON result format (`schema`).
@@ -2876,7 +2877,156 @@ pub const Kind = G.Kind;
 pub const Outcome = enum { ok, invariant, deadlock, eval_error, property, bound };
 
 /// Why a search stopped early (outcome .bound).
-pub const Bound = enum { none, maxstates, maxdepth, timeout };
+pub const Bound = enum { none, maxstates, maxdepth, timeout, maxmem };
+
+/// Returns the current process resident set size (RSS) in bytes (0 if unavailable).
+/// Zero-allocation, lock-free Linux `/proc/self/statm` fast path; falls back to
+/// `getrusage` on other POSIX platforms.
+pub fn currentRssBytes() u64 {
+    if (builtin.os.tag == .linux) {
+        const fd_rc = std.os.linux.open("/proc/self/statm", .{ .ACCMODE = .RDONLY }, 0);
+        if (std.os.linux.errno(fd_rc) != .SUCCESS) return 0;
+        const fd: std.os.linux.fd_t = @intCast(fd_rc);
+        defer _ = std.os.linux.close(fd);
+        var buf: [128]u8 = undefined;
+        const n_rc = std.os.linux.read(fd, &buf, buf.len);
+        if (std.os.linux.errno(n_rc) != .SUCCESS or n_rc == 0) return 0;
+        const text = buf[0..@min(n_rc, buf.len)];
+        var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+        _ = it.next() orelse return 0; // total program size
+        const rss_tok = it.next() orelse return 0; // resident pages
+        const pages = std.fmt.parseInt(u64, rss_tok, 10) catch return 0;
+        return pages *| @as(u64, std.heap.pageSize());
+    }
+    if (builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .openbsd or builtin.os.tag == .netbsd) {
+        if (@hasDecl(std.posix, "getrusage")) {
+            const ru = std.posix.getrusage(std.posix.rusage.SELF);
+            if (ru.maxrss > 0) {
+                const raw: u64 = @intCast(ru.maxrss);
+                return if (builtin.os.tag == .macos) raw else raw *| 1024;
+            }
+        }
+    }
+    return 0;
+}
+
+/// Reads an absolute small text file into `buf` using raw Linux syscalls (zero alloc).
+fn readProcFileLinux(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    if (builtin.os.tag != .linux) return null;
+    const fd_rc = std.os.linux.open(path, .{ .ACCMODE = .RDONLY }, 0);
+    if (std.os.linux.errno(fd_rc) != .SUCCESS) return null;
+    const fd: std.os.linux.fd_t = @intCast(fd_rc);
+    defer _ = std.os.linux.close(fd);
+    const n_rc = std.os.linux.read(fd, buf.ptr, buf.len);
+    if (std.os.linux.errno(n_rc) != .SUCCESS or n_rc == 0) return null;
+    return buf[0..@min(n_rc, buf.len)];
+}
+
+/// Returns total available system memory in bytes, respecting Linux cgroup v2/v1
+/// container memory limits when present.
+pub fn totalMemBytes(_: std.Io) ?u64 {
+    if (builtin.os.tag == .linux) {
+        var host_bytes: ?u64 = null;
+        var buf: [4096]u8 = undefined;
+        if (readProcFileLinux("/proc/meminfo", &buf)) |text| {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.startsWith(u8, line, "MemTotal:")) {
+                    var it = std.mem.tokenizeAny(u8, line["MemTotal:".len..], " \t\r");
+                    if (it.next()) |num_s| {
+                        if (std.fmt.parseInt(u64, num_s, 10)) |kb| {
+                            host_bytes = kb *| 1024;
+                        } else |_| {}
+                    }
+                    break;
+                }
+            }
+        }
+        var cbuf: [128]u8 = undefined;
+        // cgroup v2 limit
+        if (readProcFileLinux("/sys/fs/cgroup/memory.max", &cbuf)) |ctext| {
+            const trimmed = std.mem.trim(u8, ctext, " \t\r\n");
+            if (!std.mem.eql(u8, trimmed, "max")) {
+                if (std.fmt.parseInt(u64, trimmed, 10)) |lim| {
+                    if (lim > 0 and lim < (@as(u64, 1) << 58)) {
+                        host_bytes = if (host_bytes) |hb| @min(hb, lim) else lim;
+                    }
+                } else |_| {}
+            }
+        } else if (readProcFileLinux("/sys/fs/cgroup/memory/memory.limit_in_bytes", &cbuf)) |ctext| {
+            // cgroup v1 limit
+            const trimmed = std.mem.trim(u8, ctext, " \t\r\n");
+            if (std.fmt.parseInt(u64, trimmed, 10)) |lim| {
+                if (lim > 0 and lim < (@as(u64, 1) << 58)) {
+                    host_bytes = if (host_bytes) |hb| @min(hb, lim) else lim;
+                }
+            } else |_| {}
+        }
+        return host_bytes;
+    }
+    return null;
+}
+
+/// Parses a memory limit string such as `"4G"`, `"2048M"`, `"512MiB"`, `"1.5G"`,
+/// `"1073741824"`, or `"50%"` (percentage of total/cgroup RAM).
+pub fn parseMemLimit(io: std.Io, raw0: []const u8) error{ InvalidMemLimit, UnknownTotalMem }!u64 {
+    const raw = std.mem.trim(u8, raw0, " \t\r\n");
+    if (raw.len == 0) return error.InvalidMemLimit;
+    if (raw[raw.len - 1] == '%') {
+        const pct = std.fmt.parseFloat(f64, raw[0 .. raw.len - 1]) catch return error.InvalidMemLimit;
+        if (!std.math.isFinite(pct) or pct <= 0 or pct > 100.0) return error.InvalidMemLimit;
+        const total = totalMemBytes(io) orelse return error.UnknownTotalMem;
+        const computed = @as(f64, @floatFromInt(total)) * (pct / 100.0);
+        if (!std.math.isFinite(computed) or computed < 1.0) return error.InvalidMemLimit;
+        return @max(@as(u64, 1), @as(u64, @intFromFloat(computed)));
+    }
+    var split: usize = 0;
+    while (split < raw.len and (std.ascii.isDigit(raw[split]) or raw[split] == '.')) split += 1;
+    if (split == 0) return error.InvalidMemLimit;
+    const num_s = raw[0..split];
+    const suf = std.mem.trim(u8, raw[split..], " \t");
+    var lower_buf: [8]u8 = undefined;
+    if (suf.len > lower_buf.len) return error.InvalidMemLimit;
+    for (suf, 0..) |ch, i| lower_buf[i] = std.ascii.toLower(ch);
+    const lsuf = lower_buf[0..suf.len];
+    const mult: f64 = if (lsuf.len == 0 or std.mem.eql(u8, lsuf, "b"))
+        1.0
+    else if (std.mem.eql(u8, lsuf, "k") or std.mem.eql(u8, lsuf, "kb") or std.mem.eql(u8, lsuf, "kib"))
+        1024.0
+    else if (std.mem.eql(u8, lsuf, "m") or std.mem.eql(u8, lsuf, "mb") or std.mem.eql(u8, lsuf, "mib"))
+        1024.0 * 1024.0
+    else if (std.mem.eql(u8, lsuf, "g") or std.mem.eql(u8, lsuf, "gb") or std.mem.eql(u8, lsuf, "gib"))
+        1024.0 * 1024.0 * 1024.0
+    else if (std.mem.eql(u8, lsuf, "t") or std.mem.eql(u8, lsuf, "tb") or std.mem.eql(u8, lsuf, "tib"))
+        1024.0 * 1024.0 * 1024.0 * 1024.0
+    else
+        return error.InvalidMemLimit;
+    const val = std.fmt.parseFloat(f64, num_s) catch return error.InvalidMemLimit;
+    if (!std.math.isFinite(val) or val <= 0) return error.InvalidMemLimit;
+    const bytes_f = val * mult;
+    if (!std.math.isFinite(bytes_f) or bytes_f < 1.0 or bytes_f >= 1.8e19) return error.InvalidMemLimit;
+    return @intFromFloat(bytes_f);
+}
+
+/// Formats a byte count into a human-readable IEC unit (e.g., `"4.0 GiB"`, `"512.0 MiB"`).
+pub fn formatMemBytes(buf: []u8, bytes: u64) []const u8 {
+    const f: f64 = @floatFromInt(bytes);
+    if (bytes >= (@as(u64, 1) << 30)) {
+        return std.fmt.bufPrint(buf, "{d:.1} GiB", .{f / @as(f64, @floatFromInt(@as(u64, 1) << 30))}) catch "?";
+    } else if (bytes >= (@as(u64, 1) << 20)) {
+        return std.fmt.bufPrint(buf, "{d:.1} MiB", .{f / @as(f64, @floatFromInt(@as(u64, 1) << 20))}) catch "?";
+    } else if (bytes >= (@as(u64, 1) << 10)) {
+        return std.fmt.bufPrint(buf, "{d:.1} KiB", .{f / 1024.0}) catch "?";
+    }
+    return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "?";
+}
+
+/// Returns true if current RSS plus `extra_bytes` exceeds `max_mem_bytes`.
+pub inline fn overMaxMem(max_mem_bytes: ?u64, extra_bytes: usize) bool {
+    const lim = max_mem_bytes orelse return false;
+    if (lim == 0) return false;
+    return currentRssBytes() +| @as(u64, extra_bytes) > lim;
+}
 
 /// Limits and reports for a search.
 pub const RunOpts = struct {
@@ -2885,6 +3035,7 @@ pub const RunOpts = struct {
     max_states: ?u64 = null,
     max_depth: ?u64 = null,
     deadline_ns: ?i96 = null,
+    max_mem_bytes: ?u64 = null,
     /// NDJSON progress lines on stdout (json) or text on stderr, at most once a second
     progress: bool = false,
     json: bool = false,
@@ -2927,6 +3078,9 @@ pub fn Result(comptime S: type) type {
         trace_labels: ?[]const u32 = null,
         /// .bound: which bound stopped the search
         bound: Bound = .none,
+        /// .bound == .maxmem: observed RSS and configured memory ceiling in bytes
+        peak_rss_bytes: u64 = 0,
+        max_mem_bytes: u64 = 0,
         /// .eval_error: the state being expanded when it happened (0: initial)
         err_fp: u64 = 0,
     };
@@ -3163,6 +3317,7 @@ pub const Visited = struct {
     keep_parents: bool = true,
     single_writer: bool = false,
     is_keyed: bool = false,
+    max_mem_bytes: u64 = 0,
     count: std.atomic.Value(usize) = .init(0),
 
     inline fn shardLimit(n: usize) usize {
@@ -3704,6 +3859,7 @@ pub const Visited = struct {
         const sd = &v.shards[si];
         if (v.single_writer and !v.keep_parents and (sd.ro.bucket_len > 0 or sd.ro.slots.len >= 16384)) {
             const new_nbuckets: usize = if (sd.ro.bucket_len > 0) sd.ro.bucket_len * 2 else (@as(usize, 1) << compact_min_shift);
+            if (v.max_mem_bytes > 0 and overMaxMem(v.max_mem_bytes, new_nbuckets * @sizeOf(SimdBucket))) return error.MaxMemExceeded;
             const new_sh: u6 = @intCast(@ctz(new_nbuckets));
             const new_bs = try pa.alloc(SimdBucket, new_nbuckets);
             errdefer pa.free(new_bs);
@@ -3751,6 +3907,7 @@ pub const Visited = struct {
         }
         if (!v.keep_parents and (sd.ro.bucket_len > 0 or sd.ro.slots.len >= 16384)) {
             const new_nbuckets: usize = if (sd.ro.bucket_len > 0) sd.ro.bucket_len * 2 else (@as(usize, 1) << compact_min_shift);
+            if (v.max_mem_bytes > 0 and overMaxMem(v.max_mem_bytes, new_nbuckets * @sizeOf(CompactBucket))) return error.MaxMemExceeded;
             const new_sh: u6 = @intCast(@ctz(new_nbuckets));
             const new_bs = try pa.alloc(CompactBucket, new_nbuckets);
             errdefer pa.free(new_bs);
@@ -3797,6 +3954,12 @@ pub const Visited = struct {
         }
         const old_len = sd.ro.slots.len;
         const new_len = old_len * 2;
+        if (v.max_mem_bytes > 0) {
+            var need: usize = new_len * @sizeOf(u64);
+            if (sd.ro.parents.len > 0) need +|= new_len * @sizeOf(u64);
+            if (sd.rw.fresh.len > 0) need +|= (new_len / 64) * @sizeOf(u64);
+            if (overMaxMem(v.max_mem_bytes, need)) return error.MaxMemExceeded;
+        }
         const new_sh: u6 = @intCast(@ctz(new_len));
         const old = sd.ro.slots;
         const old_p = sd.ro.parents;
@@ -3995,6 +4158,7 @@ pub fn Search(comptime S: type) type {
             act_key: u64 = Key.none,
             opts: RunOpts,
             bound_hit: std.atomic.Value(u8) = .init(0),
+            last_mem_check_ns: std.atomic.Value(i64) = .init(0),
             /// several workers expand this level in key order (see Key)
             keyed: bool = false,
             /// per frontier state (keyed): its fingerprint, and how many
@@ -4919,14 +5083,21 @@ pub fn Search(comptime S: type) type {
                     outer: while (!sh.stop.load(.acquire)) {
                         const start = sh.cursor.fetchAdd(chunk, .monotonic);
                         if (start >= total) break;
-                        if (sh.opts.max_states != null or sh.opts.deadline_ns != null) {
+                        if (sh.opts.max_states != null or sh.opts.deadline_ns != null or sh.opts.max_mem_bytes != null) {
                             const cur_cnt = if (sh.use_dense) sh.dense.?.count.load(.monotonic) else sh.visited.count.load(.monotonic);
-                            const b: Bound = if (sh.opts.max_states != null and cur_cnt >= sh.opts.max_states.?)
+                            var b: Bound = if (sh.opts.max_states != null and cur_cnt >= sh.opts.max_states.?)
                                 .maxstates
                             else if (sh.opts.deadline_ns != null and nowNs(sh.opts.io) >= sh.opts.deadline_ns.?)
                                 .timeout
                             else
                                 .none;
+                            if (b == .none) if (sh.opts.max_mem_bytes) |mm| {
+                                const now_i64: i64 = @truncate(nowNs(sh.opts.io));
+                                const prev = sh.last_mem_check_ns.load(.monotonic);
+                                if (now_i64 - prev >= 50_000_000 and sh.last_mem_check_ns.cmpxchgWeak(prev, now_i64, .monotonic, .monotonic) == null) {
+                                    if (overMaxMem(mm, 0)) b = .maxmem;
+                                }
+                            };
                             if (b != .none) {
                                 _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                                 sh.stop.store(true, .release);
@@ -5019,13 +5190,20 @@ pub fn Search(comptime S: type) type {
                     if (start >= sh.frontier.len) break;
                     // keyed: past the index of an error found, nothing smaller can come
                     if (sh.keyed and start > Key.index(sh.fail_key.load(.monotonic))) break;
-                    if (sh.opts.max_states != null or sh.opts.deadline_ns != null) {
-                        const b: Bound = if (sh.opts.max_states != null and sh.visited.count.load(.monotonic) >= sh.opts.max_states.?)
+                    if (sh.opts.max_states != null or sh.opts.deadline_ns != null or sh.opts.max_mem_bytes != null) {
+                        var b: Bound = if (sh.opts.max_states != null and sh.visited.count.load(.monotonic) >= sh.opts.max_states.?)
                             .maxstates
                         else if (sh.opts.deadline_ns != null and nowNs(sh.opts.io) >= sh.opts.deadline_ns.?)
                             .timeout
                         else
                             .none;
+                        if (b == .none) if (sh.opts.max_mem_bytes) |mm| {
+                            const now_i64: i64 = @truncate(nowNs(sh.opts.io));
+                            const prev = sh.last_mem_check_ns.load(.monotonic);
+                            if (now_i64 - prev >= 50_000_000 and sh.last_mem_check_ns.cmpxchgWeak(prev, now_i64, .monotonic, .monotonic) == null) {
+                                if (overMaxMem(mm, 0)) b = .maxmem;
+                            }
+                        };
                         if (b != .none) {
                             _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                             sh.stop.store(true, .release);
@@ -5226,6 +5404,7 @@ pub fn Search(comptime S: type) type {
 
             var res = Result(S){};
             var visited = try Visited.initOpts(1 << 16, true);
+            visited.max_mem_bytes = opts.max_mem_bytes orelse 0;
             defer if (res.outcome != .ok and res.outcome != .bound) visited.deinit();
             var sleep_map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
             defer sleep_map.deinit(pa);
@@ -5417,26 +5596,38 @@ pub fn Search(comptime S: type) type {
                     .maxstates
                 else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
                     .timeout
+                else if (overMaxMem(opts.max_mem_bytes, 0))
+                    .maxmem
                 else
                     .none;
                 if (stop_at != .none) {
                     res.outcome = .bound;
                     res.bound = stop_at;
+                    if (stop_at == .maxmem) {
+                        res.peak_rss_bytes = currentRssBytes();
+                        res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                    }
                     res.queue_left = level_count;
                     break;
                 }
 
                 for (cur_q.items, 0..) |*entry, qi| {
-                    if ((qi & 255) == 0 and (opts.max_states != null or opts.deadline_ns != null)) {
+                    if ((qi & 255) == 0 and (opts.max_states != null or opts.deadline_ns != null or opts.max_mem_bytes != null)) {
                         const b: Bound = if (opts.max_states != null and res.distinct + w.distinct_added >= opts.max_states.?)
                             .maxstates
                         else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
                             .timeout
+                        else if (overMaxMem(opts.max_mem_bytes, 0))
+                            .maxmem
                         else
                             .none;
                         if (b != .none) {
                             res.outcome = .bound;
                             res.bound = b;
+                            if (b == .maxmem) {
+                                res.peak_rss_bytes = currentRssBytes();
+                                res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                            }
                             res.generated += w.generated;
                             res.distinct += w.distinct_added;
                             res.queue_left = (level_count - qi) + next_q.items.len;
@@ -5482,6 +5673,14 @@ pub fn Search(comptime S: type) type {
                             w.action_fresh = 0;
                             w.probe_only = false;
                             S.nextAction(&c, s_ptr, &w, k) catch |e| {
+                                if (e == error.MaxMemExceeded) {
+                                    res.outcome = .bound;
+                                    res.bound = .maxmem;
+                                    res.peak_rss_bytes = currentRssBytes();
+                                    res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                                    w.stop = true;
+                                    break;
+                                }
                                 if (e == error.EvalFailed) {
                                     if (res.outcome == .ok) {
                                         res.outcome = .eval_error;
@@ -5518,6 +5717,14 @@ pub fn Search(comptime S: type) type {
                             w.action_fresh = 0;
                             w.probe_only = false;
                             S.nextAction(&c, s_ptr, &w, k) catch |e| {
+                                if (e == error.MaxMemExceeded) {
+                                    res.outcome = .bound;
+                                    res.bound = .maxmem;
+                                    res.peak_rss_bytes = currentRssBytes();
+                                    res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                                    w.stop = true;
+                                    break;
+                                }
                                 if (e == error.EvalFailed) {
                                     if (res.outcome == .ok) {
                                         res.outcome = .eval_error;
@@ -5545,6 +5752,14 @@ pub fn Search(comptime S: type) type {
                             w.action_succs = 0;
                             w.probe_only = true;
                             S.nextAction(&c, s_ptr, &w, k) catch |e| {
+                                if (e == error.MaxMemExceeded) {
+                                    res.outcome = .bound;
+                                    res.bound = .maxmem;
+                                    res.peak_rss_bytes = currentRssBytes();
+                                    res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                                    w.stop = true;
+                                    break;
+                                }
                                 if (e == error.EvalFailed) {
                                     if (res.outcome == .ok) {
                                         res.outcome = .eval_error;
@@ -5629,7 +5844,15 @@ pub fn Search(comptime S: type) type {
             const will_partitioned = (comptime isFixedState(S.State)) and !use_dense and !keep_parents and opts.fast and !S.has_graph and S.nacts == 0 and threads > 1 and threads <= Visited.num_shards;
             const single_writer = !use_dense and !keep_parents and (threads == 1 or will_partitioned);
             var visited: Visited = if (use_dense) .{} else try Visited.initMode(1 << 19, keep_parents, single_writer);
+            visited.max_mem_bytes = opts.max_mem_bytes orelse 0;
             defer if (!use_dense and !keep_parents and res.outcome != .ok and res.outcome != .bound) visited.deinit();
+            if (use_dense and overMaxMem(opts.max_mem_bytes, ((S.dense_space + 63) / 64) * @sizeOf(u64))) {
+                res.outcome = .bound;
+                res.bound = .maxmem;
+                res.peak_rss_bytes = currentRssBytes();
+                res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                return res;
+            }
             var dense: DenseVisited = if (use_dense) try DenseVisited.init(S.dense_space) else .{};
             defer if (use_dense) dense.deinit();
             const constrained = S.cactive.len > 0 or S.aactive.len > 0;
@@ -5812,16 +6035,32 @@ pub fn Search(comptime S: type) type {
                     .maxstates
                 else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
                     .timeout
+                else if (overMaxMem(opts.max_mem_bytes, 0))
+                    .maxmem
                 else
                     .none;
                 if (stop_at != .none) {
                     res.outcome = .bound;
                     res.bound = stop_at;
+                    if (stop_at == .maxmem) {
+                        res.peak_rss_bytes = currentRssBytes();
+                        res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                    }
                     res.queue_left = level_count;
                     break;
                 }
                 if (!use_dense and !visited.single_writer) {
-                    try visited.growOverloaded(batch_cap);
+                    visited.growOverloaded(batch_cap) catch |e| switch (e) {
+                        error.MaxMemExceeded => {
+                            res.outcome = .bound;
+                            res.bound = .maxmem;
+                            res.peak_rss_bytes = currentRssBytes();
+                            res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                            res.queue_left = level_count;
+                            break;
+                        },
+                        else => return e,
+                    };
                 }
                 sh.frontier = frontier.items;
                 sh.cursor.store(0, .monotonic);
@@ -5848,10 +6087,18 @@ pub fn Search(comptime S: type) type {
                     sh.level_barrier.wait(opts.io, threads);
                 }
                 const won = settle(workers, &res);
+                var hit_maxmem = false;
                 for (workers) |*w| if (w.err) |e| {
                     if (e == error.DenseOverflow) return error.DenseOverflow;
+                    if (e == error.MaxMemExceeded) {
+                        hit_maxmem = true;
+                        continue;
+                    }
                     if (res.outcome == .ok) return e;
                 };
+                if (hit_maxmem and res.outcome == .ok) {
+                    _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(Bound.maxmem), .monotonic, .monotonic);
+                }
                 if (sh.keyed and won.key != Key.none) {
                     // what one worker would have done up to the error: the
                     // states before it, and the one it is in up to `cut`
@@ -5871,6 +6118,10 @@ pub fn Search(comptime S: type) type {
                 if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
                     res.outcome = .bound;
                     res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
+                    if (res.bound == .maxmem) {
+                        res.peak_rss_bytes = currentRssBytes();
+                        res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                    }
                     var done: u64 = 0;
                     for (workers) |*w| done += w.expanded;
                     res.queue_left = level_count - done;
@@ -6108,10 +6359,11 @@ pub const SimOpts = struct {
     threads: usize = 1,
     io: std.Io,
     deadline_ns: ?i96 = null,
+    max_mem_bytes: ?u64 = null,
     guided: bool = false,
 };
 
-pub const SimOutcome = enum { ok, invariant, deadlock, eval_error, timeout };
+pub const SimOutcome = enum { ok, invariant, deadlock, eval_error, timeout, maxmem };
 
 pub fn SimResult(comptime S: type) type {
     return struct {
@@ -6125,6 +6377,8 @@ pub fn SimResult(comptime S: type) type {
         seed: u64 = 0,
         guided: bool = false,
         coverage_buckets: u64 = 0,
+        peak_rss_bytes: u64 = 0,
+        max_mem_bytes: u64 = 0,
         trace: ?[]const S.State = null,
         labels: ?[]const u32 = null,
     };
@@ -6307,6 +6561,13 @@ pub fn Simulate(comptime S: type) type {
                         w.stop.store(true, .release);
                         return;
                     };
+                    if (overMaxMem(w.opts.max_mem_bytes, 0)) {
+                        w.res.outcome = .maxmem;
+                        w.res.peak_rss_bytes = currentRssBytes();
+                        w.res.max_mem_bytes = w.opts.max_mem_bytes orelse 0;
+                        w.stop.store(true, .release);
+                        return;
+                    }
                     _ = trace_arena.reset(.retain_capacity);
                     const ta = trace_arena.allocator();
                     trace = .empty;
@@ -6351,6 +6612,14 @@ pub fn Simulate(comptime S: type) type {
                                 w.stop.store(true, .release);
                                 return;
                             };
+                            if (overMaxMem(w.opts.max_mem_bytes, 0)) {
+                                w.res.outcome = .maxmem;
+                                w.res.peak_rss_bytes = currentRssBytes();
+                                w.res.max_mem_bytes = w.opts.max_mem_bytes orelse 0;
+                                w.res.depth = @max(w.res.depth, trace.items.len);
+                                w.stop.store(true, .release);
+                                return;
+                            }
                         }
                         _ = step_arena.reset(.retain_capacity);
                         const sa = step_arena.allocator();
@@ -6600,13 +6869,17 @@ pub fn Simulate(comptime S: type) type {
             var winner: ?*const SimWorker = null;
             for (ws) |*w| {
                 if (w.res.outcome == .ok) continue;
-                if (winner == null or (winner.?.res.outcome == .timeout and w.res.outcome != .timeout)) winner = w;
+                const w_bound = w.res.outcome == .timeout or w.res.outcome == .maxmem;
+                const prev_bound = if (winner) |pw| (pw.res.outcome == .timeout or pw.res.outcome == .maxmem) else true;
+                if (winner == null or (prev_bound and !w_bound)) winner = w;
             }
             if (winner) |w| {
                 res.outcome = w.res.outcome;
                 res.name = w.res.name;
                 res.err_msg = if (w.res.err_msg.len > 0) try keep.dupe(u8, w.res.err_msg) else "";
                 res.err_line = w.res.err_line;
+                res.peak_rss_bytes = w.res.peak_rss_bytes;
+                res.max_mem_bytes = w.res.max_mem_bytes;
                 if (w.res.trace) |tr| {
                     const out = try keep.alloc(S.State, tr.len);
                     for (out, tr) |*d, s| d.* = try copyVal(S.State, keep, s);
@@ -6742,6 +7015,9 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             const t = try std.fmt.parseFloat(f64, args[i]);
             if (std.math.isFinite(t) and t >= 0 and t < 1e9)
                 ro.deadline_ns = nowNs(io) + @as(i96, @intFromFloat(t * 1e9));
+        } else if (i + 1 < args.len and std.mem.eql(u8, x, "-maxmem")) {
+            i += 1;
+            ro.max_mem_bytes = parseMemLimit(io, args[i]) catch null;
         }
     }
     const t0 = std.Io.Timestamp.now(io, .awake);
@@ -6850,6 +7126,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             .threads = threads,
             .io = io,
             .deadline_ns = ro.deadline_ns,
+            .max_mem_bytes = ro.max_mem_bytes,
             .guided = sim_guided,
         }, a);
         const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
@@ -6858,7 +7135,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             .invariant => 12,
             .deadlock => 11,
             .eval_error => 255,
-            .timeout => 98,
+            .timeout, .maxmem => 98,
         };
         if (json) {
             try w.writeAll("{\"status\":");
@@ -6868,7 +7145,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 .deadlock => "\"deadlock\"",
                 .eval_error => "\"error\"",
                 .timeout => "\"incomplete\",\"reason\":\"timeout\"",
+                .maxmem => "\"incomplete\",\"reason\":\"maxmem\"",
             });
+            if (sres.outcome == .maxmem) {
+                try w.print(",\"peakRssBytes\":{d},\"maxMemBytes\":{d}", .{ sres.peak_rss_bytes, sres.max_mem_bytes });
+            }
             if (sres.outcome == .invariant) {
                 try w.writeAll(",\"name\":");
                 try jsonStr(w, sres.name);
@@ -6885,7 +7166,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             }
             try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d}", .{ sres.generated, sres.depth, sres.traces, sres.seed });
             if (sres.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{sres.coverage_buckets});
-            if (sres.outcome == .ok or sres.outcome == .timeout)
+            if (sres.outcome == .maxmem) {
+                var mbuf: [32]u8 = undefined;
+                try w.print(",\"hint\":\"Memory limit ({s}) reached. Try -reduce, narrower constants/bounds, or -maxstates.\"", .{formatMemBytes(&mbuf, sres.max_mem_bytes)});
+            } else if (sres.outcome == .ok or sres.outcome == .timeout)
                 try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
             if (comptime S.has_live) if (S.props.len > 0) {
                 try w.writeAll(",\"propertiesNotChecked\":[");
@@ -6946,6 +7230,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
         switch (sres.outcome) {
             .ok => try w.print("No error was found in {d} behaviors (this samples the state space; it is not a proof).\n", .{sres.traces}),
             .timeout => try w.print("Stopped at -timeout after {d} behaviors: no error was found (not a proof).\n", .{sres.traces}),
+            .maxmem => {
+                var mbuf: [32]u8 = undefined;
+                try w.print("Stopped at -maxmem ({s}) after {d} behaviors: no error was found (not a proof).\n", .{ formatMemBytes(&mbuf, sres.max_mem_bytes), sres.traces });
+            },
             .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{sres.name}),
             .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
             .eval_error => try w.print("Error: line {d}: {s}\n", .{ sres.err_line % line_stride, sres.err_msg }),
@@ -7013,7 +7301,12 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
         }
         if (res.outcome == .bound) {
             try w.print(",\"reason\":\"{s}\"", .{@tagName(res.bound)});
-            try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
+            if (res.bound == .maxmem) {
+                var mbuf: [32]u8 = undefined;
+                try w.print(",\"peakRssBytes\":{d},\"maxMemBytes\":{d},\"hint\":\"Memory limit ({s}) reached. Try -reduce, narrower constants/bounds, or -maxstates.\"", .{ res.peak_rss_bytes, res.max_mem_bytes, formatMemBytes(&mbuf, res.max_mem_bytes) });
+            } else {
+                try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
+            }
         }
         const at_init = res.outcome == .invariant and res.trace != null and res.trace.?.len == 1;
         try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and res.trace != null) res.trace.?.len else res.depth });
@@ -7169,7 +7462,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             }
             code = 255;
         },
-        .bound => try w.print("Search stopped early (-{s} reached): no error was found in the states explored so far, but not every state was explored.\n", .{@tagName(res.bound)}),
+        .bound => if (res.bound == .maxmem) {
+            var pbuf: [32]u8 = undefined;
+            var mbuf: [32]u8 = undefined;
+            try w.print("Search stopped early (-maxmem {s} reached, RSS {s}): no error was found in the states explored so far, but not every state was explored.\n", .{ formatMemBytes(&mbuf, res.max_mem_bytes), formatMemBytes(&pbuf, res.peak_rss_bytes) });
+        } else try w.print("Search stopped early (-{s} reached): no error was found in the states explored so far, but not every state was explored.\n", .{@tagName(res.bound)}),
     }
     try w.print("{d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.generated, res.distinct, res.queue_left });
     try w.print("The depth of the complete state graph search is {d}.\n", .{res.depth});
@@ -7402,4 +7699,26 @@ test "Visited SimdBucket single-writer promotion, lossless rehash, and shardOwne
         const absent = (@as(u64, 42) << 56) | (mix(0x9999_aaaa, @intCast(k + 1)) & 0x00ff_ffff_ffff_ffff);
         try std.testing.expect(!v.contains(absent));
     }
+}
+
+test "parseMemLimit and formatMemBytes" {
+    const io = std.testing.io;
+    try std.testing.expectEqual(@as(u64, 1024), try parseMemLimit(io, "1K"));
+    try std.testing.expectEqual(@as(u64, 1024), try parseMemLimit(io, "1kib"));
+    try std.testing.expectEqual(@as(u64, 512 * 1024 * 1024), try parseMemLimit(io, "512M"));
+    try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024 * 1024), try parseMemLimit(io, "4G"));
+    try std.testing.expectEqual(@as(u64, 1536 * 1024 * 1024), try parseMemLimit(io, "1.5GiB"));
+    try std.testing.expectEqual(@as(u64, 4096), try parseMemLimit(io, "4096"));
+    try std.testing.expectError(error.InvalidMemLimit, parseMemLimit(io, "0"));
+    try std.testing.expectError(error.InvalidMemLimit, parseMemLimit(io, "-5M"));
+    try std.testing.expectError(error.InvalidMemLimit, parseMemLimit(io, "150%"));
+    try std.testing.expectError(error.InvalidMemLimit, parseMemLimit(io, "12Z"));
+    if (builtin.os.tag == .linux) {
+        const pct = try parseMemLimit(io, "50%");
+        try std.testing.expect(pct > 0);
+        try std.testing.expect(currentRssBytes() > 0);
+    }
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("4.0 GiB", formatMemBytes(&buf, 4 * 1024 * 1024 * 1024));
+    try std.testing.expectEqualStrings("512.0 MiB", formatMemBytes(&buf, 512 * 1024 * 1024));
 }

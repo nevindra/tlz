@@ -33,6 +33,8 @@ pub const Options = struct {
     max_depth: ?u64 = null,
     /// stop (outcome .bound) at this time (awake clock, ns)
     deadline_ns: ?i96 = null,
+    /// stop (outcome .bound, .maxmem) if RSS exceeds this many bytes
+    max_mem_bytes: ?u64 = null,
     /// called after each level
     progress: ?Progress = null,
 };
@@ -46,7 +48,7 @@ pub const Progress = struct {
 };
 
 /// Why a search stopped early (outcome .bound).
-pub const Bound = enum { none, maxstates, maxdepth, timeout };
+pub const Bound = enum { none, maxstates, maxdepth, timeout, maxmem };
 
 fn nowNs(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, .awake).nanoseconds;
@@ -89,6 +91,9 @@ pub const Result = struct {
     trace_labels: ?[]const u32 = null,
     /// .bound: which bound stopped the search
     bound: Bound = .none,
+    /// .bound == .maxmem: observed RSS and configured memory ceiling in bytes
+    peak_rss_bytes: u64 = 0,
+    max_mem_bytes: u64 = 0,
     /// .eval_error: the state being expanded when it happened (0: an initial state)
     err_fp: u64 = 0,
 };
@@ -288,8 +293,9 @@ const Shared = struct {
     constrained: bool = false,
     cov_on: bool = false,
     cov_root: ?*ast.Def = null,
-    /// set by a worker that hit -maxstates or -timeout (a Bound)
+    /// set by a worker that hit -maxstates, -timeout or -maxmem (a Bound)
     bound_hit: std.atomic.Value(u8) = .init(0),
+    last_mem_check_ns: std.atomic.Value(i64) = .init(0),
     /// the visited table grows when half full, at any time: an insert goes
     /// through a gate (each worker's in_insert) that a grower closes
     growing: std.atomic.Value(bool) = .init(false),
@@ -989,11 +995,18 @@ const Worker = struct {
         try w.rec.add(w.cur_fp, enabled, w.pbits, w.succ.items, w.masks.items);
     }
 
-    /// -maxstates / -timeout, checked once per chunk of states.
+    /// -maxstates / -timeout / -maxmem, checked once per chunk of states.
     fn overBound(w: *Worker) ?Bound {
         const o = w.sh.opts;
         if (o.max_states) |m| if (w.sh.visited.count.load(.monotonic) >= m) return .maxstates;
         if (o.deadline_ns) |d| if (nowNs(o.io) >= d) return .timeout;
+        if (o.max_mem_bytes) |mm| {
+            const now_i64: i64 = @truncate(nowNs(o.io));
+            const prev = w.sh.last_mem_check_ns.load(.monotonic);
+            if (now_i64 - prev >= 50_000_000 and w.sh.last_mem_check_ns.cmpxchgWeak(prev, now_i64, .monotonic, .monotonic) == null) {
+                if (rt.overMaxMem(mm, 0)) return .maxmem;
+            }
+        }
         return null;
     }
 
@@ -1114,7 +1127,7 @@ const Worker = struct {
             if (start >= sh.frontier.len) break;
             // keyed: past the index of an error found, nothing smaller can come
             if (start > Key.index(sh.fail_key.load(.monotonic))) break;
-            if (sh.opts.max_states != null or sh.opts.deadline_ns != null) if (w.overBound()) |b| {
+            if (sh.opts.max_states != null or sh.opts.deadline_ns != null or sh.opts.max_mem_bytes != null) if (w.overBound()) |b| {
                 _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                 sh.stop.store(true, .release);
                 return;
@@ -1197,6 +1210,7 @@ fn runPor(p: *const E.Program, opts: Options) !Result {
 
     var res = Result{};
     var visited = try Visited.init(1 << 16);
+    visited.max_mem_bytes = opts.max_mem_bytes orelse 0;
     defer visited.deinit();
     var sleep_map: std.AutoHashMapUnmanaged(u64, u64) = .empty;
     defer sleep_map.deinit(pa);
@@ -1428,27 +1442,39 @@ fn runPor(p: *const E.Program, opts: Options) !Result {
             .maxstates
         else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
             .timeout
+        else if (rt.overMaxMem(opts.max_mem_bytes, 0))
+            .maxmem
         else
             .none;
         if (stop_at != .none) {
             res.outcome = .bound;
             res.bound = stop_at;
+            if (stop_at == .maxmem) {
+                res.peak_rss_bytes = rt.currentRssBytes();
+                res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+            }
             res.queue_left = level_count;
             break;
         }
 
         const level_u32: u32 = @intCast(res.depth);
         for (cur_q.items, 0..) |entry, qi| {
-            if ((qi & 255) == 0 and (opts.max_states != null or opts.deadline_ns != null)) {
+            if ((qi & 255) == 0 and (opts.max_states != null or opts.deadline_ns != null or opts.max_mem_bytes != null)) {
                 const b: Bound = if (opts.max_states != null and res.distinct + sink.distinct_added >= opts.max_states.?)
                     .maxstates
                 else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
                     .timeout
+                else if (rt.overMaxMem(opts.max_mem_bytes, 0))
+                    .maxmem
                 else
                     .none;
                 if (b != .none) {
                     res.outcome = .bound;
                     res.bound = b;
+                    if (b == .maxmem) {
+                        res.peak_rss_bytes = rt.currentRssBytes();
+                        res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                    }
                     res.generated += sink.generated;
                     res.distinct += sink.distinct_added;
                     res.queue_left = (level_count - qi) + next_q.items.len;
@@ -1487,6 +1513,14 @@ fn runPor(p: *const E.Program, opts: Options) !Result {
                     sink.probe_only = false;
                     var c = E.Ctx{ .p = p, .a = a, .cur = cur, .next = next, .trail = trail, .same = same, .level = level_u32 };
                     c.act(por.actions[k], null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+                        if (e == error.MaxMemExceeded) {
+                            res.outcome = .bound;
+                            res.bound = .maxmem;
+                            res.peak_rss_bytes = rt.currentRssBytes();
+                            res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                            sink.stop = true;
+                            break;
+                        }
                         if (e == error.EvalFailed) {
                             if (res.outcome == .ok) {
                                 res.outcome = .eval_error;
@@ -1526,6 +1560,14 @@ fn runPor(p: *const E.Program, opts: Options) !Result {
                     sink.probe_only = false;
                     var c = E.Ctx{ .p = p, .a = a, .cur = cur, .next = next, .trail = trail, .same = same, .level = level_u32 };
                     c.act(por.actions[k], null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+                        if (e == error.MaxMemExceeded) {
+                            res.outcome = .bound;
+                            res.bound = .maxmem;
+                            res.peak_rss_bytes = rt.currentRssBytes();
+                            res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                            sink.stop = true;
+                            break;
+                        }
                         if (e == error.EvalFailed) {
                             if (res.outcome == .ok) {
                                 res.outcome = .eval_error;
@@ -1555,6 +1597,14 @@ fn runPor(p: *const E.Program, opts: Options) !Result {
                     sink.probe_only = true;
                     var c = E.Ctx{ .p = p, .a = a, .cur = cur, .next = next, .trail = trail, .same = same, .level = level_u32 };
                     c.act(por.actions[k], null, null, .{ .ctx = &sink, .emit = PorSink.emit }) catch |e| {
+                        if (e == error.MaxMemExceeded) {
+                            res.outcome = .bound;
+                            res.bound = .maxmem;
+                            res.peak_rss_bytes = rt.currentRssBytes();
+                            res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                            sink.stop = true;
+                            break;
+                        }
                         if (e == error.EvalFailed) {
                             if (res.outcome == .ok) {
                                 res.outcome = .eval_error;
@@ -1620,6 +1670,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     var res = Result{};
     const t_start = nowNs(opts.io);
     var visited = try Visited.init(1 << 16);
+    visited.max_mem_bytes = opts.max_mem_bytes orelse 0;
     const nvars = p.m.variables.len;
     const pa = std.heap.page_allocator;
 
@@ -1757,16 +1808,32 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             .maxstates
         else if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?)
             .timeout
+        else if (rt.overMaxMem(opts.max_mem_bytes, 0))
+            .maxmem
         else
             .none;
         if (stop_at != .none) {
             res.outcome = .bound;
             res.bound = stop_at;
+            if (stop_at == .maxmem) {
+                res.peak_rss_bytes = rt.currentRssBytes();
+                res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+            }
             res.queue_left = frontier.items.len;
             break;
         }
 
-        try visited.growOverloaded(32);
+        visited.growOverloaded(32) catch |e| switch (e) {
+            error.MaxMemExceeded => {
+                res.outcome = .bound;
+                res.bound = .maxmem;
+                res.peak_rss_bytes = rt.currentRssBytes();
+                res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+                res.queue_left = frontier.items.len;
+                break;
+            },
+            else => return e,
+        };
         sh.frontier = frontier.items;
         sh.level = @intCast(res.depth);
         sh.cursor.store(0, .monotonic);
@@ -1795,9 +1862,17 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             sh.level_barrier.wait(opts.io, opts.threads);
         }
         const won = settle(workers, &res);
+        var hit_maxmem = false;
         for (workers) |*w| if (w.err) |e| {
+            if (e == error.MaxMemExceeded) {
+                hit_maxmem = true;
+                continue;
+            }
             if (res.outcome == .ok or e == error.NeedVarHashes) return e;
         };
+        if (hit_maxmem and res.outcome == .ok) {
+            _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(Bound.maxmem), .monotonic, .monotonic);
+        }
         // the part of a level that ended the search that one worker does
         if (sh.keyed and sh.cov_on) for (workers) |*w| try w.covLevel(won.cut);
         if (sh.keyed and won.key != Key.none) {
@@ -1819,6 +1894,10 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
         if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
             res.outcome = .bound;
             res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
+            if (res.bound == .maxmem) {
+                res.peak_rss_bytes = rt.currentRssBytes();
+                res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+            }
             // what is left: the unexpanded part of this level and the next level so far
             var done: u64 = 0;
             for (workers) |*w| done += w.expanded;

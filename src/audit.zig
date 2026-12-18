@@ -76,6 +76,7 @@ pub const AuditOpts = struct {
     mutant_timeout_s: f64 = 5.0,
     max_states: ?u64 = null,
     deadline_ns: ?i96 = null,
+    max_mem_bytes: ?u64 = null,
     workers: usize = 1,
     interp_only: bool = false,
     json: bool = false,
@@ -90,6 +91,7 @@ pub fn checkWitnesses(
     surface: ?*const L.SurfaceMap,
     max_states: ?u64,
     deadline_ns: ?i96,
+    max_mem_bytes: ?u64,
 ) ![]WitnessReport {
     const sm = surface orelse return &.{};
     if (sm.witness_names.len == 0) return &.{};
@@ -124,6 +126,7 @@ pub fn checkWitnesses(
             .io = io,
             .max_states = max_states,
             .deadline_ns = deadline_ns,
+            .max_mem_bytes = max_mem_bytes,
         });
         out[i] = switch (res.outcome) {
             .invariant => .{
@@ -189,6 +192,7 @@ pub fn checkDeadActions(
     surface: ?*const L.SurfaceMap,
     max_states: ?u64,
     deadline_ns: ?i96,
+    max_mem_bytes: ?u64,
 ) !DeadActionsResult {
     const res = try check.run(&pr.p, .{
         .threads = 1,
@@ -197,6 +201,7 @@ pub fn checkDeadActions(
         .coverage = true,
         .max_states = max_states,
         .deadline_ns = deadline_ns,
+        .max_mem_bytes = max_mem_bytes,
     });
     return deadActionsFromCoverage(a, pr, surface, res.cov);
 }
@@ -508,6 +513,7 @@ pub fn runMutate(
             .live = if (pr.prop_nodes.len > 0) &pr.live else null,
             .max_states = opts.mutant_max_states,
             .deadline_ns = m_deadline,
+            .max_mem_bytes = opts.max_mem_bytes,
         });
         var bucket: MutantBucket = switch (res.outcome) {
             .invariant, .property, .deadlock => .killed,
@@ -584,8 +590,11 @@ fn runMutateCompiled(
     const ms_str = try std.fmt.allocPrint(a, "{d}", .{opts.mutant_max_states});
     const to_str = try std.fmt.allocPrint(a, "{d:.2}", .{opts.mutant_timeout_s});
     const w_str = try std.fmt.allocPrint(a, "{d}", .{@max(opts.workers, 1)});
+    var m_argv: std.ArrayList([]const u8) = .empty;
+    try m_argv.appendSlice(a, &.{ bin, "-consts", consts_path, "-mutant-sweep", "-maxstates", ms_str, "-timeout", to_str, "-workers", w_str });
+    if (opts.max_mem_bytes) |mm| try m_argv.appendSlice(a, &.{ "-maxmem", try std.fmt.allocPrint(a, "{d}", .{mm}) });
     const rres = std.process.run(a, io, .{
-        .argv = &.{ bin, "-consts", consts_path, "-mutant-sweep", "-maxstates", ms_str, "-timeout", to_str, "-workers", w_str },
+        .argv = m_argv.items,
     }) catch return null;
     if (rres.term != .exited or rres.term.exited != 0) return null;
 
@@ -640,7 +649,7 @@ pub fn runExplain(
     lock_st: lock.VerifyStatus,
     json: bool,
 ) !u8 {
-    const witnesses = try checkWitnesses(a, io, pr, surface, 50_000, null);
+    const witnesses = try checkWitnesses(a, io, pr, surface, 50_000, null, null);
 
     // Build deterministic Mermaid diagram of actions & faults
     var mmd: std.ArrayList(u8) = .empty;
@@ -754,8 +763,8 @@ pub fn runAudit(
     surface: ?*const L.SurfaceMap,
     opts: AuditOpts,
 ) !u8 {
-    const witnesses = try checkWitnesses(a, io, pr, surface, opts.max_states, opts.deadline_ns);
-    const cov = try checkDeadActions(a, io, pr, surface, opts.max_states, opts.deadline_ns);
+    const witnesses = try checkWitnesses(a, io, pr, surface, opts.max_states, opts.deadline_ns, opts.max_mem_bytes);
+    const cov = try checkDeadActions(a, io, pr, surface, opts.max_states, opts.deadline_ns, opts.max_mem_bytes);
 
     var mut_results: []MutantResult = &.{};
     var mut_path: []const u8 = "skipped";

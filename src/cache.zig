@@ -304,6 +304,7 @@ pub const RunOpts = struct {
     max_states: ?u64,
     max_depth: ?u64,
     deadline_ns: ?i96,
+    max_mem_bytes: ?u64 = null,
 };
 
 pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, consts: []const u8, spath: []const u8, src_files: []const ast.SrcFile) !u8 {
@@ -328,6 +329,7 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
         const left = @max(0, d - std.Io.Timestamp.now(io, .awake).nanoseconds);
         try argv.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d:.3}", .{@as(f64, @floatFromInt(left)) / 1e9}) });
     }
+    if (o.max_mem_bytes) |mm| try argv.appendSlice(a, &.{ "-maxmem", try std.fmt.allocPrint(a, "{d}", .{mm}) });
     const rep = format.Rep{ .a = a, .io = io, .json = o.json };
     var child = std.process.spawn(io, .{ .argv = argv.items }) catch |e| {
         return rep.fail("semantic", 255, "cannot run {s}: {s}", .{ bin, @errorName(e) });

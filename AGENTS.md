@@ -26,7 +26,7 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 | Verify `.tlz` with locked `LAWS.tlz` in CI | `tlz check -json --require-lock --strict-pack model.tlz` | Exits `14` on missing/tampered `.tlz.lock`, missing `follows` next to `LAWS.tlz`, or unapproved `constraint:`; exits `150` on heap/`rt.Val` fallback |
 | Select a `.tlz` `check NAME:` profile | `tlz check -json -profile large Spec.tlz` | Defaults to the first `check` block; still accepts `-const K=V` overrides |
 | Audit for vacuous specs or weak laws | `tlz audit -json --mutate model.tlz` | Single-binary parameterized mutation sweep (`killed`, `survived`, `eval-error`, `bound-hit`) + dead actions + witnesses (exit `15` on failure) |
-| Verify real service against locked spec | `tlz mbt -json --cmd "./harness" --shrink --require-lock model.tlz` | Active MBT over NDJSON `--cmd` or `--http`: live dual-checks `LAWS` + $O(1)$ model transitions, emits `divergence` diffs/`failedGuards` on exit `20`, causal shrinks failures, saves `.tlz-repro/*.jsonl` |
+| Verify real service against locked spec | `tlz mbt -json --cmd "./harness" --guided --shrink --require-lock --require-all-actions --require-witnesses model.tlz` | Active MBT over NDJSON `--cmd` or `--http`: live dual-checks `LAWS` + $O(1)$ model transitions, coverage-guided & witness-directed scheduling, coverage gates (exit `15`), `divergence` diffs/`failedGuards` on exit `20`, causal shrinker, saves `.tlz-repro/*.jsonl` |
 | Deep bug hunting in huge/unbounded specs | `tlz sim -json -guided -num 20000 -depth 200 -seed 1 Spec.tlz` | Compiled coverage-guided simulation with L1 coverage bitmap + bounded corpus queue; check `mode` and `coverageBuckets` |
 | Export `.tlz` to standard TLC `.tla` + `.cfg` | `tlz --emit-tla -out dist/ Spec.tlz` | 100% TLC-compatible output with identical distinct/generated state counts |
 | Format `.tlz` canonically (2-space) | `tlz fmt -w Spec.tlz` | Deterministic formatter; safe with `.tlz.lock` (AST-hashed) |
@@ -45,8 +45,8 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 | Manage compiled-checker cache | `tlz cache [path\|size\|list\|clean] -json` | Inspect or clear `$TLZ_CACHE` (default `~/.cache/tlz`) |
 
 1. **Always bound the run.** A spec with an unbounded variable (a counter, a growing queue) never
-   finishes. Pass `-timeout SECS`, and `-maxstates N` or `-maxdepth N` while exploring. A run that
-   hits a bound reports `"status":"incomplete"` and exits 98. That means no error was found in the
+   finishes. Pass `-timeout SECS`, `-maxmem SIZE|PCT` (e.g. `-maxmem 4G` or `50%`, or `TLZ_MAXMEM`), and `-maxstates N` or `-maxdepth N` while exploring. A run that
+   hits a bound reports `"status":"incomplete"` (with `reason`: `maxstates`, `maxdepth`, `timeout`, or `maxmem` + `peakRssBytes`/`maxMemBytes`) and exits 98. That means no error was found in the
    states explored so far. It is not a proof.
 2. **Read the last line of stdout.** With `-json`, every check, simulation, `tlz eval`,
    `tlz conform`, `tlz inspect`, `tlz lint`, and `tlz cache`, errors included, ends with exactly one schema-2
@@ -125,9 +125,9 @@ the interpreter past `-budget` because compilation was unavailable).
 | `liveness` | 13 | a temporal property is violated | `name`, `trace`, `loopTo` (the index the lasso loops back to, -1 if it ends stuttering), `hint` when a `VIEW` merged states that are not alike and the trace may not be a behaviour of the spec |
 | `action-property` | 13 | a step breaks a `[][A]_v` property (a refinement `M!Spec`, say) | `name`, `trace` ending with that step |
 | `law-tampered` | 14 | `.tlz.lock` missing under `--require-lock`, locked contract/law modified, or unapproved `constraint:` added | `lockPath`, `tampered`, `message` |
-| `audit-failed` | 15 | dead action, unreachable `witness`, or surviving mutant in `tlz audit` / `tlz check` | `deadActions`, `witnesses`, `mutation` (or `witness` on `tlz check`) |
+| `audit-failed` | 15 | dead action, unreachable `witness`, surviving mutant, or unmet `conform`/`mbt` coverage gate (`--require-all-actions` / `--require-all-fields` / `--require-witnesses`) | `deadActions`, `witnesses`, `mutation`, or `coverage` / `coverageSummary` |
 | `error` | 255 | evaluation error (e.g. index out of range) | `message`, `file`, `line`, `trace` to the state being expanded, `hint` |
-| `incomplete` | 98 | stopped at a bound, no error found so far | `reason`: `maxstates`, `maxdepth`, `timeout`; `hint` |
+| `incomplete` | 98 | stopped at a bound, no error found so far | `reason`: `maxstates`, `maxdepth`, `timeout`, `maxmem` (`peakRssBytes`, `maxMemBytes`); `hint` |
 | `incomplete` | 99 | `-interp -budget` ran out | `reason`: `budget` |
 | `assumption` | 10 | an `ASSUME` is false | `message`, `file`, `line`, `col` |
 | `setup-error` | 150 / 151 | the spec / cfg cannot be used | `kind`, `message`, `file`, `line`, `col`, `hint` |
@@ -204,14 +204,14 @@ tlz with `-json` and returns its result object, both as text and as `structuredC
 support `constants` overrides and `.tlz` `profile` without editing `.cfg` files):
 
 - `tlz_guide`: return the embedded version-locked reference guide (`topic`: `"tlz"`, `"tla"`, or `"mbt"`);
-- `tlz_check`: bounded by `timeout` (120 s default); supports `.tla` and `.tlz`, `profile`, `constants`, `reduce` (`true` or `"sym,dead,por"`), `deterministic`, `requireLock`, `strictPack`, `noWitness`;
-- `tlz_mbt`: active MBT against a real service (`cmd` or `http`, `runs`, `depth`, `seed`, `shrink`, `replay`, `noRepro`, `requireLock`, `profile`, `constants`);
-- `tlz_audit`: dead-action coverage, witness reachability, and single-binary parameterized mutation testing (`mutate: true`, `maxMutants`, `mutantMaxStates`, `mutantTimeout`, `requireLock`);
+- `tlz_check`: bounded by `timeout` (120 s default) and optional `maxMem`; supports `.tla` and `.tlz`, `profile`, `constants`, `reduce` (`true` or `"sym,dead,por"`), `deterministic`, `requireLock`, `strictPack`, `noWitness`;
+- `tlz_mbt`: active MBT against a real service (`cmd` or `http`, `runs`, `depth`, `seed`, `guided`, `shrink`, `replay`, `noRepro`, `requireLock`, `requireAllActions`, `requireAllFields`, `requireWitnesses`, `maxMem`, `profile`, `constants`);
+- `tlz_audit`: dead-action coverage, witness reachability, and single-binary parameterized mutation testing (`mutate: true`, `maxMutants`, `mutantMaxStates`, `mutantTimeout`, `maxMem`, `requireLock`);
 - `tlz_explain`: deterministic summary of `.tlz` observables, laws, witness reachability, lock status, and Mermaid graph;
 - `tlz_lock_status`: read-only check of `.tlz.lock` (`tlz_lock` is intentionally omitted from MCP so only humans/CI can lock or update contracts);
 - `tlz_eval`: supports `whyNot: true` for guard failure breakdown and `constants`;
-- `tlz_simulate`: supports `guided: true`, `profile`, and `constants`;
-- `tlz_conform`: supports `constants` ($O(1)$ direct binding, `Table` SurfaceMap, and `always_step` action laws);
+- `tlz_simulate`: supports `guided: true`, `maxMem`, `profile`, and `constants`;
+- `tlz_conform`: supports `constants`, `requireAllActions`, `requireAllFields`, `requireWitnesses`, `maxMem` ($O(1)$ direct binding, `Table` SurfaceMap, and `always_step` action laws);
 - `tlz_inspect`: inspect spec constants, variables, definitions, and cfg directives;
 - `tlz_lint`: static analysis for unprimed updates, missing assignments, unused declarations, and shadowed names.
 

@@ -246,4 +246,106 @@ echo "$MCP_OUT" | grep -q '"name":"tlz_mbt"' || { echo "MCP tools/list missing t
 echo "$MCP_OUT" | grep -q '"mode":"mbt"' || { echo "MCP tlz_mbt call failed: $MCP_OUT"; exit 1; }
 echo "$MCP_OUT" | grep -q '"guided":true' || { echo "MCP tlz_simulate guided failed: $MCP_OUT"; exit 1; }
 
-echo "ALL PHASE 2 (v0.7.0) ACTIVE MBT, SHRINKER & GUIDED SIM TESTS PASSED!"
+echo "[10/11] Testing issue #90: tlz conform coverage gates (--require-all-actions / --require-all-fields / --require-witnesses)..."
+cat > "$TMP/WitSpec.tlz" <<'EOF'
+spec WitSpec:
+  const Max = 3
+  state:
+    x : 0..Max = 0
+    y : 0..Max = 0
+
+  on inc_x:
+    when x < Max
+    x += 1
+
+  on inc_y:
+    when y < Max
+    y += 1
+
+  witness reached_both:
+    x >= 1 and y >= 1
+
+  law bounded:
+    x <= Max and y <= Max
+
+  check small: Max = 3
+EOF
+
+# Partial trace: only calls inc_x, omits field y, never reaches witness reached_both
+cat > "$TMP/partial.jsonl" <<'EOF'
+{"state":{"x":0}}
+{"action":"inc_x","state":{"x":1}}
+EOF
+
+set +e
+COUT="$("$TLZ" conform -json --require-all-actions --require-all-fields --require-witnesses -trace "$TMP/partial.jsonl" "$TMP/WitSpec.tlz")"
+CRC=$?
+set -e
+test "$CRC" -eq 15 || { echo "Expected exit 15 for unmet conform coverage gates, got $CRC: $COUT"; exit 1; }
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "audit-failed", d
+cov = d["coverage"]
+assert cov["missingActions"] == ["inc_y"], cov
+assert cov["missingFields"] == ["y"], cov
+assert cov["missingWitnesses"] == ["reached_both"], cov
+' "$COUT"
+
+# Complete trace: calls both actions, logs both fields, reaches witness
+cat > "$TMP/full.jsonl" <<'EOF'
+{"state":{"x":0,"y":0}}
+{"action":"inc_x","state":{"x":1,"y":0}}
+{"action":"inc_y","state":{"x":1,"y":1}}
+EOF
+
+COUT_OK="$("$TLZ" conform -json --require-all-actions --require-all-fields --require-witnesses -trace "$TMP/full.jsonl" "$TMP/WitSpec.tlz")"
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "conforms", d
+cov = d["coverage"]
+assert cov["actionsCovered"] == 2 and cov["actionsTotal"] == 2 and cov["missingActions"] == [], cov
+assert cov["fieldsCovered"] == 2 and cov["fieldsTotal"] == 2 and cov["missingFields"] == [], cov
+assert cov["witnessesReached"] == 1 and cov["witnessesTotal"] == 1 and cov["missingWitnesses"] == [], cov
+' "$COUT_OK"
+
+echo "[11/11] Testing issue #90: tlz mbt --guided + coverage gates (--require-all-actions / --require-all-fields / --require-witnesses) + MCP..."
+# Shallow 1-step MBT run MUST fail --require-all-actions & --require-witnesses with exit 15
+set +e
+MOUT_FAIL="$("$TLZ" mbt -json --cmd "python3 $HARNESS" --runs 1 --depth 1 --seed 1 --no-repro --require-all-actions --require-witnesses "$TMP/market/model.tlz")"
+MRC=$?
+set -e
+test "$MRC" -eq 15 || { echo "Expected exit 15 for unmet MBT coverage gate, got $MRC: $MOUT_FAIL"; exit 1; }
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "audit-failed" and d["mode"] == "mbt", d
+cs = d["coverageSummary"]
+assert len(cs["missingActions"]) > 0, cs
+assert len(cs["missingWitnesses"]) > 0, cs
+' "$MOUT_FAIL"
+
+# Guided MBT run with moderate budget passes all coverage gates (actions, observable fields, and witnesses!)
+MOUT_OK="$("$TLZ" mbt -json --cmd "python3 $HARNESS" --guided --runs 30 --depth 25 --seed 7 --no-repro --require-lock --require-all-actions --require-all-fields --require-witnesses "$TMP/market/model.tlz")"
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "ok" and d["guided"] is True and d["coverageBuckets"] > 0, d
+cs = d["coverageSummary"]
+assert cs["missingActions"] == [], cs
+assert cs["missingFields"] == [], cs
+assert cs["missingWitnesses"] == [], cs
+assert cs["witnessesTotal"] > 0 and cs["witnessesReached"] == cs["witnessesTotal"], cs
+' "$MOUT_OK"
+
+# Verify MCP tlz_conform and tlz_mbt expose new flags cleanly
+MCP_90="$(printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tlz_conform\",\"arguments\":{\"spec\":\"$TMP/WitSpec.tlz\",\"trace\":\"$TMP/full.jsonl\",\"requireAllActions\":true,\"requireAllFields\":true,\"requireWitnesses\":true}}}" \
+  "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tlz_mbt\",\"arguments\":{\"spec\":\"$TMP/market/model.tlz\",\"cmd\":\"python3 $HARNESS\",\"runs\":25,\"depth\":20,\"seed\":7,\"guided\":true,\"noRepro\":true,\"requireAllActions\":true,\"requireAllFields\":true,\"requireWitnesses\":true,\"maxMem\":\"50%\"}}}" \
+  | "$TLZ" mcp)"
+echo "$MCP_90" | grep -q '"witnessesReached":1' || { echo "MCP tlz_conform coverage gate failed: $MCP_90"; exit 1; }
+echo "$MCP_90" | grep -q '"coverageBuckets":' || { echo "MCP tlz_mbt guided/gates failed: $MCP_90"; exit 1; }
+
+echo "ALL PHASE 2 (v0.7.0) ACTIVE MBT, SHRINKER, GUIDED SIM & COVERAGE GATE TESTS PASSED!"

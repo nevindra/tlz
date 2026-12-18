@@ -653,5 +653,13 @@ EOF
 printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$I86DIR/ExtFolds.cfg"
 jcheck "issue #86: external CommunityModules FiniteSetsExt/SequencesExt compiles cleanly" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 16 and r["generated"] == 31 and code == 0' "$T" -json -deadlock -compiled "$I86DIR/ExtFolds.tla"
 
+# Issue #89: -maxmem RSS memory guard (interp, compiled, sim, env var, invalid syntax)
+jcheck "issue #89: invalid -maxmem fails cleanly with exit 151" 'r["status"] == "setup-error" and r["kind"] == "config" and "hint" in r and code == 151' "$T" -json -maxmem 0 "$I86DIR/SentinelRec.tla"
+jcheck "issue #89: -maxmem 1K stops interpreter cleanly with exit 98" 'r["status"] == "incomplete" and r["reason"] == "maxmem" and r["peakRssBytes"] > 0 and r["maxMemBytes"] == 1024 and code == 98' "$T" -json -interp -maxmem 1K "$D/Inf.tla"
+jcheck "issue #89: -maxmem 1K stops compiled checker cleanly with exit 98" 'r["status"] == "incomplete" and r["reason"] == "maxmem" and r["path"] == "compiled" and r["peakRssBytes"] > 0 and r["maxMemBytes"] == 1024 and code == 98' "$T" -json -compiled -maxmem 1K "$D/Inf.tla"
+jcheck "issue #89: -maxmem 1K stops simulation cleanly with exit 98" 'r["status"] == "incomplete" and r["reason"] == "maxmem" and r["mode"] == "simulate" and r["peakRssBytes"] > 0 and code == 98' "$T" sim -json -interp -num 100 -depth 50 -seed 1 -maxmem 1K "$D/Inf.tla"
+jcheck "issue #89: TLZ_MAXMEM env var respected" 'r["status"] == "incomplete" and r["reason"] == "maxmem" and r["maxMemBytes"] == 2048 and code == 98' env TLZ_MAXMEM=2K "$T" -json -interp "$D/Inf.tla"
+jcheck "issue #89: generous -maxmem 50% allows normal check to pass" 'r["status"] == "ok" and code == 0' "$T" -json -interp -maxmem 50% "$I86DIR/SentinelRec.tla"
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

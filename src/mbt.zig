@@ -25,6 +25,7 @@ const conform = @import("conform.zig");
 const evalcmd = @import("evalcmd.zig");
 const format = @import("format.zig");
 const shrink = @import("shrink.zig");
+const audit = @import("audit.zig");
 const Value = V.Value;
 const J = std.json.Value;
 
@@ -34,6 +35,7 @@ pub const Options = struct {
     runs: u64 = 100,
     depth: u64 = 50,
     seed: u64 = 1,
+    guided: bool = false,
     do_shrink: bool = false,
     replay_path: ?[]const u8 = null,
     repro_dir: []const u8 = ".tlz-repro",
@@ -43,9 +45,65 @@ pub const Options = struct {
     dump_trace_fmt: ?[]const u8 = null,
     dump_trace_path: ?[]const u8 = null,
     deadline_ns: ?i96 = null,
+    max_mem_bytes: ?u64 = null,
+    require_all_actions: bool = false,
+    require_all_fields: bool = false,
+    require_witnesses: bool = false,
     verbose: bool = false,
     spec_path: []const u8 = "",
 };
+
+const WitnessTrack = struct {
+    name: []const u8,
+    def: ?*ast.Def = null,
+    reached: bool = false,
+    prefix: []const shrink.StepCmd = &.{},
+    prefix_tried: bool = false,
+};
+
+const cov_words = 1024; // 65536 buckets
+
+fn quantizeInt(x: i64) u64 {
+    if (x >= -2 and x <= 16) return @intCast(x + 3);
+    if (x < 0) return 20 +% @as(u64, 64 - @clz(@abs(x)));
+    return 100 +% @as(u64, 64 - @clz(@abs(x)));
+}
+
+fn quantizeLen(n: usize) u64 {
+    if (n == 0) return 0;
+    if (n == 1) return 1;
+    if (n == 2) return 2;
+    if (n <= 4) return 3;
+    if (n <= 8) return 4;
+    return 5;
+}
+
+fn quantizeValue(v: Value) u64 {
+    return switch (v) {
+        .boolean => |b| if (b) 1 else 0,
+        .int => |x| quantizeInt(x),
+        .str => |id| V.mix(0x101, id),
+        .model => |id| V.mix(0x202, id),
+        .set => |xs| V.mix(0x303, quantizeLen(xs.len)),
+        .seq => |xs| blk: {
+            var h = V.mix(0x404, quantizeLen(xs.len));
+            if (xs.len > 0) h = V.mix(h, quantizeValue(xs[0]));
+            break :blk h;
+        },
+        .func => |f| blk: {
+            var h = V.mix(0x505, quantizeLen(f.keys.len));
+            for (f.vals[0..@min(f.vals.len, 4)]) |fv| h = V.mix(h, quantizeValue(fv));
+            break :blk h;
+        },
+    };
+}
+
+fn mbtCovBucket(st: []const Value, action_idx: usize) u16 {
+    var h: u64 = 0x517cc1b727220a95;
+    for (st) |v| h = V.mix(h, quantizeValue(v));
+    h = V.mix(h, @as(u64, @intCast(action_idx + 1)) *% 0x9e37_79b9_7f4a_7c15);
+    return @truncate(h ^ (h >> 16));
+}
 
 const ActionCov = struct {
     name: []const u8,
@@ -263,9 +321,59 @@ const Driver = struct {
     model_ids: std.StringHashMapUnmanaged(u32),
     init_states: []const []const Value,
     cov: []ActionCov,
+    seen_fields: []bool,
+    witnesses: []WitnessTrack,
+    cov_bitmap: [cov_words]u64 = @splat(0),
+    cov_buckets: u64 = 0,
     nvars: usize,
     trail: []u32,
     same: []bool,
+
+    fn isBucketNew(d: *const Driver, bucket: u16) bool {
+        return (d.cov_bitmap[bucket >> 6] & (@as(u64, 1) << @intCast(bucket & 63))) == 0;
+    }
+
+    fn markBucket(d: *Driver, bucket: u16) void {
+        const mask = @as(u64, 1) << @intCast(bucket & 63);
+        if ((d.cov_bitmap[bucket >> 6] & mask) == 0) {
+            d.cov_bitmap[bucket >> 6] |= mask;
+            d.cov_buckets += 1;
+        }
+    }
+
+    fn recordObservedFields(d: *Driver, state_j: J) void {
+        if (state_j != .object) return;
+        var it = state_j.object.iterator();
+        while (it.next()) |kv| {
+            for (d.p.m.variables, 0..) |vn, idx| {
+                if (std.mem.eql(u8, vn, kv.key_ptr.*)) {
+                    if (idx < d.seen_fields.len) d.seen_fields[idx] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn recordWitnesses(d: *Driver, sa: std.mem.Allocator, vals: []const Value, level: u32) void {
+        if (d.witnesses.len == 0 or vals.len == 0) return;
+        var ic = E.Ctx{ .p = d.p, .a = sa, .cur = vals, .next = &.{}, .level = level };
+        for (d.witnesses) |*wt| {
+            if (wt.reached) continue;
+            const def = wt.def orelse continue;
+            if (ic.evalBool(def.body, null) catch false) wt.reached = true;
+        }
+    }
+
+    fn hitsUnreachedWitness(d: *const Driver, sa: std.mem.Allocator, vals: []const Value, level: u32) bool {
+        if (d.witnesses.len == 0 or vals.len == 0) return false;
+        var ic = E.Ctx{ .p = d.p, .a = sa, .cur = vals, .next = &.{}, .level = level };
+        for (d.witnesses) |wt| {
+            if (wt.reached) continue;
+            const def = wt.def orelse continue;
+            if (ic.evalBool(def.body, null) catch false) return true;
+        }
+        return false;
+    }
 
     fn copyState(a: std.mem.Allocator, vals: []const Value) ![]const Value {
         const out = try a.alloc(Value, vals.len);
@@ -373,6 +481,7 @@ const Driver = struct {
             .fail_sig = .{ .kind = .harness_error },
             .fail_msg = "harness reset \"state\" must be a JSON object",
         };
+        d.recordObservedFields(stj);
 
         // 1. Direct law check on returned observable state.
         const app_vals = (try d.overlayAppState(sa, d.init_states[0], stj)) orelse null;
@@ -390,7 +499,9 @@ const Driver = struct {
         // 2. Match against spec initial states.
         for (d.init_states) |ist| {
             if (d.matchesAppState(ist, stj)) {
-                return .{ .ok = true, .model_state = ist, .app_state = app_vals orelse ist };
+                const av = app_vals orelse ist;
+                d.recordWitnesses(sa, av, 1);
+                return .{ .ok = true, .model_state = ist, .app_state = av };
             }
         }
         return .{
@@ -475,13 +586,16 @@ const Driver = struct {
 
     const ChosenStep = struct {
         ai: E.ActionInfo,
+        ai_idx: usize = 0,
         args: []const Value,
         args_json: []const u8,
         expected_succs: []const []const Value,
     };
 
-    /// Picks an enabled `(action, args)` from `cur_vals` using coverage-guided selection
-    /// (prioritizing under-covered actions and `fault`s) without materializing huge domains.
+    /// Picks an enabled `(action, args)` from `cur_vals`.
+    /// When `o.guided` is true, evaluates a candidate pool and scores transitions by
+    /// L1 `(action, quantized_state)` novelty, unreached witness hits, uncovered actions,
+    /// and fault exploration priority.
     fn pickEnabledAction(d: *Driver, sa: std.mem.Allocator, cur_vals: []const Value, rnd: std.Random, level: u32) !?ChosenStep {
         if (d.action_infos.len == 0) return null;
         // Build permutation of action indices, prioritizing actions with fewer calls (especially 0).
@@ -489,7 +603,7 @@ const Driver = struct {
         for (order, 0..) |*slot, i| slot.* = i;
         rnd.shuffle(usize, order);
         // Move zero-call actions and faults to the front with high probability.
-        if (rnd.uintLessThan(u8, 100) < 75) {
+        if (d.o.guided or rnd.uintLessThan(u8, 100) < 75) {
             var front: usize = 0;
             for (0..order.len) |i| {
                 const idx = order[i];
@@ -501,55 +615,82 @@ const Driver = struct {
         }
 
         const eval_next = try sa.alloc(?Value, d.nvars);
+        var best_choice: ?ChosenStep = null;
+        var best_score: i64 = -1;
+        var candidates_found: usize = 0;
+        const max_candidates: usize = if (d.o.guided) 8 else 1;
+
         for (order) |ai_idx| {
+            if (candidates_found >= max_candidates) break;
             const ai = d.action_infos[ai_idx];
             if (!ai.direct_ok) continue;
             const nparams = ai.def.params.len;
+            var cand_opt: ?ChosenStep = null;
             if (nparams == 0) {
                 const sl = d.evalStepDirect(sa, cur_vals, ai, &.{}, level) catch continue;
                 if (sl.states.items.len > 0) {
-                    return .{
+                    cand_opt = .{
                         .ai = ai,
+                        .ai_idx = ai_idx,
                         .args = &.{},
                         .args_json = "{}",
                         .expected_succs = sl.states.items,
                     };
                 }
-                continue;
-            }
-
-            // Sample up to 32 candidate argument tuples in O(1) each.
-            var dom_ctx = E.Ctx{ .p = d.p, .a = sa, .cur = cur_vals, .next = eval_next, .level = level };
-            const args = try sa.alloc(Value, nparams);
-            var attempt: usize = 0;
-            while (attempt < 32) : (attempt += 1) {
-                var ok = true;
-                for (ai.param_domains, 0..) |dom_opt, pi| {
-                    const dom = dom_opt orelse {
-                        ok = false;
+            } else {
+                // Sample up to 32 candidate argument tuples in O(1) each.
+                var dom_ctx = E.Ctx{ .p = d.p, .a = sa, .cur = cur_vals, .next = eval_next, .level = level };
+                const args = try sa.alloc(Value, nparams);
+                var attempt: usize = 0;
+                while (attempt < 32) : (attempt += 1) {
+                    var ok = true;
+                    for (ai.param_domains, 0..) |dom_opt, pi| {
+                        const dom = dom_opt orelse {
+                            ok = false;
+                            break;
+                        };
+                        args[pi] = (sampleDomainValue(&dom_ctx, dom, rnd) catch {
+                            ok = false;
+                            break;
+                        }) orelse {
+                            ok = false;
+                            break;
+                        };
+                    }
+                    if (!ok) break;
+                    const sl = d.evalStepDirect(sa, cur_vals, ai, args, level) catch continue;
+                    if (sl.states.items.len > 0) {
+                        const aj = try d.formatArgsJson(sa, ai.def, args);
+                        cand_opt = .{
+                            .ai = ai,
+                            .ai_idx = ai_idx,
+                            .args = try sa.dupe(Value, args),
+                            .args_json = aj,
+                            .expected_succs = sl.states.items,
+                        };
                         break;
-                    };
-                    args[pi] = (sampleDomainValue(&dom_ctx, dom, rnd) catch {
-                        ok = false;
-                        break;
-                    }) orelse {
-                        ok = false;
-                        break;
-                    };
+                    }
                 }
-                if (!ok) break;
-                const sl = d.evalStepDirect(sa, cur_vals, ai, args, level) catch continue;
-                if (sl.states.items.len > 0) {
-                    const aj = try d.formatArgsJson(sa, ai.def, args);
-                    return .{
-                        .ai = ai,
-                        .args = try sa.dupe(Value, args),
-                        .args_json = aj,
-                        .expected_succs = sl.states.items,
-                    };
+            }
+            if (cand_opt) |cand| {
+                candidates_found += 1;
+                if (!d.o.guided) return cand;
+                var score: i64 = @intCast(rnd.uintLessThan(u32, 32));
+                if (d.cov[ai_idx].calls == 0) score += 400;
+                if (ai.is_fault and d.cov[ai_idx].calls < 5) score += 150;
+                score += @intCast(100 / (1 + d.cov[ai_idx].calls));
+                if (cand.expected_succs.len > 0) {
+                    const succ0 = cand.expected_succs[0];
+                    if (d.isBucketNew(mbtCovBucket(succ0, ai_idx))) score += 250;
+                    if (d.hitsUnreachedWitness(sa, succ0, level + 1)) score += 1000;
+                }
+                if (score > best_score) {
+                    best_score = score;
+                    best_choice = cand;
                 }
             }
         }
+        if (best_choice) |bc| return bc;
 
         // Fallback: enumerate Next once if random direct sampling missed a rare guarded action.
         var sl = SuccList{ .a = sa };
@@ -568,9 +709,26 @@ const Driver = struct {
         };
         c.act(d.p.next, null, null, .{ .ctx = &sl, .emit = SuccList.emit }) catch return null;
         if (sl.states.items.len == 0) return null;
-        const pick = rnd.uintLessThan(usize, sl.states.items.len);
+        var pick = rnd.uintLessThan(usize, sl.states.items.len);
+        if (d.o.guided) {
+            var fb_best: i64 = -1;
+            for (sl.states.items, sl.labels.items, 0..) |st, lb, si| {
+                const nm0 = E.stepName(d.p, lb, sa);
+                const ci = d.covIndex(nm0) orelse 0;
+                var sc: i64 = @intCast(rnd.uintLessThan(u32, 32));
+                if (ci < d.cov.len and d.cov[ci].calls == 0) sc += 400;
+                if (ci < d.action_infos.len and d.action_infos[ci].is_fault and d.cov[ci].calls < 5) sc += 150;
+                if (d.isBucketNew(mbtCovBucket(st, ci))) sc += 250;
+                if (d.hitsUnreachedWitness(sa, st, level + 1)) sc += 1000;
+                if (sc > fb_best) {
+                    fb_best = sc;
+                    pick = si;
+                }
+            }
+        }
         const nm = E.stepName(d.p, sl.labels.items[pick], sa);
         const ai = d.findActionInfo(nm) orelse return null;
+        const ai_idx = d.covIndex(nm) orelse 0;
         const chosen_args = sl.args.items[pick];
         if (chosen_args.len != ai.def.params.len) return null;
         // Collect all successors matching this exact (action, args) for non-deterministic actions.
@@ -586,10 +744,91 @@ const Driver = struct {
         }
         return .{
             .ai = ai,
+            .ai_idx = ai_idx,
             .args = chosen_args,
             .args_json = try d.formatArgsJson(sa, ai.def, chosen_args),
             .expected_succs = matching.items,
         };
+    }
+
+    /// Reconstructs concrete `(action, args_json)` commands for a model trace (used by
+    /// `--guided` witness-directed prefix seeding).
+    fn traceToStepCmds(d: *Driver, a: std.mem.Allocator, trace: []const []const Value) ![]const shrink.StepCmd {
+        if (trace.len <= 1) return &.{};
+        var cmds: std.ArrayList(shrink.StepCmd) = .empty;
+        var sa_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer sa_arena.deinit();
+        const root = E.coverageRoot(d.p);
+        for (0..trace.len - 1) |k| {
+            _ = sa_arena.reset(.retain_capacity);
+            const sa = sa_arena.allocator();
+            var sl = SuccList{ .a = sa };
+            const next_opt = try sa.alloc(?Value, d.nvars);
+            @memset(next_opt, null);
+            var c = E.Ctx{
+                .p = d.p,
+                .a = sa,
+                .cur = trace[k],
+                .next = next_opt,
+                .init_mode = false,
+                .trail = d.trail,
+                .same = d.same,
+                .level = @intCast(k + 1),
+                .cov_on = true,
+                .cov_root = root,
+            };
+            c.act(d.p.next, null, null, .{ .ctx = &sl, .emit = SuccList.emit }) catch return &.{};
+            var matched_cmd: ?shrink.StepCmd = null;
+            for (sl.states.items, sl.labels.items, sl.args.items) |st, lb, av| {
+                var same_st = true;
+                for (st, trace[k + 1]) |x, y| if (!V.eql(x, y)) {
+                    same_st = false;
+                    break;
+                };
+                if (!same_st) continue;
+                const nm = E.stepName(d.p, lb, sa);
+                const ai = d.findActionInfo(nm) orelse continue;
+                if (av.len != ai.def.params.len) continue;
+                const aj = try d.formatArgsJson(a, ai.def, av);
+                matched_cmd = .{ .action = try a.dupe(u8, ai.name), .args_json = aj };
+                break;
+            }
+            const cmd = matched_cmd orelse return &.{};
+            try cmds.append(a, cmd);
+        }
+        return cmds.items;
+    }
+
+    /// Checks whether a precomputed `(action, args_json)` command is enabled in `cur_model`
+    /// and returns its model successor states (empty slice if disabled or invalid).
+    fn evalPrefixEnabled(
+        d: *Driver,
+        sa: std.mem.Allocator,
+        cur_model: []const Value,
+        action_name: []const u8,
+        args_json: []const u8,
+        level: u32,
+    ) ![]const []const Value {
+        const ai = d.findActionInfo(action_name) orelse return &.{};
+        const nparams = ai.def.params.len;
+        const args = try sa.alloc(Value, nparams);
+        if (nparams > 0) {
+            const pj = std.json.parseFromSliceLeaky(J, sa, args_json, .{}) catch return &.{};
+            const next_opt = try sa.alloc(?Value, d.nvars);
+            @memset(next_opt, null);
+            var dom_ctx = E.Ctx{ .p = d.p, .a = sa, .cur = cur_model, .next = next_opt, .level = level };
+            for (ai.def.params, 0..) |pn, i| {
+                const jv: J = switch (pj) {
+                    .object => |obj| obj.get(pn) orelse return &.{},
+                    .array => |arr| if (i < arr.items.len) arr.items[i] else return &.{},
+                    else => return &.{},
+                };
+                const dom = ai.param_domains[i] orelse return &.{};
+                args[i] = (try conform.bindParamFromJson(d.p, &d.model_ids, &dom_ctx, jv, dom)) orelse return &.{};
+            }
+        }
+        const sl = d.evalStepDirect(sa, cur_model, ai, args, level) catch return &.{};
+        return sl.states.items;
     }
 
     const StepOutcome = struct {
@@ -819,6 +1058,7 @@ const Driver = struct {
             .fail_sig = .{ .kind = .harness_error },
             .fail_msg = try std.fmt.allocPrint(sa, "harness response for '{s}' missing \"state\" object", .{action_name}),
         };
+        if (record_cov) d.recordObservedFields(stj);
 
         // LIVE DUAL-CHECK #1: Evaluate LAWS (state invariants + `always_step`) directly on app's observable state!
         const app_vals = (try d.overlayAppState(sa, cur_model, stj)) orelse null;
@@ -844,10 +1084,15 @@ const Driver = struct {
         // LIVE DUAL-CHECK #2: Match app's returned observable state against model successors!
         for (expected_succs) |cand| {
             if (d.matchesAppState(cand, stj)) {
+                const av = app_vals orelse cand;
+                if (record_cov) {
+                    d.recordWitnesses(sa, av, level + 1);
+                    if (d.o.guided) if (d.covIndex(action_name)) |ci| d.markBucket(mbtCovBucket(cand, ci));
+                }
                 return .{
                     .ok = true,
                     .next_model = cand,
-                    .app_vals = app_vals orelse cand,
+                    .app_vals = av,
                 };
             }
         }
@@ -1026,6 +1271,98 @@ fn loadRepro(a: std.mem.Allocator, io: std.Io, path: []const u8) !LoadedRepro {
 
 // ------------------------------------------------------------------ reporting
 
+const MbtCovSummary = struct {
+    actions_covered: usize = 0,
+    actions_total: usize = 0,
+    missing_actions: []const []const u8 = &.{},
+    fields_covered: usize = 0,
+    fields_total: usize = 0,
+    missing_fields: []const []const u8 = &.{},
+    witnesses_reached: usize = 0,
+    witnesses_total: usize = 0,
+    missing_witnesses: []const []const u8 = &.{},
+};
+
+fn computeMbtCovSummary(a: std.mem.Allocator, drv: *const Driver) !MbtCovSummary {
+    var miss_actions: std.ArrayList([]const u8) = .empty;
+    var act_cov: usize = 0;
+    for (drv.cov) |c| {
+        if (c.accepted > 0) {
+            act_cov += 1;
+        } else {
+            try miss_actions.append(a, c.name);
+        }
+    }
+
+    var exp_fields: std.ArrayList([]const u8) = .empty;
+    if (drv.pr.surface) |*sm| {
+        var has_obs = false;
+        for (sm.vars) |sv| if (sv.kind == .observable) {
+            has_obs = true;
+            break;
+        };
+        for (sm.vars) |sv| {
+            if (!has_obs or sv.kind == .observable) try exp_fields.append(a, sv.name);
+        }
+    }
+    if (exp_fields.items.len == 0) {
+        for (drv.p.m.variables) |vn| try exp_fields.append(a, vn);
+    }
+    var miss_fields: std.ArrayList([]const u8) = .empty;
+    var fld_cov: usize = 0;
+    for (exp_fields.items) |fnm| {
+        const vi = for (drv.p.m.variables, 0..) |vn, idx| {
+            if (std.mem.eql(u8, vn, fnm)) break idx;
+        } else continue;
+        if (vi < drv.seen_fields.len and drv.seen_fields[vi]) {
+            fld_cov += 1;
+        } else {
+            try miss_fields.append(a, fnm);
+        }
+    }
+
+    var miss_witnesses: std.ArrayList([]const u8) = .empty;
+    var wit_cov: usize = 0;
+    for (drv.witnesses) |wt| {
+        if (wt.reached) {
+            wit_cov += 1;
+        } else {
+            try miss_witnesses.append(a, wt.name);
+        }
+    }
+
+    return .{
+        .actions_covered = act_cov,
+        .actions_total = drv.cov.len,
+        .missing_actions = miss_actions.items,
+        .fields_covered = fld_cov,
+        .fields_total = exp_fields.items.len,
+        .missing_fields = miss_fields.items,
+        .witnesses_reached = wit_cov,
+        .witnesses_total = drv.witnesses.len,
+        .missing_witnesses = miss_witnesses.items,
+    };
+}
+
+fn writeStrListJson(w: *std.Io.Writer, items: []const []const u8) !void {
+    try w.writeByte('[');
+    for (items, 0..) |s, i| {
+        if (i > 0) try w.writeByte(',');
+        try rt.jsonStr(w, s);
+    }
+    try w.writeByte(']');
+}
+
+fn writeCovSummaryJson(w: *std.Io.Writer, cs: MbtCovSummary) !void {
+    try w.print(",\"coverageSummary\":{{\"actionsCovered\":{d},\"actionsTotal\":{d},\"missingActions\":", .{ cs.actions_covered, cs.actions_total });
+    try writeStrListJson(w, cs.missing_actions);
+    try w.print(",\"fieldsCovered\":{d},\"fieldsTotal\":{d},\"missingFields\":", .{ cs.fields_covered, cs.fields_total });
+    try writeStrListJson(w, cs.missing_fields);
+    try w.print(",\"witnessesReached\":{d},\"witnessesTotal\":{d},\"missingWitnesses\":", .{ cs.witnesses_reached, cs.witnesses_total });
+    try writeStrListJson(w, cs.missing_witnesses);
+    try w.writeByte('}');
+}
+
 fn writeCoverageJson(w: *std.Io.Writer, cov: []const ActionCov) !void {
     try w.writeAll(",\"coverage\":[");
     for (cov, 0..) |c, i| {
@@ -1156,6 +1493,18 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
     }
     const cov = try a.alloc(ActionCov, action_infos.len);
     for (action_infos, cov) |ai, *c| c.* = .{ .name = ai.name, .is_fault = ai.is_fault };
+    const seen_fields = try a.alloc(bool, nvars);
+    @memset(seen_fields, false);
+
+    // Resolve `.tlz` witness definitions for live tracking & guided prefix seeding.
+    const witnesses: []WitnessTrack = if (pr.surface) |*sm| blk: {
+        const ws = try a.alloc(WitnessTrack, sm.witness_names.len);
+        for (sm.witness_names, ws) |wn, *dst| {
+            const def_name = try std.fmt.allocPrint(a, "Witness_{s}", .{wn});
+            dst.* = .{ .name = wn, .def = p.m.findDef(def_name) };
+        }
+        break :blk ws;
+    } else &.{};
 
     // Set up transport (--cmd or --http).
     var transport: Transport = if (o.cmd) |cmd_str| .{
@@ -1185,15 +1534,33 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         .model_ids = try conform.collectModelNames(p, a),
         .init_states = init_states,
         .cov = cov,
+        .seen_fields = seen_fields,
+        .witnesses = witnesses,
         .nvars = nvars,
         .trail = trail,
         .same = same,
     };
 
+    // In `--guided` mode, precompute short model prefixes for witnesses (bounded to 15k states / 0.5s)
+    // so MBT actively drives the real service to witness states and fuzzes faults from there.
+    if (o.guided and o.replay_path == null and witnesses.len > 0) {
+        const now_ns = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        const cap_dl = now_ns + 500_000_000;
+        const w_dl = if (o.deadline_ns) |dl| @min(dl, cap_dl) else cap_dl;
+        if (audit.checkWitnesses(a, io, pr, if (pr.surface) |*sm| sm else null, 15_000, w_dl, o.max_mem_bytes)) |wreps| {
+            for (wreps, 0..) |wr, wi| {
+                if (wi < witnesses.len and wr.status == .reachable) if (wr.trace) |tr| {
+                    witnesses[wi].prefix = drv.traceToStepCmds(a, tr) catch &.{};
+                };
+            }
+        } else |_| {}
+    }
+
     var total_runs: u64 = 0;
     var total_steps: u64 = 0;
     var failure: ?FailureDetail = null;
     var timed_out = false;
+    var hit_maxmem = false;
 
     if (o.replay_path) |rpath| {
         // Deterministic replay of a saved .jsonl reproducer.
@@ -1240,6 +1607,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 timed_out = true;
                 break;
             }
+            if (rt.overMaxMem(o.max_mem_bytes, 0)) {
+                hit_maxmem = true;
+                break;
+            }
             _ = ep_arena.reset(.retain_capacity);
             const ea = ep_arena.allocator();
             const ep_seed = o.seed +% run_idx *% 0x9e37_79b9_7f4a_7c15;
@@ -1271,6 +1642,20 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
             var cur_model = try Driver.copyState(ea, rst.model_state);
             var cur_app = try Driver.copyState(ea, rst.app_state);
 
+            // In `--guided` mode, select an untried witness prefix to steer this episode
+            // toward an unreached witness, then keep fuzzing from that deep state.
+            var guided_prefix: []const shrink.StepCmd = &.{};
+            var guided_pos: usize = 0;
+            if (o.guided) {
+                for (drv.witnesses) |*wt| {
+                    if (!wt.reached and wt.prefix.len > 0 and (!wt.prefix_tried or (run_idx % 8 == 0))) {
+                        wt.prefix_tried = true;
+                        guided_prefix = wt.prefix;
+                        break;
+                    }
+                }
+            }
+
             var step_i: u64 = 0;
             while (step_i < o.depth) : (step_i += 1) {
                 if (drv.timedOut()) {
@@ -1279,24 +1664,49 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 }
                 _ = step_arena.reset(.retain_capacity);
                 const sa = step_arena.allocator();
-                const chosen = (try drv.pickEnabledAction(sa, cur_model, rnd, @intCast(step_i + 1))) orelse break;
-                const aj_copy = try ea.dupe(u8, chosen.args_json);
-                try cmds.append(ea, .{ .action = chosen.ai.name, .args_json = aj_copy });
+
+                var act_name: []const u8 = undefined;
+                var aj_copy: []const u8 = undefined;
+                var pre_succs: ?[]const []const Value = null;
+
+                var used_prefix = false;
+                if (guided_pos < guided_prefix.len) {
+                    const pcmd = guided_prefix[guided_pos];
+                    guided_pos += 1;
+                    // Verify prefix command is enabled in the current model state before sending.
+                    const probe = try drv.evalPrefixEnabled(sa, cur_model, pcmd.action, pcmd.args_json, @intCast(step_i + 1));
+                    if (probe.len > 0) {
+                        act_name = pcmd.action;
+                        aj_copy = try ea.dupe(u8, pcmd.args_json);
+                        pre_succs = probe;
+                        used_prefix = true;
+                    } else {
+                        guided_pos = guided_prefix.len;
+                    }
+                }
+                if (!used_prefix) {
+                    const chosen = (try drv.pickEnabledAction(sa, cur_model, rnd, @intCast(step_i + 1))) orelse break;
+                    act_name = chosen.ai.name;
+                    aj_copy = try ea.dupe(u8, chosen.args_json);
+                    pre_succs = chosen.expected_succs;
+                }
+
+                try cmds.append(ea, .{ .action = act_name, .args_json = aj_copy });
                 total_steps += 1;
 
                 const out = try drv.executeAndDualCheck(
                     sa,
                     cur_model,
                     cur_app,
-                    chosen.ai.name,
+                    act_name,
                     aj_copy,
-                    chosen.expected_succs,
+                    pre_succs,
                     @intCast(step_i + 1),
                     false,
                     true,
                 );
                 try trace.append(ea, .{
-                    .action = chosen.ai.name,
+                    .action = act_name,
                     .args_json = aj_copy,
                     .vals = try Driver.copyState(ea, if (out.app_vals.len > 0) out.app_vals else cur_app),
                 });
@@ -1319,7 +1729,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 cur_model = try Driver.copyState(ea, out.next_model);
                 cur_app = try Driver.copyState(ea, out.app_vals);
             }
-            if (failure != null or timed_out) break;
+            if (failure != null or timed_out or hit_maxmem) break;
         }
     }
 
@@ -1436,10 +1846,33 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         return exitCodeFor(fail.sig.kind);
     }
 
+    const cov_sum = try computeMbtCovSummary(a, &drv);
+
+    if (hit_maxmem) {
+        const rss = rt.currentRssBytes();
+        const lim = o.max_mem_bytes orelse 0;
+        var mbuf: [32]u8 = undefined;
+        const lim_str = rt.formatMemBytes(&mbuf, lim);
+        if (o.json) {
+            try w.print("{{\"status\":\"incomplete\",\"mode\":\"mbt\",\"reason\":\"maxmem\",\"peakRssBytes\":{d},\"maxMemBytes\":{d},\"runs\":{d},\"steps\":{d},\"seed\":{d}", .{ rss, lim, total_runs, total_steps, o.seed });
+            if (o.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{drv.cov_buckets});
+            try writeCoverageJson(w, cov);
+            try writeCovSummaryJson(w, cov_sum);
+            try w.print(",\"hint\":\"Memory limit ({s}) reached. Raise -maxmem or reduce --runs/--depth.\",\"elapsed\":{d:.4},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ lim_str, elapsed, rt.version, rt.schema });
+        } else {
+            var pbuf: [32]u8 = undefined;
+            try w.print("MBT stopped at -maxmem ({s}, RSS {s}) after {d} run(s), {d} step(s). No error found so far.\n", .{ lim_str, rt.formatMemBytes(&pbuf, rss), total_runs, total_steps });
+        }
+        try fw.interface.flush();
+        return 98;
+    }
+
     if (timed_out) {
         if (o.json) {
             try w.print("{{\"status\":\"incomplete\",\"mode\":\"mbt\",\"reason\":\"timeout\",\"runs\":{d},\"steps\":{d},\"seed\":{d}", .{ total_runs, total_steps, o.seed });
+            if (o.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{drv.cov_buckets});
             try writeCoverageJson(w, cov);
+            try writeCovSummaryJson(w, cov_sum);
             try w.print(",\"elapsed\":{d:.4},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ elapsed, rt.version, rt.schema });
         } else {
             try w.print("MBT stopped at timeout after {d} run(s), {d} step(s). No error found so far.\n", .{ total_runs, total_steps });
@@ -1448,12 +1881,69 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         return 98;
     }
 
+    const miss_act = o.require_all_actions and cov_sum.missing_actions.len > 0;
+    const miss_fld = o.require_all_fields and cov_sum.missing_fields.len > 0;
+    const miss_wit = o.require_witnesses and cov_sum.missing_witnesses.len > 0;
+    if (miss_act or miss_fld or miss_wit) {
+        var mbuf: std.Io.Writer.Allocating = .init(a);
+        const mw = &mbuf.writer;
+        try mw.writeAll("MBT runs passed, but coverage gate failed:");
+        var parts: usize = 0;
+        if (miss_act) {
+            try mw.print("{s} {d}/{d} actions covered", .{ if (parts > 0) ";" else "", cov_sum.actions_covered, cov_sum.actions_total });
+            parts += 1;
+        }
+        if (miss_fld) {
+            try mw.print("{s} {d}/{d} fields covered", .{ if (parts > 0) ";" else "", cov_sum.fields_covered, cov_sum.fields_total });
+            parts += 1;
+        }
+        if (miss_wit) {
+            try mw.print("{s} {d}/{d} witnesses reached", .{ if (parts > 0) ";" else "", cov_sum.witnesses_reached, cov_sum.witnesses_total });
+        }
+        const msg = mbuf.written();
+        if (o.json) {
+            try w.writeAll("{\"status\":\"audit-failed\",\"mode\":\"mbt\",\"message\":");
+            try rt.jsonStr(w, msg);
+            try w.print(",\"runs\":{d},\"steps\":{d},\"seed\":{d}", .{ total_runs, total_steps, o.seed });
+            if (o.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{drv.cov_buckets});
+            try writeCoverageJson(w, cov);
+            try writeCovSummaryJson(w, cov_sum);
+            try w.print(",\"elapsed\":{d:.4},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ elapsed, rt.version, rt.schema });
+        } else {
+            try w.print("Error: {s}\n", .{msg});
+            if (miss_act) {
+                try w.writeAll("  missing actions:");
+                for (cov_sum.missing_actions) |x| try w.print(" {s}", .{x});
+                try w.writeByte('\n');
+            }
+            if (miss_fld) {
+                try w.writeAll("  missing fields:");
+                for (cov_sum.missing_fields) |x| try w.print(" {s}", .{x});
+                try w.writeByte('\n');
+            }
+            if (miss_wit) {
+                try w.writeAll("  unreached witnesses:");
+                for (cov_sum.missing_witnesses) |x| try w.print(" {s}", .{x});
+                try w.writeByte('\n');
+            }
+        }
+        try fw.interface.flush();
+        return 15;
+    }
+
     if (o.json) {
         try w.print("{{\"status\":\"ok\",\"mode\":\"mbt\",\"runs\":{d},\"steps\":{d},\"seed\":{d}", .{ total_runs, total_steps, o.seed });
+        if (o.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{drv.cov_buckets});
         try writeCoverageJson(w, cov);
+        try writeCovSummaryJson(w, cov_sum);
         try w.print(",\"elapsed\":{d:.4},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ elapsed, rt.version, rt.schema });
     } else {
         try w.print("MBT passed: {d} run(s), {d} step(s) verified in {d:.2}s (seed {d}).\n", .{ total_runs, total_steps, elapsed, o.seed });
+        if (o.guided) {
+            try w.print("Guided coverage: {d} bucket(s), {d}/{d} actions, {d}/{d} fields, {d}/{d} witnesses.\n", .{
+                drv.cov_buckets, cov_sum.actions_covered, cov_sum.actions_total, cov_sum.fields_covered, cov_sum.fields_total, cov_sum.witnesses_reached, cov_sum.witnesses_total,
+            });
+        }
         var uncovered: usize = 0;
         for (cov) |c| {
             if (c.calls == 0) uncovered += 1;

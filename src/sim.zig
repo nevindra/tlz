@@ -8,6 +8,7 @@ const std = @import("std");
 const V = @import("value.zig");
 const E = @import("eval.zig");
 const check = @import("check.zig");
+const rt = @import("rt.zig");
 const Value = V.Value;
 
 pub const Opts = struct {
@@ -19,12 +20,13 @@ pub const Opts = struct {
     check_deadlock: bool,
     io: std.Io,
     deadline_ns: ?i96 = null,
+    max_mem_bytes: ?u64 = null,
     workers: usize = 1,
     progress: ?check.Progress = null,
     guided: bool = false,
 };
 
-pub const Outcome = enum { ok, invariant, deadlock, eval_error, timeout };
+pub const Outcome = enum { ok, invariant, deadlock, eval_error, timeout, maxmem };
 
 pub const Result = struct {
     outcome: Outcome = .ok,
@@ -39,6 +41,8 @@ pub const Result = struct {
     seed: u64 = 0,
     guided: bool = false,
     coverage_buckets: u64 = 0,
+    peak_rss_bytes: u64 = 0,
+    max_mem_bytes: u64 = 0,
     /// the failing behaviour, and the action label of each step
     trace: ?[]const []const Value = null,
     labels: ?[]const u32 = null,
@@ -181,6 +185,13 @@ const SimWorker = struct {
                 w.stop.store(true, .release);
                 return;
             };
+            if (rt.overMaxMem(w.o.max_mem_bytes, 0)) {
+                w.res.outcome = .maxmem;
+                w.res.peak_rss_bytes = rt.currentRssBytes();
+                w.res.max_mem_bytes = w.o.max_mem_bytes orelse 0;
+                w.stop.store(true, .release);
+                return;
+            }
             _ = trace_arena.reset(.retain_capacity);
             const ta = trace_arena.allocator();
             trace = .empty;
@@ -222,6 +233,14 @@ const SimWorker = struct {
                         w.stop.store(true, .release);
                         return;
                     };
+                    if (rt.overMaxMem(w.o.max_mem_bytes, 0)) {
+                        w.res.outcome = .maxmem;
+                        w.res.peak_rss_bytes = rt.currentRssBytes();
+                        w.res.max_mem_bytes = w.o.max_mem_bytes orelse 0;
+                        w.res.depth = @max(w.res.depth, trace.items.len);
+                        w.stop.store(true, .release);
+                        return;
+                    }
                 }
                 _ = step_arena.reset(.retain_capacity);
                 const sa = step_arena.allocator();
@@ -438,11 +457,13 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
         res.traces += w.res.traces;
         res.depth = @max(res.depth, w.res.depth);
     }
-    // Prefer concrete violations over timeout, breaking ties by lowest worker index.
+    // Prefer concrete violations over timeout/maxmem, breaking ties by lowest worker index.
     var winner: ?*const SimWorker = null;
     for (ws) |*w| {
         if (w.res.outcome == .ok) continue;
-        if (winner == null or (winner.?.res.outcome == .timeout and w.res.outcome != .timeout)) {
+        const w_bound = w.res.outcome == .timeout or w.res.outcome == .maxmem;
+        const prev_bound = if (winner) |pw| (pw.res.outcome == .timeout or pw.res.outcome == .maxmem) else true;
+        if (winner == null or (prev_bound and !w_bound)) {
             winner = w;
         }
     }
@@ -451,6 +472,8 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
         res.name = w.res.name;
         res.err_msg = if (w.res.err_msg.len > 0) try keep.dupe(u8, w.res.err_msg) else "";
         res.err_line = w.res.err_line;
+        res.peak_rss_bytes = w.res.peak_rss_bytes;
+        res.max_mem_bytes = w.res.max_mem_bytes;
         if (w.res.trace) |tr| {
             const out = try keep.alloc([]const Value, tr.len);
             for (out, tr) |*d, s| d.* = try copyState(keep, s);

@@ -15,6 +15,7 @@ const E = @import("eval.zig");
 const L = @import("liveness.zig");
 const ast = @import("ast.zig");
 const rt = @import("rt.zig");
+const tlz_lower = @import("tlz_lower.zig");
 const Value = V.Value;
 const J = std.json.Value;
 
@@ -27,6 +28,11 @@ pub const Options = struct {
     noconstraints: bool = false,
     json: bool = false,
     live: ?*const L.Live = null,
+    surface: ?*const tlz_lower.SurfaceMap = null,
+    require_all_actions: bool = false,
+    require_all_fields: bool = false,
+    require_witnesses: bool = false,
+    max_mem_bytes: ?u64 = null,
 };
 
 const NONE: u32 = std.math.maxInt(u32);
@@ -85,6 +91,8 @@ const Eng = struct {
     buf: std.ArrayList(u8) = .empty,
     trail: []u32,
     same: []bool,
+    seen_fields: []bool,
+    seen_actions: std.StringHashMapUnmanaged(void) = .empty,
 
     fn isTableVar(e: *const Eng, idx: usize) bool {
         return idx < e.p.table_vars.len and e.p.table_vars[idx];
@@ -1541,7 +1549,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *const E.Program, o: Options) !u
         .model_ids = try collectModelNames(p, a),
         .trail = try a.alloc(u32, nvars + 1),
         .same = try a.alloc(bool, nvars),
+        .seen_fields = try a.alloc(bool, nvars),
     };
+    @memset(e.seen_fields, false);
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
     var r = Report{ .e = &e, .w = w, .json = o.json, .n_obs = 0, .ignored = 0 };
@@ -1573,6 +1583,28 @@ fn stepObs(
 ) !?u8 {
     const a = e.a;
     const o = e.o;
+    if (((k & 63) == 0 or frontier.items.len > 1024) and rt.overMaxMem(o.max_mem_bytes, 0)) {
+        const rss = rt.currentRssBytes();
+        const lim = o.max_mem_bytes orelse 0;
+        var mbuf: [32]u8 = undefined;
+        const lim_str = rt.formatMemBytes(&mbuf, lim);
+        if (o.json) {
+            try r.head("incomplete");
+            try w.print(",\"reason\":\"maxmem\",\"peakRssBytes\":{d},\"maxMemBytes\":{d}", .{ rss, lim });
+            try r.tail(k, frontier.items.len);
+            try w.print(",\"hint\":\"Memory limit ({s}) reached. Narrow candidates by logging more variables/actions, or raise -maxmem.\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ lim_str, rt.version, rt.schema });
+        } else {
+            var pbuf: [32]u8 = undefined;
+            try w.print("Conformance check stopped early (-maxmem {s} reached, RSS {s}) at line {d}.\n", .{ lim_str, rt.formatMemBytes(&pbuf, rss), ob.line });
+        }
+        return 98;
+    }
+    for (ob.state) |sv| {
+        if (sv.idx < e.seen_fields.len) e.seen_fields[sv.idx] = true;
+    }
+    if (ob.action) |an| {
+        try e.seen_actions.put(a, an, {});
+    }
     const from = frontier.items;
     const as_state = k == 0 and ob.action == null;
     const next = advance(e, from, ob, o.hidden, as_state) catch |er| {
@@ -1749,6 +1781,153 @@ pub fn failingActionProp(
     return null;
 }
 
+const CovSummary = struct {
+    actions_covered: usize = 0,
+    actions_total: usize = 0,
+    missing_actions: []const []const u8 = &.{},
+    fields_covered: usize = 0,
+    fields_total: usize = 0,
+    missing_fields: []const []const u8 = &.{},
+    witnesses_reached: usize = 0,
+    witnesses_total: usize = 0,
+    missing_witnesses: []const []const u8 = &.{},
+};
+
+fn computeCoverageSummary(e: *Eng, actions: []const []const u8, last_node: u32) !CovSummary {
+    const a = e.a;
+    // Walk the matched behavior from `last_node` back to root to record all executed
+    // actions (including hidden/unlabelled steps) and collect all states for witness checks.
+    var chain: std.ArrayList(u32) = .empty;
+    var cur = last_node;
+    while (cur != NONE) {
+        try chain.append(a, cur);
+        const nd = e.nodes.items[cur];
+        if (nd.label != E.init_label) {
+            const nm = e.root_label(nd.label);
+            if (nm.len > 0) try e.seen_actions.put(a, nm, {});
+        }
+        cur = nd.parent;
+    }
+
+    // 1. Actions coverage
+    var exp_actions: std.ArrayList([]const u8) = .empty;
+    if (e.o.surface) |sm| {
+        for (sm.action_names) |an| try exp_actions.append(a, an);
+        for (sm.fault_names) |fnm| try exp_actions.append(a, fnm);
+    }
+    if (exp_actions.items.len == 0) {
+        for (actions) |an| try exp_actions.append(a, an);
+    }
+    var miss_actions: std.ArrayList([]const u8) = .empty;
+    var act_cov: usize = 0;
+    for (exp_actions.items) |an| {
+        if (e.seen_actions.contains(an)) {
+            act_cov += 1;
+        } else {
+            try miss_actions.append(a, an);
+        }
+    }
+
+    // 2. Fields coverage (observables if LAWS/model split exists, else all variables)
+    var exp_fields: std.ArrayList([]const u8) = .empty;
+    if (e.o.surface) |sm| {
+        var has_obs = false;
+        for (sm.vars) |sv| if (sv.kind == .observable) {
+            has_obs = true;
+            break;
+        };
+        for (sm.vars) |sv| {
+            if (!has_obs or sv.kind == .observable) try exp_fields.append(a, sv.name);
+        }
+    }
+    if (exp_fields.items.len == 0) {
+        for (e.p.m.variables) |vn| try exp_fields.append(a, vn);
+    }
+    var miss_fields: std.ArrayList([]const u8) = .empty;
+    var fld_cov: usize = 0;
+    for (exp_fields.items) |fnm| {
+        const vi = for (e.p.m.variables, 0..) |vn, idx| {
+            if (std.mem.eql(u8, vn, fnm)) break idx;
+        } else continue;
+        if (vi < e.seen_fields.len and e.seen_fields[vi]) {
+            fld_cov += 1;
+        } else {
+            try miss_fields.append(a, fnm);
+        }
+    }
+
+    // 3. Witness reachability over matched behavior states
+    var miss_witnesses: std.ArrayList([]const u8) = .empty;
+    var wit_cov: usize = 0;
+    var wit_total: usize = 0;
+    if (e.o.surface) |sm| {
+        wit_total = sm.witness_names.len;
+        if (wit_total > 0) {
+            var w_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer w_arena.deinit();
+            for (sm.witness_names) |wn| {
+                const def_name = try std.fmt.allocPrint(a, "Witness_{s}", .{wn});
+                const def = e.p.m.findDef(def_name);
+                var reached = false;
+                if (def) |d| {
+                    var idx = chain.items.len;
+                    while (idx > 0) {
+                        idx -= 1;
+                        _ = w_arena.reset(.retain_capacity);
+                        var ic = E.Ctx{
+                            .p = e.p,
+                            .a = w_arena.allocator(),
+                            .cur = e.nodes.items[chain.items[idx]].vals,
+                            .next = &.{},
+                            .level = @intCast(chain.items.len - idx),
+                        };
+                        if (ic.evalBool(d.body, null) catch false) {
+                            reached = true;
+                            break;
+                        }
+                    }
+                }
+                if (reached) {
+                    wit_cov += 1;
+                } else {
+                    try miss_witnesses.append(a, wn);
+                }
+            }
+        }
+    }
+
+    return .{
+        .actions_covered = act_cov,
+        .actions_total = exp_actions.items.len,
+        .missing_actions = miss_actions.items,
+        .fields_covered = fld_cov,
+        .fields_total = exp_fields.items.len,
+        .missing_fields = miss_fields.items,
+        .witnesses_reached = wit_cov,
+        .witnesses_total = wit_total,
+        .missing_witnesses = miss_witnesses.items,
+    };
+}
+
+fn writeStrListJson(w: *std.Io.Writer, items: []const []const u8) !void {
+    try w.writeByte('[');
+    for (items, 0..) |s, i| {
+        if (i > 0) try w.writeByte(',');
+        try rt.jsonStr(w, s);
+    }
+    try w.writeByte(']');
+}
+
+fn writeCovSummaryJson(w: *std.Io.Writer, cs: CovSummary) !void {
+    try w.print(",\"coverage\":{{\"actionsCovered\":{d},\"actionsTotal\":{d},\"missingActions\":", .{ cs.actions_covered, cs.actions_total });
+    try writeStrListJson(w, cs.missing_actions);
+    try w.print(",\"fieldsCovered\":{d},\"fieldsTotal\":{d},\"missingFields\":", .{ cs.fields_covered, cs.fields_total });
+    try writeStrListJson(w, cs.missing_fields);
+    try w.print(",\"witnessesReached\":{d},\"witnessesTotal\":{d},\"missingWitnesses\":", .{ cs.witnesses_reached, cs.witnesses_total });
+    try writeStrListJson(w, cs.missing_witnesses);
+    try w.writeByte('}');
+}
+
 fn writeConforms(
     e: *Eng,
     r: *const Report,
@@ -1757,12 +1936,66 @@ fn writeConforms(
     ignored: usize,
     frontier: []const u32,
     notes: []const []const u8,
+    actions: []const []const u8,
 ) !u8 {
     const o = e.o;
     const cands = frontier.len;
+    const cs = try computeCoverageSummary(e, actions, frontier[0]);
+    const miss_act = o.require_all_actions and cs.missing_actions.len > 0;
+    const miss_fld = o.require_all_fields and cs.missing_fields.len > 0;
+    const miss_wit = o.require_witnesses and cs.missing_witnesses.len > 0;
+    const gate_failed = miss_act or miss_fld or miss_wit;
+
+    if (gate_failed) {
+        var mbuf: std.Io.Writer.Allocating = .init(e.a);
+        const mw = &mbuf.writer;
+        try mw.writeAll("trace conforms, but coverage gate failed:");
+        var parts: usize = 0;
+        if (miss_act) {
+            try mw.print("{s} {d}/{d} actions covered", .{ if (parts > 0) ";" else "", cs.actions_covered, cs.actions_total });
+            parts += 1;
+        }
+        if (miss_fld) {
+            try mw.print("{s} {d}/{d} fields covered", .{ if (parts > 0) ";" else "", cs.fields_covered, cs.fields_total });
+            parts += 1;
+        }
+        if (miss_wit) {
+            try mw.print("{s} {d}/{d} witnesses reached", .{ if (parts > 0) ";" else "", cs.witnesses_reached, cs.witnesses_total });
+        }
+        const msg = mbuf.written();
+        if (o.json) {
+            try r.head("audit-failed");
+            try w.writeAll(",\"message\":");
+            try rt.jsonStr(w, msg);
+            try r.tail(n_obs, cands);
+            try writeCovSummaryJson(w, cs);
+            if (o.behavior) try writeBehavior(e, w, frontier[0], true);
+            try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+            return 15;
+        }
+        try w.print("Error: {s}\n", .{msg});
+        if (miss_act) {
+            try w.writeAll("  missing actions:");
+            for (cs.missing_actions) |x| try w.print(" {s}", .{x});
+            try w.writeByte('\n');
+        }
+        if (miss_fld) {
+            try w.writeAll("  missing fields:");
+            for (cs.missing_fields) |x| try w.print(" {s}", .{x});
+            try w.writeByte('\n');
+        }
+        if (miss_wit) {
+            try w.writeAll("  unreached witnesses:");
+            for (cs.missing_witnesses) |x| try w.print(" {s}", .{x});
+            try w.writeByte('\n');
+        }
+        return 15;
+    }
+
     if (o.json) {
         try r.head("conforms");
         try r.tail(n_obs, cands);
+        try writeCovSummaryJson(w, cs);
         if (notes.len > 0) {
             try w.writeAll(",\"notes\":[");
             for (notes, 0..) |n, i| {
@@ -1849,7 +2082,7 @@ fn runStreamStdin(e: *Eng, r: *Report, w: *std.Io.Writer, actions: []const []con
         }
         return 21;
     }
-    return writeConforms(e, r, w, k, r.ignored, frontier.items, notes.items);
+    return writeConforms(e, r, w, k, r.ignored, frontier.items, notes.items, actions);
 }
 
 fn runFromSource(e: *Eng, r: *Report, w: *std.Io.Writer, src: []const u8, actions: []const []const u8) !u8 {
@@ -1868,7 +2101,7 @@ fn runFromSource(e: *Eng, r: *Report, w: *std.Io.Writer, src: []const u8, action
     for (obs, 0..) |*ob, k| {
         if (try stepObs(e, r, w, ob, k, &frontier, &matched_line, &notes)) |rc| return rc;
     }
-    return writeConforms(e, r, w, obs.len, loaded.ignored, frontier.items, notes.items);
+    return writeConforms(e, r, w, obs.len, loaded.ignored, frontier.items, notes.items, actions);
 }
 
 fn runInner(e: *Eng, r: *Report, w: *std.Io.Writer) !u8 {

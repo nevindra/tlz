@@ -190,6 +190,7 @@ tlz [check] [options] SPEC[.tla|.tlz]
   -maxstates N        stop after about N distinct states
   -maxdepth N         do not expand states deeper than N
   -timeout SECS       stop after SECS seconds, compiling included
+  -maxmem SIZE|PCT    stop if RSS exceeds SIZE (e.g. 4G, 512M, 50%; env: TLZ_MAXMEM) (exit 98)
   -progress           report progress about once a second
   -json[=stream]      schema-2 JSON result (with =stream, emit NDJSON progress lines first)
   -trace-diff         show only changed variables and structural diffs in traces
@@ -212,7 +213,7 @@ tlz [check] [options] SPEC[.tla|.tlz]
   tlz explain [-profile NAME] [-json] SPEC.tlz          deterministic summary + Mermaid + witness traces
   tlz fmt [-w] SPEC.tlz                                 canonical 2-space .tlz formatter
   tlz sim [-guided] [-num N] [-depth N] [-seed N] SPEC  parallel random or coverage-guided simulation
-  tlz mbt --cmd CMD|--http URL [--shrink] SPEC          active MBT against a real service (NDJSON/HTTP)
+  tlz mbt --cmd CMD|--http URL [--guided] [--shrink] SPEC active MBT against a real service (NDJSON/HTTP)
   tlz conform [options] -trace FILE|- SPEC              check a JSON Lines log (or stdin) against the spec
   tlz eval [options] [--why-not] SPEC 'EXPR'            evaluate an expression (in a state with -state)
   tlz inspect [-config FILE] [-I DIR] [-json] SPEC      inspect spec structure, cfg, and reductions
@@ -259,8 +260,8 @@ Matches TLC, plus `98`/`99` for bounded runs:
 | `12` | Invariant violation |
 | `13` | Liveness / action property violation |
 | `14` | Law tampered (`.tlz.lock` missing under `--require-lock` or modified) |
-| `15` | Audit failed (dead action, unreachable witness, or surviving mutant) |
-| `98` | Incomplete: `-maxstates`, `-maxdepth`, or `-timeout` reached |
+| `15` | Audit / coverage gate failed (dead action, unreachable witness, surviving mutant, or unmet `--require-all-*` / `--require-witnesses`) |
+| `98` | Incomplete: `-maxstates`, `-maxdepth`, `-timeout`, or `-maxmem` reached |
 | `99` | Incomplete: `-interp -budget` exhausted |
 | `150` / `151` | Spec / config error |
 | `255` | Evaluation error |
@@ -296,9 +297,13 @@ Each JSON line can omit any field (partial state observations are supported via 
 | `-behavior` | Print one full-state spec behaviour matching the log |
 | `-limit N` | Stop with exit `22` if candidate frontier exceeds `N` states (default `100000`) |
 | `-noconstraints` | Ignore `CONSTRAINT` and `ACTION_CONSTRAINT` |
-| `-json` | Emit schema-2 JSON result |
+| `-maxmem SIZE\|PCT` | Stop cleanly (exit `98`) if RSS exceeds SIZE or `%` of RAM |
+| `--require-all-actions` | Fail with exit `15` (`audit-failed`) if any spec action was not observed |
+| `--require-all-fields` | Fail with exit `15` (`audit-failed`) if any observable field was never logged |
+| `--require-witnesses` | Fail with exit `15` (`audit-failed`) if any `.tlz` `witness` was never reached |
+| `-json` | Emit schema-2 JSON result (includes `coverage` summary) |
 
-Exit codes: `0` conforms · `12` invariant violated · `20` non-conforming (reports closest & allowed steps) · `21` malformed log · `22` candidate limit reached · `23` evaluation error.
+Exit codes: `0` conforms · `12` invariant violated · `13` action property (`always_step`) violated · `15` coverage gate failed · `20` non-conforming (reports closest & allowed steps) · `21` malformed log · `22` candidate limit reached · `23` evaluation error · `98` `-maxmem` reached.
 
 ## Roadmap
 
