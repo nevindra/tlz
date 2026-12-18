@@ -281,6 +281,7 @@ pub const RunOpts = struct {
     fast: bool = true,
     trace_diff: bool = false,
     simulate: bool = false,
+    sim_guided: bool = false,
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
     sim_seed: u64 = 1,
@@ -303,6 +304,7 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
             "-depth",    try std.fmt.allocPrint(a, "{d}", .{o.sim_depth}),
             "-seed",     try std.fmt.allocPrint(a, "{d}", .{o.sim_seed}),
         });
+        if (o.sim_guided) try argv.append(a, "-guided");
     }
     if (o.max_states) |n| try argv.appendSlice(a, &.{ "-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
     if (o.max_depth) |n| try argv.appendSlice(a, &.{ "-maxdepth", try std.fmt.allocPrint(a, "{d}", .{n}) });

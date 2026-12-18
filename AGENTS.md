@@ -10,6 +10,7 @@ tlz guide                                        # version-locked .tlz / .tla / 
 tlz lint -json Spec.tla                          # static check before searching
 tlz check -json -timeout 120 Spec.tlz            # lint + lock check + witness check + BFS; read last line
 tlz audit -json --mutate Spec.tlz                # dead-action, witness reachability, & single-bin mutation score
+tlz mbt -json --cmd "./harness" --shrink Spec.tlz # Gate 2: active MBT against real service + causal shrinker
 tlz explain -json Spec.tlz                       # deterministic summary + Mermaid graph + witness traces
 tlz eval -json Spec.tla 'Inv' -state '…'         # ask why: evaluate in a state from the trace
 tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard conjuncts
@@ -20,10 +21,13 @@ tlz eval -json --why-not Spec.tla 'Act' -state '…' # pinpoint failing guard co
 
 | task | recommended CLI | notes |
 |---|---|---|
-| Learn `.tlz` / `.tla` / MBT loop in 1 call | `tlz guide` / `tlz guide --tla` / `tlz guide --mbt` | Embedded `@embedFile` reference, supports `-json` |
-| Verify `.tlz` with locked `LAWS.tlz` in CI | `tlz check -json --require-lock --strict-pack model.tlz` | Exits `14` on missing/tampered `.tlz.lock` or unapproved `constraint:`; exits `150` if any state variable falls back to heap/`rt.Val` |
+| Learn `.tlz` / `.tla` / MBT / patterns in 1 call | `tlz guide` / `--tla` / `--mbt` / `--patterns` | Embedded `@embedFile` reference, supports `-json` |
+| Strict CI verdict gate (`ALL LAWS CHECK`) | `tlz check -json --verdict model.tlz` | Enforces `.tlz.lock` + sibling `LAWS.tlz`, `--strict-pack`, reachable witnesses, zero dead actions, and compiled==interp cross-check |
+| Verify `.tlz` with locked `LAWS.tlz` in CI | `tlz check -json --require-lock --strict-pack model.tlz` | Exits `14` on missing/tampered `.tlz.lock`, missing `follows` next to `LAWS.tlz`, or unapproved `constraint:`; exits `150` on heap/`rt.Val` fallback |
 | Select a `.tlz` `check NAME:` profile | `tlz check -json -profile large Spec.tlz` | Defaults to the first `check` block; still accepts `-const K=V` overrides |
 | Audit for vacuous specs or weak laws | `tlz audit -json --mutate model.tlz` | Single-binary parameterized mutation sweep (`killed`, `survived`, `eval-error`, `bound-hit`) + dead actions + witnesses (exit `15` on failure) |
+| Verify real service against locked spec | `tlz mbt -json --cmd "./harness" --shrink --require-lock model.tlz` | Active MBT over NDJSON `--cmd` or `--http`: live dual-checks `LAWS` + $O(1)$ model transitions, emits `divergence` diffs/`failedGuards` on exit `20`, causal shrinks failures, saves `.tlz-repro/*.jsonl` |
+| Deep bug hunting in huge/unbounded specs | `tlz sim -json -guided -num 20000 -depth 200 -seed 1 Spec.tlz` | Compiled coverage-guided simulation with L1 coverage bitmap + bounded corpus queue; check `mode` and `coverageBuckets` |
 | Export `.tlz` to standard TLC `.tla` + `.cfg` | `tlz --emit-tla -out dist/ Spec.tlz` | 100% TLC-compatible output with identical distinct/generated state counts |
 | Format `.tlz` canonically (2-space) | `tlz fmt -w Spec.tlz` | Deterministic formatter; safe with `.tlz.lock` (AST-hashed) |
 | Fast edit-check loop on small specs | `tlz -json -interp -timeout 30 Spec.tla` | Avoids Zig compile latency; ~1 ms / ~12 MB on tiny specs |
@@ -195,18 +199,19 @@ States outside the model are still checked against the invariants.
 
 ## MCP
 
-`tlz mcp` is a Model Context Protocol server over stdio. It offers ten tools, each of which runs
+`tlz mcp` is a Model Context Protocol server over stdio. It offers eleven tools, each of which runs
 tlz with `-json` and returns its result object, both as text and as `structuredContent` (spec tools
 support `constants` overrides and `.tlz` `profile` without editing `.cfg` files):
 
 - `tlz_guide`: return the embedded version-locked reference guide (`topic`: `"tlz"`, `"tla"`, or `"mbt"`);
 - `tlz_check`: bounded by `timeout` (120 s default); supports `.tla` and `.tlz`, `profile`, `constants`, `reduce` (`true` or `"sym,dead,por"`), `deterministic`, `requireLock`, `strictPack`, `noWitness`;
+- `tlz_mbt`: active MBT against a real service (`cmd` or `http`, `runs`, `depth`, `seed`, `shrink`, `replay`, `noRepro`, `requireLock`, `profile`, `constants`);
 - `tlz_audit`: dead-action coverage, witness reachability, and single-binary parameterized mutation testing (`mutate: true`, `maxMutants`, `mutantMaxStates`, `mutantTimeout`, `requireLock`);
 - `tlz_explain`: deterministic summary of `.tlz` observables, laws, witness reachability, lock status, and Mermaid graph;
 - `tlz_lock_status`: read-only check of `.tlz.lock` (`tlz_lock` is intentionally omitted from MCP so only humans/CI can lock or update contracts);
 - `tlz_eval`: supports `whyNot: true` for guard failure breakdown and `constants`;
-- `tlz_simulate`: supports `constants`;
-- `tlz_conform`: supports `constants`;
+- `tlz_simulate`: supports `guided: true`, `profile`, and `constants`;
+- `tlz_conform`: supports `constants` ($O(1)$ direct binding, `Table` SurfaceMap, and `always_step` action laws);
 - `tlz_inspect`: inspect spec constants, variables, definitions, and cfg directives;
 - `tlz_lint`: static analysis for unprimed updates, missing assignments, unused declarations, and shadowed names.
 

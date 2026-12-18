@@ -21,6 +21,7 @@ pub const Opts = struct {
     deadline_ns: ?i96 = null,
     workers: usize = 1,
     progress: ?check.Progress = null,
+    guided: bool = false,
 };
 
 pub const Outcome = enum { ok, invariant, deadlock, eval_error, timeout };
@@ -36,9 +37,73 @@ pub const Result = struct {
     depth: u64 = 0,
     traces: u64 = 0,
     seed: u64 = 0,
+    guided: bool = false,
+    coverage_buckets: u64 = 0,
     /// the failing behaviour, and the action label of each step
     trace: ?[]const []const Value = null,
     labels: ?[]const u32 = null,
+};
+
+const cov_words = 1024; // 65536 buckets
+const max_corpus = 128;
+
+fn quantizeInt(x: i64) u64 {
+    if (x >= -2 and x <= 16) return @intCast(x + 3); // exact buckets for -2..16
+    if (x < 0) return 20 +% @as(u64, 64 - @clz(@abs(x)));
+    return 100 +% @as(u64, 64 - @clz(@abs(x)));
+}
+
+fn quantizeLen(n: usize) u64 {
+    if (n == 0) return 0;
+    if (n == 1) return 1;
+    if (n == 2) return 2;
+    if (n <= 4) return 3;
+    if (n <= 8) return 4;
+    return 5;
+}
+
+fn quantizeValue(v: Value) u64 {
+    return switch (v) {
+        .boolean => |b| if (b) 1 else 0,
+        .int => |x| quantizeInt(x),
+        .str => |id| V.mix(0x101, id),
+        .model => |id| V.mix(0x202, id),
+        .set => |xs| V.mix(0x303, quantizeLen(xs.len)),
+        .seq => |xs| blk: {
+            var h = V.mix(0x404, quantizeLen(xs.len));
+            if (xs.len > 0) h = V.mix(h, quantizeValue(xs[0]));
+            break :blk h;
+        },
+        .func => |f| blk: {
+            var h = V.mix(0x505, quantizeLen(f.keys.len));
+            for (f.vals[0..@min(f.vals.len, 4)]) |fv| h = V.mix(h, quantizeValue(fv));
+            break :blk h;
+        },
+    };
+}
+
+fn covBucket(st: []const Value, label: u32) u16 {
+    var h: u64 = 0x517cc1b727220a95;
+    for (st) |v| h = V.mix(h, quantizeValue(v));
+    h = V.mix(h, @as(u64, label) *% 0x9e37_79b9_7f4a_7c15);
+    return @truncate(h ^ (h >> 16));
+}
+
+fn isBucketNew(cov: *const [cov_words]std.atomic.Value(u64), bucket: u16) bool {
+    const w = cov[bucket >> 6].load(.monotonic);
+    return (w & (@as(u64, 1) << @intCast(bucket & 63))) == 0;
+}
+
+fn markBucket(cov: *[cov_words]std.atomic.Value(u64), bucket: u16) bool {
+    const mask = @as(u64, 1) << @intCast(bucket & 63);
+    const prev = cov[bucket >> 6].fetchOr(mask, .monotonic);
+    return (prev & mask) == 0;
+}
+
+const CorpusEntry = struct {
+    trace: [][]const Value,
+    labels: []u32,
+    energy: u32,
 };
 
 /// Keeps every complete state an action makes (in the step's arena).
@@ -75,6 +140,7 @@ const SimWorker = struct {
     seed: u64,
     stop: *std.atomic.Value(bool),
     total_gen: *std.atomic.Value(u64),
+    cov: ?*[cov_words]std.atomic.Value(u64) = null,
     res: Result = .{},
     arena: std.heap.ArenaAllocator = undefined,
     err: ?anyerror = null,
@@ -98,6 +164,10 @@ const SimWorker = struct {
         defer step_arena.deinit();
         var trace_arena = std.heap.ArenaAllocator.init(pa);
         defer trace_arena.deinit();
+        var corpus_arena = std.heap.ArenaAllocator.init(pa);
+        defer corpus_arena.deinit();
+        const ca = corpus_arena.allocator();
+        var corpus: std.ArrayList(CorpusEntry) = .empty;
 
         var prng = std.Random.DefaultPrng.init(w.seed);
         const rnd = prng.random();
@@ -115,12 +185,31 @@ const SimWorker = struct {
             const ta = trace_arena.allocator();
             trace = .empty;
             labels = .empty;
-            const first = w.starts[rnd.uintLessThan(usize, w.starts.len)];
-            try trace.append(ta, try copyState(ta, first));
-            try labels.append(ta, 0);
+            if (w.o.guided and corpus.items.len > 0 and rnd.uintLessThan(u8, 100) < 70) {
+                var total_e: u64 = 0;
+                for (corpus.items) |ce| total_e += ce.energy;
+                var target = rnd.uintLessThan(u64, @max(1, total_e));
+                var chosen_i: usize = 0;
+                for (corpus.items, 0..) |ce, ci| {
+                    if (target < ce.energy) {
+                        chosen_i = ci;
+                        break;
+                    }
+                    target -= ce.energy;
+                }
+                if (corpus.items[chosen_i].energy > 1) corpus.items[chosen_i].energy -= 1;
+                const ce = corpus.items[chosen_i];
+                for (ce.trace) |st| try trace.append(ta, try copyState(ta, st));
+                for (ce.labels) |lb| try labels.append(ta, lb);
+            } else {
+                const first = w.starts[rnd.uintLessThan(usize, w.starts.len)];
+                try trace.append(ta, try copyState(ta, first));
+                try labels.append(ta, 0);
+                if (w.cov) |cb| _ = markBucket(cb, covBucket(first, 0));
+            }
             w.res.traces += 1;
 
-            var d: u64 = 0;
+            var d: u64 = if (trace.items.len > 0) trace.items.len - 1 else 0;
             while (d < w.o.depth) : (d += 1) {
                 if (d & 255 == 255) {
                     if (w.stop.load(.acquire)) {
@@ -188,11 +277,21 @@ const SimWorker = struct {
                     }
                 }
                 if (choices.items.len == 0) break;
-                const pick = choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                const pick = blk: {
+                    if (w.cov) |cb| {
+                        var novel: std.ArrayList(usize) = .empty;
+                        for (choices.items) |k| {
+                            if (isBucketNew(cb, covBucket(col.states.items[k], col.labels.items[k]))) try novel.append(sa, k);
+                        }
+                        if (novel.items.len > 0) break :blk novel.items[rnd.uintLessThan(usize, novel.items.len)];
+                    }
+                    break :blk choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                };
                 const st = col.states.items[pick];
+                const lb = col.labels.items[pick];
                 w.res.generated += 1;
                 try trace.append(ta, try copyState(ta, st));
-                try labels.append(ta, col.labels.items[pick]);
+                try labels.append(ta, lb);
                 w.res.depth = @max(w.res.depth, trace.items.len);
                 var ic = E.Ctx{ .p = w.p, .a = sa, .cur = st, .next = &.{}, .level = level + 1 };
                 if (try failingInvariant(w.p, &ic, &w.res, keep)) |name| {
@@ -206,6 +305,21 @@ const SimWorker = struct {
                     w.stop.store(true, .release);
                     return;
                 }
+                if (w.cov) |cb| if (markBucket(cb, covBucket(st, lb)) and trace.items.len < w.o.depth) {
+                    const ctr = try ca.alloc([]const Value, trace.items.len);
+                    for (ctr, trace.items) |*dst, src| dst.* = try copyState(ca, src);
+                    const clb = try ca.dupe(u32, labels.items);
+                    const entry = CorpusEntry{ .trace = ctr, .labels = clb, .energy = 16 };
+                    if (corpus.items.len < max_corpus) {
+                        try corpus.append(ca, entry);
+                    } else {
+                        var min_i: usize = 0;
+                        for (corpus.items, 0..) |ce, ci| if (ce.energy < corpus.items[min_i].energy) {
+                            min_i = ci;
+                        };
+                        corpus.items[min_i] = entry;
+                    }
+                };
             }
             w.res.depth = @max(w.res.depth, trace.items.len);
             if (w.o.progress) |pr| if (w.res.traces & 15 == 0) {
@@ -274,6 +388,10 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
     const nthreads: usize = @max(1, @min(o.workers, @as(usize, @intCast(@min(o.num, 64)))));
     var stop = std.atomic.Value(bool).init(false);
     var total_gen = std.atomic.Value(u64).init(res.generated);
+    var cov_bitmap: [cov_words]std.atomic.Value(u64) = undefined;
+    if (o.guided) {
+        for (&cov_bitmap) |*cw| cw.* = std.atomic.Value(u64).init(0);
+    }
 
     const ws = try pa.alloc(SimWorker, nthreads);
     defer pa.free(ws);
@@ -291,6 +409,7 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
             .seed = if (nthreads == 1) o.seed else V.mix(o.seed, @as(u64, @intCast(i + 1))),
             .stop = &stop,
             .total_gen = &total_gen,
+            .cov = if (o.guided) &cov_bitmap else null,
             .arena = std.heap.ArenaAllocator.init(pa),
         };
     }
@@ -304,6 +423,13 @@ pub fn run(p: *const E.Program, o: Opts, keep: std.mem.Allocator) !Result {
         for (ts, ws[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, SimWorker.run, .{w});
         ws[0].run();
         for (ts) |t| t.join();
+    }
+
+    res.guided = o.guided;
+    if (o.guided) {
+        var bits: u64 = 0;
+        for (&cov_bitmap) |*cw| bits += @popCount(cw.load(.monotonic));
+        res.coverage_buckets = bits;
     }
 
     for (ws) |*w| {

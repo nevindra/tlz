@@ -7,12 +7,14 @@ pub const Topic = enum {
     tlz,
     tla,
     mbt,
+    patterns,
 
     pub fn name(t: Topic) []const u8 {
         return switch (t) {
             .tlz => "tlz",
             .tla => "tla",
             .mbt => "mbt",
+            .patterns => "patterns",
         };
     }
 
@@ -21,6 +23,7 @@ pub const Topic = enum {
             .tlz => @embedFile("guides/tlz.md"),
             .tla => @embedFile("guides/tla.md"),
             .mbt => @embedFile("guides/mbt.md"),
+            .patterns => @embedFile("guides/patterns.md"),
         };
     }
 };

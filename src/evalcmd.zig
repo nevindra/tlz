@@ -27,7 +27,7 @@ pub const Opts = struct {
     spath: []const u8 = "",
 };
 
-const FailedGuard = struct {
+pub const FailedGuard = struct {
     action: ?[]const u8 = null,
     file: []const u8,
     line: u32,
@@ -78,7 +78,7 @@ fn evalGuardPred(a: std.mem.Allocator, p: *const E.Program, st: []const V.Value,
     return c.eval(n, env) catch null;
 }
 
-fn collectFailedGuards(
+pub fn collectFailedGuards(
     a: std.mem.Allocator,
     p: *const E.Program,
     spath: []const u8,
@@ -205,14 +205,8 @@ fn collectFailedGuards(
             }
         },
         .let => |l| {
-            var e = env;
-            for (l.defs) |d| {
-                if (d.params.len > 0 or d.fn_binds != null) return;
-                const dv = evalGuardPred(a, p, st, d.body, e) orelse return;
-                const fr = try a.create(E.Frame);
-                fr.* = .{ .b = .{ .val = dv }, .next = e };
-                e = fr;
-            }
+            var c = E.Ctx{ .p = p, .a = a, .cur = st, .next = &.{} };
+            const e = c.letEnv(l.defs, env) catch return;
             try collectFailedGuards(a, p, spath, line_base, st, l.body, e, action, depth + 1, out);
         },
         else => {
@@ -226,7 +220,7 @@ fn collectFailedGuards(
     }
 }
 
-fn writeFailedGuardsJson(w: *std.Io.Writer, p: *const E.Program, guards: []const FailedGuard) !void {
+pub fn writeFailedGuardsJson(w: *std.Io.Writer, p: *const E.Program, guards: []const FailedGuard) !void {
     try w.writeAll(",\"failedGuards\":[");
     for (guards, 0..) |g, gi| {
         if (gi > 0) try w.writeByte(',');

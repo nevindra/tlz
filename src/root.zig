@@ -35,6 +35,8 @@ pub const tlz_type = @import("tlz_type.zig");
 pub const tlz_lower = @import("tlz_lower.zig");
 pub const lock = @import("lock.zig");
 pub const audit = @import("audit.zig");
+pub const mbt = @import("mbt.zig");
+pub const shrink = @import("shrink.zig");
 
 pub const version = rt.version;
 pub const schema = rt.schema;
@@ -660,4 +662,51 @@ test "tlz v0.1 parse, typecheck, lower, and canonical lock hashing" {
     ;
     const fbad = try tlz_parse.parse(a, bad_nat, &pd);
     try std.testing.expectError(error.TypeFailed, tlz_type.check(a, &fbad, "Bad.tlz", null, null, &td));
+}
+
+test "shrink unit tests" {
+    _ = shrink;
+}
+
+test "extractActions and guided sim" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const tla =
+        \\---- MODULE GuidedDeep ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Step(d) == x' = IF x = d THEN x + 1 ELSE 0
+        \\Next == \E d \in 0..6 : Step(d)
+        \\Inv == x < 6
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    var sp = try Spec.loadSource(std.testing.allocator, io, tla, cfg_src, .{ .no_deadlock = true });
+    defer sp.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const actions = try eval.extractActions(sp.program(), arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), actions.len);
+    try std.testing.expectEqualStrings("Step", actions[0].name);
+    try std.testing.expect(actions[0].direct_ok);
+    try std.testing.expectEqual(@as(usize, 1), actions[0].param_domains.len);
+
+    // Coverage-guided sim should walk straight into the deep sequential invariant violation (x = 6).
+    const res = try sim.run(sp.program(), .{
+        .num = 200,
+        .depth = 20,
+        .seed = 1,
+        .check_deadlock = false,
+        .io = io,
+        .workers = 1,
+        .guided = true,
+    }, arena.allocator());
+    try std.testing.expectEqual(sim.Outcome.invariant, res.outcome);
+    try std.testing.expectEqualStrings("Inv", res.name);
+    try std.testing.expect(res.guided);
+    try std.testing.expect(res.coverage_buckets > 0);
 }

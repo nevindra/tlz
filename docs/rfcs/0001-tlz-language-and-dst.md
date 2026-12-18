@@ -1,7 +1,7 @@
 # RFC-0001: Lean `.tlz` Surface Language, Single-Binary Law Auditing & Active MBT
 
 - **Status:** Ready for Implementation (v4 — finalized after 3 adversarial passes)
-- **Target:** `v0.7.0` (Lean `.tlz` v0.1 + `tlz guide` + `lock`/`audit`) & `v0.8.0` (Active MBT + Shrinker + Compiled Guided Sim)
+- **Target:** `v0.7.0` (Lean `.tlz` v0.1 + `tlz guide` + `lock`/`audit` + Active MBT + Shrinker + Compiled Guided Sim)
 - **Related Issues:** #61 (`.tlz` surface syntax), #56 (guided simulation)
 
 ---
@@ -27,7 +27,7 @@ Borrowing what works best from `bendlang/bend` (`bend guide`, pure human-reviewe
 3. Human reviews summary & audits laws:     `tlz explain LAWS.tlz` / `tlz audit --mutate model.tlz`
 4. Human locks full contract (CI-enforced): `tlz lock LAWS.tlz`  ──▶ writes .tlz.lock
 5. Single default check loop (Gate 1):      `tlz check --require-lock model.tlz`
-6. Live code verification (Gate 2, v0.8):   `tlz mbt --cmd "./harness" --shrink model.tlz`
+6. Live code verification (Gate 2):         `tlz mbt --cmd "./harness" --shrink model.tlz`
 ```
 
 `.tla` + `.cfg` remains **100% first-class and unaffected**. `.tlz` v0.1 is a lean, strictly bounded surface language that lowers cleanly into `tlz`'s existing `ast.zig` / `compile.zig` core and exports **100% TLC-compatible `.tla` + `.cfg`** via `--emit-tla`.
@@ -58,7 +58,7 @@ Borrowing what works best from `bendlang/bend` (`bend guide`, pure human-reviewe
                   │                                │
                   ▼                                ▼
   ┌───────────────────────────────┐  ┌────────────────────────────────┐
-  │ GATE 1: CHECK & AUDIT (v0.7)  │  │ GATE 2: ACTIVE MBT (v0.8)      │
+  │ GATE 1: CHECK & AUDIT (v0.7)  │  │ GATE 2: ACTIVE MBT (v0.7)      │
   ├───────────────────────────────┤  ├────────────────────────────────┤
   │ • tlz check (lint + lock +    │  │ • conform.zig: direct action + │
   │   witness + 200M st/s verify) │  │   args binding (no full Next!) │
@@ -81,8 +81,8 @@ Borrowing what works best from `bendlang/bend` (`bend guide`, pure human-reviewe
 | `src/tlz_lower.zig` | `v0.7.0` | Lossless lowering to standard `ast.Module` + `cfg.Config` (100% TLC-compatible `--emit-tla`) and bidirectional **`SurfaceMap`** (surface var/variant ↔ lowered AST encoding for `trace`, `-trace-diff`, `eval`, `conform`, and `mbt`). |
 | `src/lock.zig` | `v0.7.0` | Canonical AST SHA-256 hashing of the full verification contract (`LAWS` + `const` + `type` + `min_check`) and `--require-lock` enforcement. |
 | `src/audit.zig` | `v0.7.0` | Dead-action coverage, witness reachability, **single-binary parameterized mutation testing**, and deterministic `tlz explain`. |
-| `src/mbt.zig` | `v0.8.0` | Active MBT driver (NDJSON stdio / HTTP), model-guided action & fault scheduler, live dual-check via direct-bound `conform.zig`. |
-| `src/shrink.zig` | `v0.8.0` | Causal-aware `ddmin` counterexample minimizer with non-determinism flake detection. |
+| `src/mbt.zig` | `v0.7.0` | Active MBT driver (NDJSON stdio / HTTP), model-guided action & fault scheduler, live dual-check via direct-bound `conform.zig`. |
+| `src/shrink.zig` | `v0.7.0` | Causal-aware `ddmin` counterexample minimizer with non-determinism flake detection. |
 
 ---
 
@@ -372,7 +372,7 @@ Generates a zero-hallucination review summary straight from the AST:
 
 ---
 
-## 6. Gate 2 (`v0.8.0`): Active MBT (`tlz mbt`), Shrinker & Compiled Guided Sim
+## 6. Gate 2 (`v0.7.0`): Active MBT (`tlz mbt`), Shrinker & Compiled Guided Sim
 
 ### 6.1 Prerequisite Fix: Direct Action+Args Binding in `src/conform.zig`
 Currently, `src/conform.zig` enumerates **all successors of `Next`** in the interpreter on every step before filtering by action name. On realistic `check mbt:` bounds (`amt in 1..15000`), full `Next` enumeration grinds to a halt.
@@ -420,8 +420,8 @@ tlz audit [--mutate] [--mutant-maxstates N] Spec.tlz    # dead-action, witness, 
 tlz explain Spec.tlz                                    # deterministic summary + Mermaid + witness traces
 tlz --emit-tla -out dist/ Spec.tlz                      # export 100% TLC-compatible .tla + .cfg
 tlz fmt Spec.tlz                                        # canonical 2-space formatter
-tlz mbt --cmd "./harness" [--runs N] [--shrink] Spec.tlz# (v0.8) active MBT against real code
-tlz sim -guided -num 50000 Spec.tlz                     # (v0.8) compiled coverage-guided simulation
+tlz mbt --cmd "./harness" [--runs N] [--shrink] Spec.tlz# active MBT against real code
+tlz sim -guided -num 50000 Spec.tlz                     # compiled coverage-guided simulation
 ```
 
 ### Exit Codes (Schema 2 JSON)
@@ -439,7 +439,7 @@ tlz sim -guided -num 50000 Spec.tlz                     # (v0.8) compiled covera
 | `150`/`151` | `setup-error` | Parse, type, `--strict-pack`, or config error |
 
 ### MCP Tools (`src/mcp.zig`)
-- Added: `tlz_guide`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, and (in `v0.8.0`) `tlz_mbt`.
+- Added: `tlz_guide`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, and `tlz_mbt`.
 - Explicitly omitted: `tlz_lock` (human/CI-only).
 
 ---
@@ -447,18 +447,18 @@ tlz sim -guided -num 50000 Spec.tlz                     # (v0.8) compiled covera
 ## 8. Phased Delivery Plan
 
 ### Phase 1 (`v0.7.0`) — `tlz guide`, Lean `.tlz` v0.1, `--strict-pack`, `lock` & Single-Binary `audit`
-- [ ] `src/guide.zig`: `tlz guide` (`@embedFile` docs for `.tlz`, `.tla`, and JSON loop) + MCP `tlz_guide`.
-- [ ] `--strict-pack` diagnostics in `src/compile.zig`.
-- [ ] `src/tlz_parse.zig`: 2-space indentation lexer + LL(1) `.tlz` v0.1 parser with precise file/line/col errors.
-- [ ] `src/tlz_type.zig`: explicit finite-bound type checker, exact RW masks, and `TypeHints`.
-- [ ] `src/tlz_lower.zig`: tail-branch SSA lowering to `ast.Module` + `cfg.Config` (`Table` -> packed `[__present |-> FALSE] | [__present |-> TRUE, __val |-> v]` `DomFn`, key-indexed multiplicity-preserving `sum(...)`, bidirectional `SurfaceMap`, per-branch auto-`UNCHANGED`, existential & per-instance `fair`, `check` profiles) + 100% TLC-compatible `--emit-tla` + `tlz fmt`.
-- [ ] `src/lock.zig`: full-contract `.tlz.lock` + `--require-lock` (exit `14`).
-- [ ] `src/audit.zig`: dead-action coverage, witness reachability, **single-binary parameterized `--mutate`** with 4-way outcome classification, and deterministic `tlz explain`.
-- [ ] Integrate single-command `tlz check` loop (lint → lock → witness → verify) + end-to-end test suite (Escrow, Raft, Marketplace, SaaS Billing, RBAC, JobQueue) verifying `.tlz` == `--emit-tla` state counts identically.
+- [x] `src/guide.zig`: `tlz guide` (`@embedFile` docs for `.tlz`, `.tla`, and JSON loop) + MCP `tlz_guide`.
+- [x] `--strict-pack` diagnostics in `src/compile.zig`.
+- [x] `src/tlz_parse.zig`: 2-space indentation lexer + LL(1) `.tlz` v0.1 parser with precise file/line/col errors.
+- [x] `src/tlz_type.zig`: explicit finite-bound type checker, exact RW masks, and `TypeHints`.
+- [x] `src/tlz_lower.zig`: tail-branch SSA lowering to `ast.Module` + `cfg.Config` (`Table` -> packed `[__present |-> FALSE] | [__present |-> TRUE, __val |-> v]` `DomFn`, key-indexed multiplicity-preserving `sum(...)`, bidirectional `SurfaceMap`, per-branch auto-`UNCHANGED`, existential & per-instance `fair`, `check` profiles) + 100% TLC-compatible `--emit-tla` + `tlz fmt`.
+- [x] `src/lock.zig`: full-contract `.tlz.lock` + `--require-lock` (exit `14`).
+- [x] `src/audit.zig`: dead-action coverage, witness reachability, **single-binary parameterized `--mutate`** with 4-way outcome classification, and deterministic `tlz explain`.
+- [x] Integrate single-command `tlz check` loop (lint → lock → witness → verify) + end-to-end test suite (Escrow, Raft, Marketplace, SaaS Billing, RBAC, JobQueue) verifying `.tlz` == `--emit-tla` state counts identically.
 
-### Phase 2 (`v0.8.0`) — Active MBT (`tlz mbt`), Causal Shrinker & Compiled Guided Sim
-- [ ] Direct parameterized action+args binding in `src/eval.zig` & `src/conform.zig` ($O(1)$ per step, eliminating full `Next` enumeration).
-- [ ] `src/mbt.zig`: NDJSON stdio & HTTP adapter protocol, model-guided action/fault scheduler, live dual-check (`law` + `conform`), seeded deterministic replay.
-- [ ] `src/shrink.zig`: causal-aware `ddmin` shrinker with non-determinism flake detection.
-- [ ] Compiled `-guided` simulation inside `src/rt.zig`.
-- [ ] End-to-end real-service demos (Go + TypeScript harnesses catching planted race/webhook bugs via `tlz mbt`).
+### Phase 2 (`v0.7.0`) — Active MBT (`tlz mbt`), Causal Shrinker & Compiled Guided Sim
+- [x] Direct parameterized action+args binding in `src/eval.zig` & `src/conform.zig` ($O(1)$ per step, eliminating full `Next` enumeration) + `SurfaceMap` `Table[K, V]` & `always_step` support.
+- [x] `src/mbt.zig`: NDJSON stdio & HTTP adapter protocol, model-guided action/fault scheduler, live dual-check (`law` + `conform`), seeded deterministic replay.
+- [x] `src/shrink.zig`: causal-aware `ddmin` shrinker with non-determinism flake detection.
+- [x] Compiled `-guided` simulation inside `src/rt.zig` (and interpreter parity in `src/sim.zig`).
+- [x] End-to-end real-service demos & comprehensive Phase 2 test suite (`tests/mbt/`).

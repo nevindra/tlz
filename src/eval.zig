@@ -1139,7 +1139,7 @@ pub const Ctx = struct {
         return v.boolean;
     }
 
-    fn evalInt(c: *Ctx, n: *Node, env: Env) Error!i64 {
+    pub fn evalInt(c: *Ctx, n: *Node, env: Env) Error!i64 {
         const v = try c.eval(n, env);
         if (v != .int) return c.fail(n, "expected an integer", .{});
         return v.int;
@@ -2365,7 +2365,7 @@ pub const Ctx = struct {
     }
 
     /// v' = v (every variable of v assigned).
-    fn subUnchanged(c: *Ctx, sub: *Node, env: Env) Error!bool {
+    pub fn subUnchanged(c: *Ctx, sub: *Node, env: Env) Error!bool {
         const before = try c.eval(sub, env);
         const saved = c.primed;
         c.primed = true;
@@ -2600,6 +2600,26 @@ pub const Ctx = struct {
 
     pub fn act(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, sink: Sink) anyerror!void {
         return c.actWithDefer(n, env, rest, std.math.maxInt(usize), sink);
+    }
+
+    /// Directly invokes a named top-level action operator `d` with pre-bound `args`,
+    /// avoiding full `Next` enumeration ($O(1)$ per step for `conform` and `mbt`).
+    pub fn actDirect(c: *Ctx, d: *ast.Def, args: []const Value, sink: Sink) anyerror!void {
+        if (args.len != d.params.len) return c.fail(d.body, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
+        var e: Env = null;
+        for (args) |v| e = try c.push(e, .{ .val = v });
+        const saved_label = c.cov_label;
+        const saved_args = c.cov_args;
+        const saved_fixed = c.cov_fixed;
+        c.cov_label = defLabel(d);
+        c.cov_args = args;
+        c.cov_fixed = true;
+        defer {
+            c.cov_label = saved_label;
+            c.cov_args = saved_args;
+            c.cov_fixed = saved_fixed;
+        }
+        return c.actWithDefer(d.body, e, null, std.math.maxInt(usize), sink);
     }
 
     fn actWithDefer(c: *Ctx, n: *Node, env: Env, rest: ?*const Cont, deferred_at: usize, sink: Sink) anyerror!void {
@@ -2955,6 +2975,182 @@ fn collectActions(n: *const Node, label: u32, branch: bool, root: ?*ast.Def, out
         else => unreachable,
     };
     try addLabel(out, a, if (label != 0) label else if (branch) lineLabel(n.line) else 0);
+}
+
+/// Static metadata for a top-level action disjunct extracted from `Next`.
+/// Enables $O(1)$ direct parameterized invocation in `conform` and `mbt`
+/// without enumerating the full successor space of `Next`.
+pub const ActionInfo = struct {
+    name: []const u8,
+    def: *ast.Def,
+    /// Domain AST node for each parameter of `def` (null if not statically extractable).
+    param_domains: []const ?*ast.Node,
+    /// True when the action appears once as a clean top-level disjunct with
+    /// statically extractable, local-independent parameter domains.
+    direct_ok: bool,
+    /// True when declared via `.tlz` `fault` (set by caller from `CheckedSpec`).
+    is_fault: bool = false,
+};
+
+fn nodeHasLocal(n: *const Node) bool {
+    return switch (n.data) {
+        .ident => |x| x.ref == .local,
+        .app => |x| blk: {
+            if (x.ref == .local) break :blk true;
+            for (x.args) |a| if (nodeHasLocal(a)) break :blk true;
+            break :blk false;
+        },
+        .prime => |x| nodeHasLocal(x),
+        .unop => |x| nodeHasLocal(x.e),
+        .binop => |x| nodeHasLocal(x.l) or nodeHasLocal(x.r),
+        .conj, .disj, .set_enum, .tuple, .product => |xs| blk: {
+            for (xs) |x| if (nodeHasLocal(x)) break :blk true;
+            break :blk false;
+        },
+        .if_ => |x| nodeHasLocal(x.c) or nodeHasLocal(x.t) or nodeHasLocal(x.e),
+        .case_ => |x| blk: {
+            for (x.arms) |arm| if (nodeHasLocal(arm.cond) or nodeHasLocal(arm.val)) break :blk true;
+            break :blk if (x.other) |o| nodeHasLocal(o) else false;
+        },
+        .record => |fs| blk: {
+            for (fs) |f| if (nodeHasLocal(f.e)) break :blk true;
+            break :blk false;
+        },
+        .record_set => |fs| blk: {
+            for (fs) |f| if (nodeHasLocal(f.e)) break :blk true;
+            break :blk false;
+        },
+        .dot => |x| nodeHasLocal(x.e),
+        .apply => |x| blk: {
+            if (nodeHasLocal(x.f)) break :blk true;
+            for (x.args) |a| if (nodeHasLocal(a)) break :blk true;
+            break :blk false;
+        },
+        .func_set => |x| nodeHasLocal(x.dom) or nodeHasLocal(x.rng),
+        .set_filter => |x| nodeHasLocal(x.set),
+        .set_map => |x| blk: {
+            for (x.binds) |b| if (nodeHasLocal(b.set)) break :blk true;
+            break :blk false;
+        },
+        .func => |x| blk: {
+            for (x.binds) |b| if (nodeHasLocal(b.set)) break :blk true;
+            break :blk false;
+        },
+        .exists, .forall => |x| blk: {
+            for (x.binds) |b| if (nodeHasLocal(b.set)) break :blk true;
+            break :blk nodeHasLocal(x.body);
+        },
+        .choose => |x| nodeHasLocal(x.set),
+        .except => |x| nodeHasLocal(x.f),
+        .let => |x| nodeHasLocal(x.body),
+        .action_sq => |x| nodeHasLocal(x.a) or nodeHasLocal(x.sub),
+        .action_angle => |x| nodeHasLocal(x.a) or nodeHasLocal(x.sub),
+        .fairness => |x| nodeHasLocal(x.a) or nodeHasLocal(x.sub),
+        .lambda, .num, .str, .boolean, .boolean_set, .at => false,
+    };
+}
+
+/// Extracts top-level action operators and their `\E` parameter domains from `p.next`.
+pub fn extractActions(p: *const Program, a: std.mem.Allocator) ![]ActionInfo {
+    var out: std.ArrayList(ActionInfo) = .empty;
+    var binds: std.ArrayList(*ast.Node) = .empty;
+    defer binds.deinit(a);
+    try extractActionsRec(p.next, coverageRoot(p), &binds, &out, a, 0);
+    return out.items;
+}
+
+fn extractActionsRec(
+    n: *const Node,
+    root: ?*ast.Def,
+    binds: *std.ArrayList(*ast.Node),
+    out: *std.ArrayList(ActionInfo),
+    a: std.mem.Allocator,
+    depth: u32,
+) error{OutOfMemory}!void {
+    if (depth > 32) return;
+    switch (n.data) {
+        .disj => |xs| {
+            for (xs) |x| try extractActionsRec(x, root, binds, out, a, depth + 1);
+        },
+        .exists => |x| {
+            const mark = binds.items.len;
+            defer binds.items.len = mark;
+            for (x.binds) |b| {
+                for (b.names) |_| try binds.append(a, b.set);
+            }
+            try extractActionsRec(x.body, root, binds, out, a, depth + 1);
+        },
+        .ident => |x| {
+            if (x.ref != .op) return;
+            const d = x.ref.op;
+            if (d.fn_binds != null) return;
+            if (d == root) {
+                try extractActionsRec(d.body, root, binds, out, a, depth + 1);
+                return;
+            }
+            if (d.params.len != 0) return;
+            // If there are unused outer existential binders, don't assume direct_ok.
+            const ok = binds.items.len == 0;
+            try recordActionInfo(out, a, d, &.{}, ok);
+        },
+        .app => |x| {
+            if (x.ref != .op) return;
+            const d = x.ref.op;
+            if (d.fn_binds != null) return;
+            if (d == root) {
+                try extractActionsRec(d.body, root, binds, out, a, depth + 1);
+                return;
+            }
+            if (x.args.len != d.params.len) return;
+            const doms = try a.alloc(?*ast.Node, d.params.len);
+            @memset(doms, null);
+            var ok = binds.items.len == d.params.len;
+            var seen_mask: u64 = 0;
+            for (x.args, 0..) |arg, i| {
+                if (arg.data == .ident and arg.data.ident.ref == .local) {
+                    const loc = arg.data.ident.ref.local;
+                    if (loc < binds.items.len) {
+                        const bi = binds.items.len - 1 - loc;
+                        const dom = binds.items[bi];
+                        if (nodeHasLocal(dom)) {
+                            ok = false;
+                        } else {
+                            doms[i] = dom;
+                        }
+                        if (bi < 64) {
+                            const bit = @as(u64, 1) << @intCast(bi);
+                            if ((seen_mask & bit) != 0) ok = false;
+                            seen_mask |= bit;
+                        }
+                    } else ok = false;
+                } else ok = false;
+            }
+            try recordActionInfo(out, a, d, doms, ok);
+        },
+        else => {},
+    }
+}
+
+fn recordActionInfo(
+    out: *std.ArrayList(ActionInfo),
+    a: std.mem.Allocator,
+    d: *ast.Def,
+    doms: []const ?*ast.Node,
+    ok: bool,
+) !void {
+    for (out.items) |*existing| {
+        if (existing.def == d or std.mem.eql(u8, existing.name, d.name)) {
+            // Multiple disjuncts invoke the same action -> fall back to Next enumeration.
+            existing.direct_ok = false;
+            return;
+        }
+    }
+    try out.append(a, .{
+        .name = d.name,
+        .def = d,
+        .param_domains = doms,
+        .direct_ok = ok,
+    });
 }
 
 /// The variables UNCHANGED e covers: e is a variable, a tuple of them, or a

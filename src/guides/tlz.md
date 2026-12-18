@@ -6,7 +6,7 @@ tlz lint model.tlz                         # static parse, finite-bound, resolut
 tlz explain LAWS.tlz                       # deterministic summary + Mermaid graph + witness traces
 tlz audit --mutate model.tlz               # dead-action, witness reachability, & single-binary mutation score
 tlz lock LAWS.tlz                          # human-only: write .tlz.lock (canonical AST SHA-256)
-tlz check --require-lock model.tlz         # lint + lock check + witness check + 200M st/s BFS
+tlz check --verdict model.tlz              # strict CI gate: lock + strict-pack + witnesses + dead-actions + cross-check
 tlz --emit-tla -out dist/ model.tlz        # export 100% TLC-compatible .tla + .cfg
 tlz fmt model.tlz                          # canonical 2-space formatting
 ```
@@ -77,5 +77,7 @@ spec Counter:
 ## Split Contract Pattern (`LAWS.tlz` + `model.tlz`)
 - `laws MyLaws:` declares `const`, `symmetric`, `type`, `observable:`, `law`, `witness`, and `min_check:`.
 - `spec MyModel follows MyLaws:` declares `internal:`, `state:`, `fair`, `on`, `fault`, `step`, and `check`.
-- `tlz lock LAWS.tlz` writes `.tlz.lock`; CI runs `tlz check --require-lock model.tlz` (exit 14 on tamper).
+- `tlz lock LAWS.tlz` writes `.tlz.lock`; any sibling `spec` next to `LAWS.tlz` MUST declare `follows <LawsName>`, and `constraint:` in `model.tlz` is rejected whenever `.tlz.lock` is present (exit `14`).
+- Run `tlz check --verdict model.tlz` for the full CI verdict (`ALL LAWS CHECK` / `SOME LAWS FAIL`).
+- Run `tlz guide --patterns` for copy-ready Escrow, RBAC, Outbox, Saga, and split-action MBT blueprints.
 - Use `-json` on any command for schema-2 JSON on the last line of stdout.

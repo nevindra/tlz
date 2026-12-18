@@ -12,6 +12,7 @@
 const std = @import("std");
 const V = @import("value.zig");
 const E = @import("eval.zig");
+const L = @import("liveness.zig");
 const ast = @import("ast.zig");
 const rt = @import("rt.zig");
 const Value = V.Value;
@@ -25,6 +26,7 @@ pub const Options = struct {
     limit: usize = 100000,
     noconstraints: bool = false,
     json: bool = false,
+    live: ?*const L.Live = null,
 };
 
 const NONE: u32 = std.math.maxInt(u32);
@@ -76,11 +78,34 @@ const Eng = struct {
     nodes: std.ArrayList(Node) = .empty,
     names: []const []const u8,
     root: ?*ast.Def,
+    action_infos: []const E.ActionInfo = &.{},
+    model_ids: std.StringHashMapUnmanaged(u32) = .empty,
     err_msg: []const u8 = "",
     err_line: u32 = 0,
     buf: std.ArrayList(u8) = .empty,
     trail: []u32,
     same: []bool,
+
+    fn isTableVar(e: *const Eng, idx: usize) bool {
+        return idx < e.p.table_vars.len and e.p.table_vars[idx];
+    }
+
+    fn varMatches(e: *const Eng, idx: usize, v: Value, j: J) bool {
+        if (e.isTableVar(idx)) return jmTable(e.names, v, j);
+        return jm(e.names, v, j);
+    }
+
+    fn writeVarJson(e: *const Eng, w: *std.Io.Writer, idx: usize, v: Value) !void {
+        if (e.isTableVar(idx)) return writeTableJson(e.names, w, v);
+        return writeValueJson(e.names, w, v);
+    }
+
+    fn findActionInfo(e: *const Eng, name: []const u8) ?E.ActionInfo {
+        for (e.action_infos) |ai| {
+            if (std.mem.eql(u8, ai.name, name)) return ai;
+        }
+        return null;
+    }
 
     fn fpOf(vals: []const Value) u64 {
         var fp: u64 = fp_seed;
@@ -106,7 +131,7 @@ const Eng = struct {
     }
 
     fn stateMatches(e: *const Eng, vals: []const Value, obs: *const Obs) bool {
-        for (obs.state) |sv| if (!jm(e.names, vals[sv.idx], sv.val)) return false;
+        for (obs.state) |sv| if (!e.varMatches(sv.idx, vals[sv.idx], sv.val)) return false;
         return true;
     }
 
@@ -264,6 +289,129 @@ fn runAct(e: *Eng, node: ?u32, sink: *Sink) !void {
     }
 }
 
+/// Attempts $O(1)$ direct invocation of a named action with fully specified params.
+/// Returns `true` if handled directly (even if 0 successors matched), or `false`
+/// to fall back to full `Next` enumeration.
+fn tryRunActDirect(e: *Eng, node: u32, obs: *const Obs, sink: *Sink) !bool {
+    const aname = obs.action orelse return false;
+    const ai = e.findActionInfo(aname) orelse return false;
+    if (!ai.direct_ok) return false;
+    const nparams = ai.def.params.len;
+    if (nparams > 0 and obs.params == null) return false;
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const sa = arena.allocator();
+
+    // Extract JSON parameter slice in parameter order.
+    const jargs = try sa.alloc(J, nparams);
+    if (nparams > 0) {
+        const pj = obs.params.?;
+        switch (pj) {
+            .array => |arr| {
+                if (arr.items.len != nparams) return true; // arity mismatch -> 0 successors
+                @memcpy(jargs, arr.items);
+            },
+            .object => |obj| {
+                if (obj.count() < nparams) return false; // partial params -> fall back to Next
+                for (ai.def.params, 0..) |pn, i| {
+                    jargs[i] = obj.get(pn) orelse return false;
+                }
+            },
+            else => return true,
+        }
+    } else if (obs.params) |pj| {
+        switch (pj) {
+            .array => |arr| if (arr.items.len != 0) return true,
+            .object => |obj| if (obj.count() != 0) return true,
+            else => return true,
+        }
+    }
+
+    const next = try sa.alloc(?Value, e.nvars);
+    @memset(next, null);
+    var c = E.Ctx{
+        .p = e.p,
+        .a = sa,
+        .cur = e.nodes.items[node].vals,
+        .next = next,
+        .init_mode = false,
+        .trail = e.trail,
+        .same = e.same,
+        .level = 2,
+        .cov_on = true,
+        .cov_root = e.root,
+    };
+
+    const args = try sa.alloc(Value, nparams);
+    for (jargs, 0..) |jv, i| {
+        const dom = ai.param_domains[i] orelse return false;
+        // Resolve JSON param to Value and validate domain membership in O(1) via `c.isIn`.
+        const v_opt = bindParamFromJson(e.p, &e.model_ids, &c, jv, dom) catch |er| {
+            if (er == error.EvalFailed) {
+                e.err_msg = e.a.dupe(u8, c.err_msg) catch "";
+                e.err_line = c.err_line;
+            }
+            return er;
+        };
+        args[i] = v_opt orelse return true; // outside parameter domain -> 0 successors in O(1)
+    }
+
+    c.actDirect(ai.def, args, .{ .ctx = sink, .emit = Sink.emit }) catch |er| {
+        if (er == error.EvalFailed) {
+            e.err_msg = e.a.dupe(u8, c.err_msg) catch "";
+            e.err_line = c.err_line;
+        }
+        return er;
+    };
+    return true;
+}
+
+/// Converts a JSON argument `j` into a `Value` that belongs to `dom` (tested in $O(1)$
+/// via `c.isIn`), disambiguating `.model` vs `.str` and `.set` vs `.seq` automatically.
+pub fn bindParamFromJson(
+    p: *const E.Program,
+    model_ids: *const std.StringHashMapUnmanaged(u32),
+    c: *E.Ctx,
+    j: J,
+    dom: *ast.Node,
+) E.Error!?Value {
+    if (j == .string) {
+        const s = j.string;
+        if (model_ids.get(s)) |mid| {
+            const mv = Value{ .model = mid };
+            if (try c.isIn(mv, dom, null)) return mv;
+        }
+        if (p.intern.map.get(s)) |sid| {
+            const sv = Value{ .str = sid };
+            if (try c.isIn(sv, dom, null)) return sv;
+        }
+        return null;
+    }
+    if (j == .array) {
+        if (try jsonToValue(p, model_ids, c.a, j, null, false)) |seqv| {
+            if (try c.isIn(seqv, dom, null)) return seqv;
+        }
+        // Try as set if sequence membership failed.
+        const items = try c.a.alloc(Value, j.array.items.len);
+        var ok_all = true;
+        for (j.array.items, items) |el, *dst| {
+            dst.* = (try jsonToValue(p, model_ids, c.a, el, null, false)) orelse {
+                ok_all = false;
+                break;
+            };
+        }
+        if (ok_all) {
+            const setv = Value{ .set = V.normalize(items) };
+            if (try c.isIn(setv, dom, null)) return setv;
+        }
+        return null;
+    }
+    const v = (try jsonToValue(p, model_ids, c.a, j, null, false)) orelse return null;
+    if (try c.isIn(v, dom, null)) return v;
+    return null;
+}
+
 const Layer = struct {
     list: std.ArrayList(u32) = .empty,
     seen: Seen = .empty,
@@ -302,7 +450,9 @@ fn advance(e: *Eng, from: []const u32, obs: *const Obs, hidden: u32, as_state: b
         } else {
             for (layer.items) |n| {
                 var sink = Sink{ .e = e, .parent = n, .mode = .filter, .obs = obs, .init_mode = false, .line = obs.line, .seen = &out.seen, .list = &out.list, .limit = e.o.limit };
-                try runAct(e, n, &sink);
+                if (!try tryRunActDirect(e, n, obs, &sink)) {
+                    try runAct(e, n, &sink);
+                }
             }
             if (obs.action == null and e.o.stutter) {
                 for (layer.items) |n| if (e.stateMatches(e.nodes.items[n].vals, obs)) try addExisting(e, &out, n);
@@ -386,7 +536,7 @@ fn place(names: []const []const u8, xs: []const Value, ys: []const J, y: usize, 
 /// Does the spec value `v` match the observed JSON `j`? Arrays match sequences
 /// and sets, objects records and functions, strings strings and model values;
 /// an object with a "..." key matches a record or function having at least its keys.
-fn jm(names: []const []const u8, v: Value, j: J) bool {
+pub fn jm(names: []const []const u8, v: Value, j: J) bool {
     switch (j) {
         .null => return false,
         .bool => |b| return v == .boolean and v.boolean == b,
@@ -445,6 +595,310 @@ fn jm(names: []const []const u8, v: Value, j: J) bool {
                 return true;
             },
             else => return false,
+        },
+    }
+}
+
+fn extractTableSlot(names: []const []const u8, fv: Value) ?Value {
+    if (fv != .func) return null;
+    var present = false;
+    var payload: ?Value = null;
+    for (fv.func.keys, fv.func.vals) |sk, sv| {
+        if (sk == .str and sk.str < names.len) {
+            if (std.mem.eql(u8, names[sk.str], "__present") and sv == .boolean) present = sv.boolean;
+            if (std.mem.eql(u8, names[sk.str], "__val")) payload = sv;
+        }
+    }
+    if (!present) return null;
+    return payload orelse fv;
+}
+
+/// SurfaceMap matcher for `.tlz` `Table[K, V]` lowered variables (`[__present, __val]` slots).
+pub fn jmTable(names: []const []const u8, v: Value, j: J) bool {
+    if (j != .object) return false;
+    const obj = j.object;
+    const wild = obj.contains("...");
+    const n = obj.count() - @as(usize, if (wild) 1 else 0);
+    switch (v) {
+        .seq => |xs| {
+            var present_cnt: usize = 0;
+            for (xs) |fv| if (extractTableSlot(names, fv) != null) {
+                present_cnt += 1;
+            };
+            if (!wild and n != present_cnt) return false;
+            if (n > present_cnt) return false;
+            var it = obj.iterator();
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "...")) continue;
+                const i = std.fmt.parseInt(usize, kv.key_ptr.*, 10) catch return false;
+                if (i < 1 or i > xs.len or !keyMatches(names, .{ .int = @intCast(i) }, kv.key_ptr.*)) return false;
+                const payload = extractTableSlot(names, xs[i - 1]) orelse return false;
+                if (!jm(names, payload, kv.value_ptr.*)) return false;
+            }
+            return true;
+        },
+        .func => |f| {
+            var present_cnt: usize = 0;
+            for (f.vals) |fv| if (extractTableSlot(names, fv) != null) {
+                present_cnt += 1;
+            };
+            if (!wild and n != present_cnt) return false;
+            if (n > present_cnt) return false;
+            var it = obj.iterator();
+            while (it.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "...")) continue;
+                const i = for (f.keys, 0..) |k, idx| {
+                    if (keyMatches(names, k, kv.key_ptr.*)) break idx;
+                } else return false;
+                const payload = extractTableSlot(names, f.vals[i]) orelse return false;
+                if (!jm(names, payload, kv.value_ptr.*)) return false;
+            }
+            return true;
+        },
+        else => return jm(names, v, j),
+    }
+}
+
+/// SurfaceMap JSON writer for `.tlz` `Table[K, V]` lowered variables.
+pub fn writeTableJson(names: []const []const u8, w: *std.Io.Writer, v: Value) !void {
+    if (v != .func and v != .seq) return writeValueJson(names, w, v);
+    try w.writeByte('{');
+    var first = true;
+    if (v == .seq) {
+        for (v.seq, 1..) |fv, idx| {
+            const payload = extractTableSlot(names, fv) orelse continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.print("\"{d}\":", .{idx});
+            try writeValueJson(names, w, payload);
+        }
+        try w.writeByte('}');
+        return;
+    }
+    for (v.func.keys, v.func.vals) |fk, fv| {
+        const payload = extractTableSlot(names, fv) orelse continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeKey(names, w, fk);
+        try w.writeByte(':');
+        try writeValueJson(names, w, payload);
+    }
+    try w.writeByte('}');
+}
+
+/// Collects all interned `.model` value names reachable in `p.consts`.
+pub fn collectModelNames(p: *const E.Program, a: std.mem.Allocator) !std.StringHashMapUnmanaged(u32) {
+    var out: std.StringHashMapUnmanaged(u32) = .empty;
+    for (p.consts) |cv| try collectModelsRec(p.intern.names.items, cv, &out, a);
+    return out;
+}
+
+fn collectModelsRec(names: []const []const u8, v: Value, out: *std.StringHashMapUnmanaged(u32), a: std.mem.Allocator) !void {
+    switch (v) {
+        .model => |id| if (id < names.len) try out.put(a, names[id], id),
+        .set, .seq => |xs| for (xs) |x| try collectModelsRec(names, x, out, a),
+        .func => |f| {
+            for (f.keys) |k| try collectModelsRec(names, k, out, a);
+            for (f.vals) |x| try collectModelsRec(names, x, out, a);
+        },
+        else => {},
+    }
+}
+
+fn makeSortedFunc(a: std.mem.Allocator, ks: []Value, vs: []Value) !Value {
+    var i: usize = 1;
+    while (i < ks.len) : (i += 1) {
+        var j = i;
+        while (j > 0 and V.cmp(ks[j - 1], ks[j]) == .gt) : (j -= 1) {
+            std.mem.swap(Value, &ks[j - 1], &ks[j]);
+            std.mem.swap(Value, &vs[j - 1], &vs[j]);
+        }
+    }
+    const f = try a.create(V.Func);
+    f.* = .{ .keys = ks, .vals = vs };
+    V.shaped(f);
+    return .{ .func = f };
+}
+
+fn makeAbsentSlot(a: std.mem.Allocator, present_id: u32) !Value {
+    const ks = try a.alloc(Value, 1);
+    const vs = try a.alloc(Value, 1);
+    ks[0] = .{ .str = present_id };
+    vs[0] = .{ .boolean = false };
+    return makeSortedFunc(a, ks, vs);
+}
+
+fn makePresentSlot(a: std.mem.Allocator, present_id: u32, val_id: u32, payload: Value) !Value {
+    const ks = try a.alloc(Value, 2);
+    const vs = try a.alloc(Value, 2);
+    ks[0] = .{ .str = present_id };
+    vs[0] = .{ .boolean = true };
+    ks[1] = .{ .str = val_id };
+    vs[1] = payload;
+    return makeSortedFunc(a, ks, vs);
+}
+
+/// Converts a JSON value `j` into a `tlz` `Value`, using an optional `template`
+/// (typically the spec's initial/current value for that variable) to preserve
+/// `Table[K, V]` `[__present, __val]` packing, `Set` vs `Seq`, and `.model` vs `.str`.
+pub fn jsonToValue(
+    p: *const E.Program,
+    model_ids: *const std.StringHashMapUnmanaged(u32),
+    a: std.mem.Allocator,
+    j: J,
+    template: ?Value,
+    is_table: bool,
+) !?Value {
+    const names = p.intern.names.items;
+    switch (j) {
+        .null => return null,
+        .bool => |b| return .{ .boolean = b },
+        .integer => |x| return .{ .int = x },
+        .float => |f| {
+            const x: i64 = @intFromFloat(f);
+            if (@as(f64, @floatFromInt(x)) != f) return null;
+            return .{ .int = x };
+        },
+        .number_string => |s| {
+            const x = std.fmt.parseInt(i64, s, 10) catch return null;
+            return .{ .int = x };
+        },
+        .string => |s| {
+            if (template) |tv| switch (tv) {
+                .model => if (model_ids.get(s)) |mid| return .{ .model = mid },
+                .str => if (p.intern.map.get(s)) |sid| return .{ .str = sid },
+                else => {},
+            };
+            if (model_ids.get(s)) |mid| return .{ .model = mid };
+            if (p.intern.map.get(s)) |sid| return .{ .str = sid };
+            return null;
+        },
+        .array => |arr| {
+            const items = try a.alloc(Value, arr.items.len);
+            const elem_tmpl: ?Value = if (template) |tv| switch (tv) {
+                .set => |xs| if (xs.len > 0) xs[0] else null,
+                .seq => |xs| if (xs.len > 0) xs[0] else null,
+                else => null,
+            } else null;
+            for (arr.items, items) |el, *dst| {
+                dst.* = (try jsonToValue(p, model_ids, a, el, elem_tmpl, false)) orelse return null;
+            }
+            if (template) |tv| if (tv == .set) return .{ .set = V.normalize(items) };
+            return .{ .seq = items };
+        },
+        .object => |obj| {
+            if (is_table) {
+                const tv = template orelse return null;
+                const present_id = p.intern.map.get("__present") orelse return null;
+                const val_id = p.intern.map.get("__val") orelse return null;
+                const absent = try makeAbsentSlot(a, present_id);
+                // Find any present slot in template to guide nested value conversion.
+                var slot_tmpl: ?Value = null;
+                switch (tv) {
+                    .seq => |xs| {
+                        for (xs) |fv| if (extractTableSlot(names, fv)) |pl| {
+                            slot_tmpl = pl;
+                            break;
+                        };
+                        const out = try a.alloc(Value, xs.len);
+                        var matched_keys: usize = 0;
+                        for (out, 1..) |*slot, idx| {
+                            var kbuf: [24]u8 = undefined;
+                            const ks = std.fmt.bufPrint(&kbuf, "{d}", .{idx}) catch unreachable;
+                            if (obj.get(ks)) |jv| {
+                                matched_keys += 1;
+                                const pv = (try jsonToValue(p, model_ids, a, jv, slot_tmpl, false)) orelse return null;
+                                slot.* = try makePresentSlot(a, present_id, val_id, pv);
+                            } else {
+                                slot.* = absent;
+                            }
+                        }
+                        if (matched_keys != obj.count()) return null;
+                        return .{ .seq = out };
+                    },
+                    .func => |f| {
+                        for (f.vals) |fv| if (extractTableSlot(names, fv)) |pl| {
+                            slot_tmpl = pl;
+                            break;
+                        };
+                        const vs = try a.alloc(Value, f.keys.len);
+                        var matched_keys: usize = 0;
+                        for (f.keys, vs) |fk, *slot| {
+                            var hit: ?J = null;
+                            var it = obj.iterator();
+                            while (it.next()) |kv| {
+                                if (keyMatches(names, fk, kv.key_ptr.*)) {
+                                    hit = kv.value_ptr.*;
+                                    break;
+                                }
+                            }
+                            if (hit) |jv| {
+                                matched_keys += 1;
+                                const pv = (try jsonToValue(p, model_ids, a, jv, slot_tmpl, false)) orelse return null;
+                                slot.* = try makePresentSlot(a, present_id, val_id, pv);
+                            } else {
+                                slot.* = absent;
+                            }
+                        }
+                        if (matched_keys != obj.count()) return null;
+                        const nf = try a.create(V.Func);
+                        nf.* = .{ .keys = if (f.shape != 0) f.keys else try a.dupe(Value, f.keys), .vals = vs, .shape = f.shape };
+                        return .{ .func = nf };
+                    },
+                    else => return null,
+                }
+            }
+            if (template) |tv| switch (tv) {
+                .func => |f| {
+                    if (obj.count() != f.keys.len) return null;
+                    const vs = try a.alloc(Value, f.keys.len);
+                    for (f.keys, f.vals, vs) |fk, fv, *dst| {
+                        var hit: ?J = null;
+                        var it = obj.iterator();
+                        while (it.next()) |kv| {
+                            if (keyMatches(names, fk, kv.key_ptr.*)) {
+                                hit = kv.value_ptr.*;
+                                break;
+                            }
+                        }
+                        const jv = hit orelse return null;
+                        dst.* = (try jsonToValue(p, model_ids, a, jv, fv, false)) orelse return null;
+                    }
+                    const nf = try a.create(V.Func);
+                    nf.* = .{ .keys = if (f.shape != 0) f.keys else try a.dupe(Value, f.keys), .vals = vs, .shape = f.shape };
+                    return .{ .func = nf };
+                },
+                .seq => |xs| {
+                    if (obj.count() != xs.len) return null;
+                    const out = try a.alloc(Value, xs.len);
+                    for (out, 1..) |*dst, idx| {
+                        var kbuf: [24]u8 = undefined;
+                        const ks = std.fmt.bufPrint(&kbuf, "{d}", .{idx}) catch unreachable;
+                        const jv = obj.get(ks) orelse return null;
+                        dst.* = (try jsonToValue(p, model_ids, a, jv, xs[idx - 1], false)) orelse return null;
+                    }
+                    return .{ .seq = out };
+                },
+                else => {},
+            };
+            // Generic object -> record (keys interned as `.str` or integer keys).
+            const n = obj.count();
+            if (n == 0) return .{ .seq = &.{} };
+            const ks = try a.alloc(Value, n);
+            const vs = try a.alloc(Value, n);
+            var idx: usize = 0;
+            var it = obj.iterator();
+            while (it.next()) |kv| : (idx += 1) {
+                if (p.intern.map.get(kv.key_ptr.*)) |sid| {
+                    ks[idx] = .{ .str = sid };
+                } else if (model_ids.get(kv.key_ptr.*)) |mid| {
+                    ks[idx] = .{ .model = mid };
+                } else if (std.fmt.parseInt(i64, kv.key_ptr.*, 10)) |ik| {
+                    ks[idx] = .{ .int = ik };
+                } else |_| return null;
+                vs[idx] = (try jsonToValue(p, model_ids, a, kv.value_ptr.*, null, false)) orelse return null;
+            }
+            return try makeSortedFunc(a, ks, vs);
         },
     }
 }
@@ -694,7 +1148,7 @@ fn writeBehavior(e: *Eng, w: *std.Io.Writer, node: u32, json: bool) !void {
                 if (i > 0) try w.writeByte(',');
                 try rt.jsonStr(w, vn);
                 try w.writeByte(':');
-                try writeValueJson(e.names, w, v);
+                try e.writeVarJson(w, i, v);
             }
             try w.writeAll("},\"stateText\":{");
             for (n.vals, e.p.m.variables, 0..) |v, vn, i| {
@@ -738,7 +1192,7 @@ fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Ob
             if (i > 0) try w.writeByte(',');
             try rt.jsonStr(w, e.p.m.variables[sv.idx]);
             try w.writeByte(':');
-            try writeValueJson(e.names, w, vals[sv.idx]);
+            try e.writeVarJson(w, sv.idx, vals[sv.idx]);
         }
         try w.writeByte('}');
         return;
@@ -746,7 +1200,7 @@ fn writeObserved(e: *Eng, w: *std.Io.Writer, vals: []const Value, obs: *const Ob
     for (obs.state, 0..) |sv, i| {
         if (i > 0) try w.writeAll(", ");
         try w.print("{s} = ", .{e.p.m.variables[sv.idx]});
-        try writeValueJson(e.names, w, vals[sv.idx]);
+        try e.writeVarJson(w, sv.idx, vals[sv.idx]);
     }
 }
 
@@ -767,7 +1221,7 @@ const Diff = struct { idx: u32, observed: J };
 
 fn diffsOf(e: *Eng, vals: []const Value, obs: *const Obs) []const Diff {
     var out: std.ArrayList(Diff) = .empty;
-    for (obs.state) |sv| if (!jm(e.names, vals[sv.idx], sv.val)) out.append(e.a, .{ .idx = sv.idx, .observed = sv.val }) catch {};
+    for (obs.state) |sv| if (!e.varMatches(sv.idx, vals[sv.idx], sv.val)) out.append(e.a, .{ .idx = sv.idx, .observed = sv.val }) catch {};
     return out.items;
 }
 
@@ -896,7 +1350,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
                 try ww.writeAll("{\"var\":");
                 try rt.jsonStr(ww, e.p.m.variables[d.idx]);
                 try ww.print(",\"observed\":{s},\"expected\":", .{stringify(a, d.observed)});
-                try writeValueJson(e.names, ww, sc.step.vals[d.idx]);
+                try e.writeVarJson(ww, d.idx, sc.step.vals[d.idx]);
                 try ww.writeByte('}');
             }
             try ww.writeAll("]}");
@@ -967,7 +1421,7 @@ fn reportMismatch(r: Report, k: usize, obs: *const Obs, from: []const u32, match
                 for (sc.diffs, 0..) |d, i| {
                     if (i > 0) try ww.writeAll("; ");
                     try ww.print("{s} is ", .{e.p.m.variables[d.idx]});
-                    try writeValueJson(e.names, ww, sc.step.vals[d.idx]);
+                    try e.writeVarJson(ww, d.idx, sc.step.vals[d.idx]);
                     try ww.print(" in the spec, {s} in the trace", .{stringify(a, d.observed)});
                 }
             } else if (!sc.action_ok) {
@@ -1083,6 +1537,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *const E.Program, o: Options) !u
         .nvars = nvars,
         .names = p.intern.names.items,
         .root = E.coverageRoot(p),
+        .action_infos = try E.extractActions(p, a),
+        .model_ids = try collectModelNames(p, a),
         .trail = try a.alloc(u32, nvars + 1),
         .same = try a.alloc(bool, nvars),
     };
@@ -1189,6 +1645,105 @@ fn stepObs(
         }
         if (bad > 0 and notes.items.len < 5) {
             try notes.append(a, try std.fmt.allocPrint(a, "Invariant {s} is violated in {d} of the {d} spec states consistent with the trace at line {d}. The trace does not say which state the system was in; model-check the spec.", .{ bad_name, bad, frontier.items.len, ob.line }));
+        }
+    }
+    // action properties ([][A]_v / `.tlz` `always_step:` laws) on transitions
+    if (!as_state) if (e.o.live) |lv| if (lv.acts.len > 0) {
+        var bad: usize = 0;
+        var first_bad: u32 = NONE;
+        var bad_name: []const u8 = "";
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        for (frontier.items) |n| {
+            const parent = e.nodes.items[n].parent;
+            if (parent == NONE) continue;
+            _ = arena.reset(.retain_capacity);
+            const sa = arena.allocator();
+            const cur_vals = e.nodes.items[parent].vals;
+            const next_vals = e.nodes.items[n].vals;
+            if (try failingActionProp(e.p, lv, sa, cur_vals, next_vals, @intCast(k + 1), &e.err_msg, &e.err_line, a)) |pname| {
+                bad += 1;
+                if (first_bad == NONE) {
+                    first_bad = n;
+                    bad_name = pname;
+                }
+            }
+        }
+        if (bad == frontier.items.len and first_bad != NONE) {
+            const msg = try std.fmt.allocPrint(a, "Action property {s} is violated by the recorded transition at line {d}.", .{ bad_name, ob.line });
+            if (o.json) {
+                try r.head("action-property");
+                try w.writeAll(",\"name\":");
+                try rt.jsonStr(w, bad_name);
+                try w.writeAll(",\"message\":");
+                try rt.jsonStr(w, msg);
+                try w.print(",\"line\":{d}", .{ob.line});
+                try r.tail(k + 1, frontier.items.len);
+                try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k + 1, ob.line, frontier.items.len });
+                try writeBehavior(e, w, first_bad, true);
+                try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+            } else {
+                try w.print("Error: {s}\n\nThe behaviour up to this point is:\n", .{msg});
+                try writeBehavior(e, w, first_bad, false);
+            }
+            return 13;
+        }
+        if (bad > 0 and notes.items.len < 5) {
+            try notes.append(a, try std.fmt.allocPrint(a, "Action property {s} is violated in {d} of the {d} transitions consistent with the trace at line {d}.", .{ bad_name, bad, frontier.items.len, ob.line }));
+        }
+    };
+    return null;
+}
+
+/// Checks all `[][A]_v` / `.tlz` `always_step:` action properties on a single transition `(cur, next)`.
+/// Returns the first violated property's name, or `null` if all hold.
+pub fn failingActionProp(
+    p: *const E.Program,
+    lv: *const L.Live,
+    sa: std.mem.Allocator,
+    cur_vals: []const Value,
+    next_vals: []const Value,
+    level: u32,
+    err_msg_out: *[]const u8,
+    err_line_out: *u32,
+    err_alloc: std.mem.Allocator,
+) !?[]const u8 {
+    if (lv.acts.len == 0) return null;
+    const next_opt = try sa.alloc(?Value, next_vals.len);
+    for (next_vals, next_opt) |v, *dst| dst.* = v;
+    var ac = E.Ctx{ .p = p, .a = sa, .cur = cur_vals, .next = next_opt, .level = level };
+    for (lv.acts, 0..) |ap, k_idx| {
+        if (ap.all_vars) {
+            var same_state = true;
+            for (cur_vals, next_vals) |cv, nv| {
+                if (!V.eql(cv, nv)) {
+                    same_state = false;
+                    break;
+                }
+            }
+            if (same_state) continue;
+        } else {
+            const unchanged = ac.subUnchanged(ap.sub, ap.env) catch |er| {
+                if (er == error.EvalFailed) {
+                    err_msg_out.* = err_alloc.dupe(u8, ac.err_msg) catch "";
+                    err_line_out.* = ac.err_line;
+                }
+                return er;
+            };
+            if (unchanged) continue;
+        }
+        const ok = ac.evalBool(ap.a, ap.env) catch |er| {
+            if (er == error.EvalFailed) {
+                err_msg_out.* = err_alloc.dupe(u8, ac.err_msg) catch "";
+                err_line_out.* = ac.err_line;
+            }
+            return er;
+        };
+        if (!ok) {
+            const pname = for (lv.props) |pr| {
+                if (pr.kind == .action_box and pr.act == k_idx) break pr.name;
+            } else "action_property";
+            return pname;
         }
     }
     return null;

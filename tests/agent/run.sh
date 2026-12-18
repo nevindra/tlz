@@ -148,7 +148,7 @@ if printf '%s' "$out" | python3 -c '
 import json, sys
 ms = {m["id"]: m for m in map(json.loads, sys.stdin.read().splitlines())}
 assert ms[1]["result"]["serverInfo"]["name"] == "tlz"
-assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_guide", "tlz_audit", "tlz_explain", "tlz_lock_status", "tlz_eval", "tlz_simulate", "tlz_conform", "tlz_inspect", "tlz_lint"]
+assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_guide", "tlz_audit", "tlz_explain", "tlz_lock_status", "tlz_eval", "tlz_simulate", "tlz_mbt", "tlz_conform", "tlz_inspect", "tlz_lint"]
 assert ms[3]["result"]["structuredContent"]["status"] == "invariant" and not ms[3]["result"]["isError"]
 assert ms[4]["result"]["isError"]'; then ok "mcp"; else bad "mcp: $(printf '%s' "$out" | head -c 300)"; fi
 

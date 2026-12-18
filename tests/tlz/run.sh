@@ -350,4 +350,86 @@ set -e
 test "$rc" -eq 150
 python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="setup-error" and d["kind"]=="semantic", d' "$j_le"
 
+echo "[9/9] Testing Bend-inspired quick wins: sibling LAWS.tlz, default lock constraint reject, --verdict, and guide --patterns..."
+"$TLZ" guide --patterns | grep -q "Business Process & Distributed System Blueprints"
+"$TLZ" guide --patterns -json | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["status"]=="ok" and d["topic"]=="patterns"'
+
+# Sibling LAWS.tlz rule: a spec sitting next to LAWS.tlz without `follows` must fail with exit 14
+mkdir -p "$TMP/sib"
+cp "$ROOT/tests/tlz/market/LAWS.tlz" "$TMP/sib/LAWS.tlz"
+cat > "$TMP/sib/rogue.tlz" <<'EOF'
+spec Rogue:
+  state:
+    x : 0..2 = 0
+  on inc:
+    when x < 2
+    x += 1
+EOF
+set +e
+j_sib=$("$TLZ" check -json -deadlock "$TMP/sib/rogue.tlz" | tail -1)
+rc=$?
+set -e
+test "$rc" -eq 14
+python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="law-tampered" and d["tampered"]=="follows", d' "$j_sib"
+
+# Locked dir rejects unapproved constraint: even WITHOUT --require-lock
+mkdir -p "$TMP/mkt_verdict"
+cp "$ROOT/tests/tlz/market/LAWS.tlz" "$ROOT/tests/tlz/market/model.tlz" "$TMP/mkt_verdict/"
+"$TLZ" lock "$TMP/mkt_verdict/LAWS.tlz" >/dev/null
+cp "$TMP/mkt_verdict/model.tlz" "$TMP/mkt_verdict/model_c.tlz"
+printf '\n  constraint:\n    escrow == 0\n' >> "$TMP/mkt_verdict/model_c.tlz"
+set +e
+j_cdef=$("$TLZ" check -json -deadlock "$TMP/mkt_verdict/model_c.tlz" | tail -1)
+rc=$?
+set -e
+test "$rc" -eq 14
+python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="law-tampered" and d["tampered"]=="constraint", d' "$j_cdef"
+
+# tlz check --verdict on locked Marketplace -> ALL LAWS CHECK + compiled==interp cross-check
+j_v=$("$TLZ" check -json -deadlock --verdict "$TMP/mkt_verdict/model.tlz" | tail -1)
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "ok" and d["verdict"] == "ALL LAWS CHECK", d
+assert d["locked"] is True and d["strictPack"] is True and d["crossChecked"] is True, d
+assert d["distinct"] == 11393 and d["generated"] == 35681 and d["deadActions"] == [], d
+' "$j_v"
+"$TLZ" check -deadlock --verdict "$TMP/mkt_verdict/model.tlz" | grep -q "Verdict: ALL LAWS CHECK"
+
+# tlz check --verdict rejects dead action (exit 15 + SOME LAWS FAIL)
+mkdir -p "$TMP/dead_v"
+cat > "$TMP/dead_v/DeadSpec.tlz" <<'EOF'
+spec DeadSpec:
+  state:
+    x : 0..2 = 0
+  on inc:
+    when x < 2
+    x += 1
+  on never_fires:
+    when x == 99
+    x = 0
+  law in_range: x <= 2
+EOF
+"$TLZ" lock "$TMP/dead_v/DeadSpec.tlz" >/dev/null
+set +e
+j_dv=$("$TLZ" check -json -deadlock --verdict "$TMP/dead_v/DeadSpec.tlz" | tail -1)
+rc=$?
+set -e
+test "$rc" -eq 15
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "audit-failed" and d["verdict"] == "SOME LAWS FAIL", d
+assert d["deadActions"] == ["never_fires"], d
+' "$j_dv"
+
+# MCP tlz_check(verdict: true) and tlz_guide(topic: "patterns")
+MCP_V="$(printf '%s\n%s\n%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tlz_check\",\"arguments\":{\"spec\":\"$TMP/mkt_verdict/model.tlz\",\"noDeadlock\":true,\"verdict\":true}}}" \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tlz_guide","arguments":{"topic":"patterns"}}}' \
+  | "$TLZ" mcp)"
+echo "$MCP_V" | grep -q 'ALL LAWS CHECK'
+echo "$MCP_V" | grep -q 'Business Process'
+
 echo "ALL .tlz v0.7.0 END-TO-END TESTS PASSED!"

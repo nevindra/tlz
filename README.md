@@ -27,7 +27,7 @@ Finished in 0.21s   (peak RSS: 14.6 MB)
 - **Unmatched memory efficiency (lowest RAM on 13/13 benchmarks).** Auto-packed `State` structs (`u8`/`i8` bounded ints, 1-byte `EnumStr`, `u8`/`u16` `BitSet`, inline `DomFn`, fixed-mask records) + share-nothing 256-shard 10-way SIMD SwissTable `Visited` + lazy parent replay keep peak RAM **1.2×–54× lower** than `warpspec` and **4.6×–93× lower** than `everystate`.
 - **Compiler-grade optimizations & sound reductions.** Partitioned-owner lock-free parallel BFS, batched `@prefetch`, delta invariants (skip invariants unaffected by unchanged variables), branchless BitSet quantifiers/filters, SIMD `@Vector` function quantifiers, and unified `-reduce` (orbit symmetry, dead-variable canonicalization, and Sleep-Set/Ample-Set Partial Order Reduction).
 - **TLC-exact semantics & full liveness.** Matches TLC's generated/distinct/depth counts and exit codes. Compiles `[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` under `WF`/`SF` fairness, plus general temporal formulas (GPVW Büchi product) in the interpreter.
-- **Complete verification toolkit & `.tlz` surface language.** Optional typed, indentation-clean `.tlz` specs (with `LAWS.tlz` contract locking via `tlz lock` / `--require-lock`, single-binary parameterized mutation auditing via `tlz audit --mutate`, deterministic `tlz explain`, `tlz guide`, `tlz fmt`, and lossless `--emit-tla` for TLC), plus static linting (`tlz lint`), `--why-not`, `-trace-diff`, Mermaid/ITF/DOT export, streaming conformance (`tlz conform -trace -`), and a 10-tool MCP server (`tlz mcp`).
+- **Complete verification toolkit & `.tlz` surface language.** Optional typed, indentation-clean `.tlz` specs (with `LAWS.tlz` contract locking via `tlz lock` / `--require-lock`, strict CI `--verdict` gate, single-binary parameterized mutation auditing via `tlz audit --mutate`, deterministic `tlz explain`, `tlz guide [--patterns]`, `tlz fmt`, and lossless `--emit-tla` for TLC), plus active MBT (`tlz mbt`), static linting (`tlz lint`), `--why-not`, `-trace-diff`, Mermaid/ITF/DOT export, streaming conformance (`tlz conform -trace -`), and an 11-tool MCP server (`tlz mcp`).
 - **One binary, zero JVM.** Only needs [Zig 0.17.1](https://ziglang.org/download/) in `PATH` when compiling big state spaces; runs standalone in interpreter mode without it.
 
 ## Quick start
@@ -46,9 +46,9 @@ zig build -Doptimize=ReleaseFast -Dstrip=true   # zig-out/bin/tlz
 Run your first checks:
 
 ```sh
-tlz guide                                               # embedded .tlz / .tla / MBT reference for humans & agents
+tlz guide [--patterns]                                  # embedded .tlz / .tla / MBT / business-patterns reference
 tlz check MySpec.tla                                    # uses MySpec.cfg (or check a typed .tlz spec directly)
-tlz check --require-lock --strict-pack model.tlz        # verify .tlz lock, witnesses, and 100% packed fast path
+tlz check --verdict model.tlz                           # strict CI gate: lock + strict-pack + witnesses + dead-actions + cross-check
 tlz audit --mutate model.tlz                            # dead-action, witness reachability, & single-binary mutation score
 tlz -reduce MySpec.tla                                  # sound safety reductions (symmetry, dead-var, POR)
 tlz sim -num 5000 -depth 200 MySpec.tla                 # parallel random simulation
@@ -150,7 +150,8 @@ Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux) + **NVIDIA RTX 4070 SUPER** (f
 
 | Tool | What it does | Example |
 |---|---|---|
-| **Embedded guide** | Prints version-locked `.tlz`, `.tla`, or MBT syntax & loop docs straight from the binary | `tlz guide` / `tlz guide --tla` |
+| **Embedded guide** | Prints version-locked `.tlz`, `.tla`, MBT, or business-process pattern docs straight from the binary | `tlz guide --patterns` |
+| **Strict verdict gate** | Enforces `.tlz.lock`, `--strict-pack`, witness reachability, zero dead actions, and compiled==interp cross-check (`ALL LAWS CHECK`) | `tlz check --verdict model.tlz` |
 | **Contract lock** | Hashes `LAWS.tlz` canonical AST (`const`, `type`, `observable`, `law`, `witness`, `min_check`) into `.tlz.lock`; CI enforces via `--require-lock` (exit `14`) | `tlz lock LAWS.tlz` |
 | **Law & mutation auditor** | Detects dead actions, unreachable `witness`es, and weak laws via single-binary parameterized `--mutate` (`killed` / `survived` / `eval-error` / `bound-hit`) | `tlz audit --mutate model.tlz` |
 | **Deterministic explainer** | Summarizes observables, laws, witness reachability, lock status, and a Mermaid action graph without LLM hallucination | `tlz explain model.tlz` |
@@ -161,8 +162,10 @@ Measured on **AMD Ryzen 7 9700X** (8C/16T, Linux) + **NVIDIA RTX 4070 SUPER** (f
 | **Spec inspector** | Lists constants, variables, operators, and cfg directives without running a search | `tlz inspect -json Spec.tla` |
 | **Structural trace diffs** | Shows only changed variables (`+added`, `-removed`, changed fields/entries) in counterexamples | `tlz -trace-diff Spec.tla` |
 | **Visual trace export** | Exports safety traces and liveness lassos to Apalache ITF, Graphviz DOT, or Mermaid diagrams | `tlz -dumpTrace mermaid out.mmd Spec.tla` |
-| **Streaming conformance** | Validates live JSON Lines logs from a real system against the spec, fail-fast on `stdin` | `./app \| tlz conform -json -trace - Spec.tla` |
-| **Native MCP server** | Exposes 10 tools (`tlz_check`, `tlz_guide`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) over stdio | `claude mcp add tlz -- tlz mcp` |
+| **Active MBT & shrinker** | Drives real Go/TS/Rust/Python/Zig services via NDJSON `--cmd` or `--http`, live dual-checking `LAWS` + $O(1)$ model transitions with causal shrinking & flake detection | `tlz mbt --cmd "./harness" --shrink model.tlz` |
+| **Coverage-guided sim** | Compiled native simulation with L1 coverage bitmap + bounded corpus queue for deep bug finding in huge specs | `tlz sim -guided -num 50000 Spec.tlz` |
+| **Streaming conformance** | Validates live JSON Lines logs from a real system against the spec ($O(1)$ direct action binding, `Table` SurfaceMap, `always_step`), fail-fast on `stdin` | `./app \| tlz conform -json -trace - Spec.tlz` |
+| **Native MCP server** | Exposes 11 tools (`tlz_check`, `tlz_mbt`, `tlz_guide`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) over stdio | `claude mcp add tlz -- tlz mcp` |
 
 ## Usage
 
@@ -179,6 +182,7 @@ tlz [check] [options] SPEC[.tla|.tlz]
   -seed N             seed for RandomElement (repeatable runs)
   --require-lock      require valid .tlz.lock (exit 14 if missing or tampered)
   --strict-pack       fail compilation if any state variable falls back to heap / rt.Val
+  --verdict           strict CI gate: lock + strict-pack + witnesses + dead-actions + cross-check
   --no-witness        skip witness reachability check during `tlz check`
   --emit-tla -out DIR export standard TLC-compatible .tla + .cfg from a .tlz spec
 
@@ -201,13 +205,14 @@ tlz [check] [options] SPEC[.tla|.tlz]
   -v                  print execution path and active reductions
 
   Subcommands:
-  tlz guide [--tla | --mbt] [-json]                     embedded syntax & agent workflow guide
+  tlz guide [--tla | --mbt | --patterns] [-json]        embedded syntax, patterns & agent guide
   tlz lock [-json] LAWS.tlz                             write .tlz.lock (human-only)
   tlz lock-status [--require-lock] [-json] SPEC.tlz     verify .tlz.lock status (read-only)
   tlz audit [--mutate] [options] SPEC                   dead-action, witness & single-bin mutation audit
   tlz explain [-profile NAME] [-json] SPEC.tlz          deterministic summary + Mermaid + witness traces
   tlz fmt [-w] SPEC.tlz                                 canonical 2-space .tlz formatter
-  tlz sim [-num N] [-depth N] [-seed N] [options] SPEC  parallel random simulation (TLC: -simulate)
+  tlz sim [-guided] [-num N] [-depth N] [-seed N] SPEC  parallel random or coverage-guided simulation
+  tlz mbt --cmd CMD|--http URL [--shrink] SPEC          active MBT against a real service (NDJSON/HTTP)
   tlz conform [options] -trace FILE|- SPEC              check a JSON Lines log (or stdin) against the spec
   tlz eval [options] [--why-not] SPEC 'EXPR'            evaluate an expression (in a state with -state)
   tlz inspect [-config FILE] [-I DIR] [-json] SPEC      inspect spec structure, cfg, and reductions

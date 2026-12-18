@@ -6107,6 +6107,7 @@ pub const SimOpts = struct {
     threads: usize = 1,
     io: std.Io,
     deadline_ns: ?i96 = null,
+    guided: bool = false,
 };
 
 pub const SimOutcome = enum { ok, invariant, deadlock, eval_error, timeout };
@@ -6121,9 +6122,97 @@ pub fn SimResult(comptime S: type) type {
         depth: u64 = 0,
         traces: u64 = 0,
         seed: u64 = 0,
+        guided: bool = false,
+        coverage_buckets: u64 = 0,
         trace: ?[]const S.State = null,
         labels: ?[]const u32 = null,
     };
+}
+
+/// Structural state quantization for compiled coverage-guided simulation (`-guided`).
+/// Captures compact qualitative features (zero/one/boundary ints, enum tags, set/seq
+/// emptiness & cardinality buckets) at zero runtime reflection cost via comptime specialization.
+fn quantizeVal(comptime T: type, v: T) u64 {
+    if (T == bool) return if (v) 1 else 0;
+    if (T == Str) return @as(u64, @intFromEnum(v)) +% 17;
+    if (T == Val) {
+        return switch (v) {
+            .boolean => |b| if (b) 1 else 0,
+            .int => |x| quantizeInt(x),
+            .str => |id| mix(0x101, @intFromEnum(id)),
+            .set => |xs| mix(0x303, quantizeLen(xs.len)),
+            .seq => |xs| blk: {
+                var h = mix(0x404, quantizeLen(xs.len));
+                if (xs.len > 0) h = mix(h, quantizeVal(Val, xs[0]));
+                break :blk h;
+            },
+            .func => |f| blk: {
+                var h = mix(0x505, quantizeLen(f.keys.len));
+                for (f.vals[0..@min(f.vals.len, 4)]) |fv| h = mix(h, quantizeVal(Val, fv));
+                break :blk h;
+            },
+        };
+    }
+    return switch (@typeInfo(T)) {
+        .int => quantizeInt(@as(i64, @intCast(v))),
+        .@"enum" => @as(u64, @intFromEnum(v)) +% 31,
+        .optional => if (v) |x| mix(0x606, quantizeVal(@typeInfo(T).optional.child, x)) else 0x600,
+        .array => |arr| blk: {
+            var h: u64 = 0x707;
+            const lim = @min(arr.len, 8);
+            for (v[0..lim]) |el| h = mix(h, quantizeVal(arr.child, el));
+            break :blk h;
+        },
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => blk: {
+                var h = mix(0x808, quantizeLen(v.len));
+                if (v.len > 0) h = mix(h, quantizeVal(ptr.child, v[0]));
+                if (v.len > 1) h = mix(h, quantizeVal(ptr.child, v[v.len - 1]));
+                break :blk h;
+            },
+            else => 0,
+        },
+        .@"struct" => |st| blk: {
+            if (@hasField(T, "bits") and @TypeOf(@field(v, "bits")) == u64) {
+                const pc = @popCount(v.bits);
+                break :blk mix(quantizeLen(pc), v.bits & 0xFF);
+            }
+            if (@hasField(T, "words")) {
+                var pc: usize = 0;
+                for (v.words) |wd| pc += @popCount(wd);
+                break :blk mix(quantizeLen(pc), v.words[0] & 0xFF);
+            }
+            if (@hasField(T, "vals") and @hasField(T, "keys")) {
+                var h = mix(0x909, quantizeLen(v.vals.len));
+                for (v.vals[0..@min(v.vals.len, 6)]) |fv| h = mix(h, quantizeVal(@TypeOf(fv), fv));
+                break :blk h;
+            }
+            if (@hasField(T, "v") and st.field_names.len == 1) {
+                break :blk quantizeVal(@TypeOf(v.v), v.v);
+            }
+            var h: u64 = 0x517cc1b727220a95;
+            inline for (st.field_names, st.field_types) |f, FT| {
+                h = mix(h, quantizeVal(FT, @field(v, f)));
+            }
+            break :blk h;
+        },
+        else => 0,
+    };
+}
+
+fn quantizeInt(x: i64) u64 {
+    if (x >= -2 and x <= 16) return @intCast(x + 3); // exact buckets for -2..16
+    if (x < 0) return 20 +% @as(u64, 64 - @clz(@abs(x)));
+    return 100 +% @as(u64, 64 - @clz(@abs(x)));
+}
+
+fn quantizeLen(n: usize) u64 {
+    if (n == 0) return 0;
+    if (n == 1) return 1;
+    if (n == 2) return 2;
+    if (n <= 4) return 3;
+    if (n <= 8) return 4;
+    return 5;
 }
 
 /// Multi-worker native compiled random simulation (`-simulate`).
@@ -6142,6 +6231,31 @@ pub fn Simulate(comptime S: type) type {
             }
         };
 
+        const cov_words = 1024; // 65536 coverage buckets (8 KiB L1-resident bitmap)
+        const max_corpus = 128;
+
+        const CorpusEntry = struct {
+            trace: []S.State,
+            labels: []u32,
+            energy: u32,
+        };
+
+        fn covBucket(st: S.State, label: u32) u16 {
+            const h = mix(quantizeVal(S.State, st), @as(u64, label) *% 0x9e37_79b9_7f4a_7c15);
+            return @truncate(h ^ (h >> 16));
+        }
+
+        fn isBucketNew(cov: *const [cov_words]std.atomic.Value(u64), bucket: u16) bool {
+            const w = cov[bucket >> 6].load(.monotonic);
+            return (w & (@as(u64, 1) << @intCast(bucket & 63))) == 0;
+        }
+
+        fn markBucket(cov: *[cov_words]std.atomic.Value(u64), bucket: u16) bool {
+            const mask = @as(u64, 1) << @intCast(bucket & 63);
+            const prev = cov[bucket >> 6].fetchOr(mask, .monotonic);
+            return (prev & mask) == 0;
+        }
+
         const SimWorker = struct {
             opts: SimOpts,
             starts: []const S.State,
@@ -6149,6 +6263,7 @@ pub fn Simulate(comptime S: type) type {
             quota: u64,
             seed: u64,
             stop: *std.atomic.Value(bool),
+            cov: ?*[cov_words]std.atomic.Value(u64) = null,
             res: SimResult(S) = .{},
             arena: std.heap.ArenaAllocator = undefined,
             err: ?anyerror = null,
@@ -6174,6 +6289,11 @@ pub fn Simulate(comptime S: type) type {
                 defer step_arena.deinit();
                 var trace_arena = std.heap.ArenaAllocator.init(pa);
                 defer trace_arena.deinit();
+                var corpus_arena = std.heap.ArenaAllocator.init(pa);
+                defer corpus_arena.deinit();
+                const ca = corpus_arena.allocator();
+                var corpus: std.ArrayList(CorpusEntry) = .empty;
+
                 var prng = std.Random.DefaultPrng.init(w.seed);
                 const rnd = prng.random();
                 var trace: std.ArrayList(S.State) = .empty;
@@ -6190,12 +6310,34 @@ pub fn Simulate(comptime S: type) type {
                     const ta = trace_arena.allocator();
                     trace = .empty;
                     labels = .empty;
-                    const first = w.starts[rnd.uintLessThan(usize, w.starts.len)];
-                    try trace.append(ta, try copyVal(S.State, ta, first));
-                    try labels.append(ta, 0);
+
+                    // Coverage-guided mode: 70% resume from an energy-weighted interesting
+                    // corpus prefix; 30% start fresh from Init.
+                    if (w.opts.guided and corpus.items.len > 0 and rnd.uintLessThan(u8, 100) < 70) {
+                        var total_e: u64 = 0;
+                        for (corpus.items) |ce| total_e += ce.energy;
+                        var target = rnd.uintLessThan(u64, @max(1, total_e));
+                        var chosen_i: usize = 0;
+                        for (corpus.items, 0..) |ce, ci| {
+                            if (target < ce.energy) {
+                                chosen_i = ci;
+                                break;
+                            }
+                            target -= ce.energy;
+                        }
+                        if (corpus.items[chosen_i].energy > 1) corpus.items[chosen_i].energy -= 1;
+                        const ce = corpus.items[chosen_i];
+                        for (ce.trace) |st| try trace.append(ta, try copyVal(S.State, ta, st));
+                        for (ce.labels) |lb| try labels.append(ta, lb);
+                    } else {
+                        const first = w.starts[rnd.uintLessThan(usize, w.starts.len)];
+                        try trace.append(ta, try copyVal(S.State, ta, first));
+                        try labels.append(ta, 0);
+                        if (w.cov) |cb| _ = markBucket(cb, covBucket(first, 0));
+                    }
                     w.res.traces += 1;
 
-                    var d: u64 = 0;
+                    var d: u64 = if (trace.items.len > 0) trace.items.len - 1 else 0;
                     while (d < w.opts.depth) : (d += 1) {
                         if (d & 255 == 255) {
                             if (w.stop.load(.acquire)) {
@@ -6234,7 +6376,19 @@ pub fn Simulate(comptime S: type) type {
                         }
                         var pick_idx: usize = 0;
                         if (!w.constrained) {
-                            pick_idx = rnd.uintLessThan(usize, col.states.items.len);
+                            if (w.cov) |cb| {
+                                var novel: std.ArrayList(usize) = .empty;
+                                for (col.states.items, col.labels.items, 0..) |st, lb, k| {
+                                    if (isBucketNew(cb, covBucket(st, lb))) try novel.append(sa, k);
+                                }
+                                if (novel.items.len > 0) {
+                                    pick_idx = novel.items[rnd.uintLessThan(usize, novel.items.len)];
+                                } else {
+                                    pick_idx = rnd.uintLessThan(usize, col.states.items.len);
+                                }
+                            } else {
+                                pick_idx = rnd.uintLessThan(usize, col.states.items.len);
+                            }
                         } else {
                             var choices: std.ArrayList(usize) = .empty;
                             for (col.states.items, 0..) |*st, k| {
@@ -6284,12 +6438,25 @@ pub fn Simulate(comptime S: type) type {
                                 }
                             }
                             if (choices.items.len == 0) break;
-                            pick_idx = choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                            if (w.cov) |cb| {
+                                var novel: std.ArrayList(usize) = .empty;
+                                for (choices.items) |k| {
+                                    if (isBucketNew(cb, covBucket(col.states.items[k], col.labels.items[k]))) try novel.append(sa, k);
+                                }
+                                if (novel.items.len > 0) {
+                                    pick_idx = novel.items[rnd.uintLessThan(usize, novel.items.len)];
+                                } else {
+                                    pick_idx = choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                                }
+                            } else {
+                                pick_idx = choices.items[rnd.uintLessThan(usize, choices.items.len)];
+                            }
                         }
                         const st = col.states.items[pick_idx];
+                        const lb = col.labels.items[pick_idx];
                         w.res.generated += 1;
                         try trace.append(ta, try copyVal(S.State, ta, st));
-                        try labels.append(ta, col.labels.items[pick_idx]);
+                        try labels.append(ta, lb);
                         w.res.depth = @max(w.res.depth, trace.items.len);
                         const bad = S.invariant(&c, &st) catch |e| {
                             if (e != error.EvalFailed) return e;
@@ -6307,6 +6474,23 @@ pub fn Simulate(comptime S: type) type {
                             w.stop.store(true, .release);
                             return;
                         }
+                        // Record novel coverage discovery into bounded corpus queue.
+                        if (w.cov) |cb| if (markBucket(cb, covBucket(st, lb)) and trace.items.len < w.opts.depth) {
+                            const ctr = try ca.alloc(S.State, trace.items.len);
+                            for (ctr, trace.items) |*dst, src| dst.* = try copyVal(S.State, ca, src);
+                            const clb = try ca.dupe(u32, labels.items);
+                            const entry = CorpusEntry{ .trace = ctr, .labels = clb, .energy = 16 };
+                            if (corpus.items.len < max_corpus) {
+                                try corpus.append(ca, entry);
+                            } else {
+                                // Evict lowest-energy corpus entry.
+                                var min_i: usize = 0;
+                                for (corpus.items, 0..) |ce, ci| if (ce.energy < corpus.items[min_i].energy) {
+                                    min_i = ci;
+                                };
+                                corpus.items[min_i] = entry;
+                            }
+                        };
                     }
                     w.res.depth = @max(w.res.depth, trace.items.len);
                 }
@@ -6370,6 +6554,10 @@ pub fn Simulate(comptime S: type) type {
             }
             const nthreads: usize = @max(1, @min(opts.threads, @as(usize, @intCast(@min(opts.num, 64)))));
             var stop = std.atomic.Value(bool).init(false);
+            var cov_bitmap: [cov_words]std.atomic.Value(u64) = undefined;
+            if (opts.guided) {
+                for (&cov_bitmap) |*cw| cw.* = std.atomic.Value(u64).init(0);
+            }
             const ws = try pa.alloc(SimWorker, nthreads);
             defer pa.free(ws);
             for (ws, 0..) |*w, i| {
@@ -6382,6 +6570,7 @@ pub fn Simulate(comptime S: type) type {
                     .quota = base + extra,
                     .seed = if (nthreads == 1) opts.seed else mix(opts.seed, @as(u64, @intCast(i + 1))),
                     .stop = &stop,
+                    .cov = if (opts.guided) &cov_bitmap else null,
                     .arena = std.heap.ArenaAllocator.init(pa),
                 };
             }
@@ -6394,6 +6583,12 @@ pub fn Simulate(comptime S: type) type {
                 for (ts, ws[1..]) |*t, *w| t.* = try std.Thread.spawn(.{}, SimWorker.run, .{w});
                 ws[0].run();
                 for (ts) |t| t.join();
+            }
+            res.guided = opts.guided;
+            if (opts.guided) {
+                var bits: u64 = 0;
+                for (&cov_bitmap) |*cw| bits += @popCount(cw.load(.monotonic));
+                res.coverage_buckets = bits;
             }
             for (ws) |*w| {
                 if (w.err) |e| return e;
@@ -6481,6 +6676,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     var json = false;
     var no_deadlock = false;
     var sim_mode = false;
+    var sim_guided = false;
     var mutant_sweep = false;
     var trace_diff = false;
     var sim_num: u64 = 1000;
@@ -6526,6 +6722,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             i += 1;
             sim_mode = true;
             sim_num = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, x, "-guided") or std.mem.eql(u8, x, "--guided")) {
+            sim_guided = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-depth")) {
             i += 1;
             sim_depth = try std.fmt.parseInt(u64, args[i], 10);
@@ -6651,6 +6849,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             .threads = threads,
             .io = io,
             .deadline_ns = ro.deadline_ns,
+            .guided = sim_guided,
         }, a);
         const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
         const scode: u8 = switch (sres.outcome) {
@@ -6684,6 +6883,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 if (sres.err_line > 0) try w.print(",\"line\":{d}", .{sres.err_line % line_stride});
             }
             try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d}", .{ sres.generated, sres.depth, sres.traces, sres.seed });
+            if (sres.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{sres.coverage_buckets});
             if (sres.outcome == .ok or sres.outcome == .timeout)
                 try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
             if (comptime S.has_live) if (S.props.len > 0) {
@@ -6737,7 +6937,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             try w.flush();
             return scode;
         }
-        try w.print("Running compiled random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ sres.seed, sim_num, sim_depth });
+        if (sres.guided) {
+            try w.print("Running compiled coverage-guided simulation with seed {d}: up to {d} behaviors of up to {d} steps ({d} coverage bucket(s)).\n", .{ sres.seed, sim_num, sim_depth, sres.coverage_buckets });
+        } else {
+            try w.print("Running compiled random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ sres.seed, sim_num, sim_depth });
+        }
         switch (sres.outcome) {
             .ok => try w.print("No error was found in {d} behaviors (this samples the state space; it is not a proof).\n", .{sres.traces}),
             .timeout => try w.print("Stopped at -timeout after {d} behaviors: no error was found (not a proof).\n", .{sres.traces}),

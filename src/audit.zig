@@ -142,26 +142,20 @@ pub fn checkWitnesses(
 
 // ------------------------------------------------------------------- Dead-Action Coverage
 
-pub fn checkDeadActions(
-    a: std.mem.Allocator,
-    io: std.Io,
-    pr: *prep.Prep,
-    surface: ?*const L.SurfaceMap,
-    max_states: ?u64,
-    deadline_ns: ?i96,
-) !struct { rows: []DeadActionReport, dead: [][]const u8 } {
-    const res = try check.run(&pr.p, .{
-        .threads = 1,
-        .check_deadlock = false,
-        .io = io,
-        .coverage = true,
-        .max_states = max_states,
-        .deadline_ns = deadline_ns,
-    });
+pub const DeadActionsResult = struct {
+    rows: []DeadActionReport,
+    dead: [][]const u8,
+};
 
+pub fn deadActionsFromCoverage(
+    a: std.mem.Allocator,
+    pr: *const prep.Prep,
+    surface: ?*const L.SurfaceMap,
+    cov: []const check.CovRow,
+) !DeadActionsResult {
     const CovCount = struct { gen: u64, dist: u64 };
     var counts: std.StringHashMapUnmanaged(CovCount) = .empty;
-    for (res.cov) |row| {
+    for (cov) |row| {
         const nm = E.labelName(&pr.p, row.label, a);
         const gop = try counts.getOrPut(a, nm);
         if (!gop.found_existing) gop.value_ptr.* = .{ .gen = 0, .dist = 0 };
@@ -186,6 +180,25 @@ pub fn checkDeadActions(
         if (c.gen == 0) try dead.append(a, nm);
     }
     return .{ .rows = rows.items, .dead = dead.items };
+}
+
+pub fn checkDeadActions(
+    a: std.mem.Allocator,
+    io: std.Io,
+    pr: *prep.Prep,
+    surface: ?*const L.SurfaceMap,
+    max_states: ?u64,
+    deadline_ns: ?i96,
+) !DeadActionsResult {
+    const res = try check.run(&pr.p, .{
+        .threads = 1,
+        .check_deadlock = false,
+        .io = io,
+        .coverage = true,
+        .max_states = max_states,
+        .deadline_ns = deadline_ns,
+    });
+    return deadActionsFromCoverage(a, pr, surface, res.cov);
 }
 
 fn collectNextActionNames(a: std.mem.Allocator, n: *const ast.Node, out: *std.ArrayList([]const u8), depth: u32) void {

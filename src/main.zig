@@ -28,6 +28,7 @@ const tlz_parse = @import("tlz_parse.zig");
 const tlz_type = @import("tlz_type.zig");
 const lock = @import("lock.zig");
 const audit = @import("audit.zig");
+const mbt = @import("mbt.zig");
 
 const Rep = format.Rep;
 const Prep = prep.Prep;
@@ -35,8 +36,9 @@ const Prep = prep.Prep;
 const usage =
     \\Usage:
     \\  tlz [check] [options] SPEC[.tla|.tlz]
-    \\  tlz sim [options] SPEC
-    \\  tlz guide [--tla | --mbt] [-json]        embedded syntax & agent guide
+    \\  tlz sim [-guided] [options] SPEC
+    \\  tlz mbt --cmd CMD|--http URL [options] SPEC  active MBT against a real service
+    \\  tlz guide [--tla | --mbt | --patterns] [-json]  embedded syntax, patterns & agent guide
     \\  tlz lock [-json] LAWS.tlz                write .tlz.lock (human-only)
     \\  tlz audit [--mutate] [options] SPEC      dead-action, witness & single-bin mutation audit
     \\  tlz explain [-profile NAME] [-json] SPEC deterministic summary + Mermaid + witnesses
@@ -59,6 +61,7 @@ const usage =
     \\  -seed N                  PRNG seed for RandomElement
     \\  --require-lock           require valid .tlz.lock (exit 14 if missing or tampered)
     \\  --strict-pack            fail compilation if any state variable falls back to heap / rt.Val
+    \\  --verdict                strict CI gate: lock + strict-pack + witnesses + dead-actions + cross-check
     \\  --no-witness             skip witness reachability check during `tlz check`
     \\  --emit-tla -out DIR      export standard TLC-compatible .tla + .cfg from a .tlz spec
     \\
@@ -106,6 +109,7 @@ const sim_usage =
     \\Options:
     \\  -num N                   number of random behaviours to simulate (default: 1000)
     \\  -depth N                 max steps per behaviour (default: 100)
+    \\  -guided                  coverage-guided simulation with bounded corpus queue
     \\  -seed N                  PRNG seed for reproducible runs
     \\  -workers N | auto        worker threads (default: all cores)
     \\  -timeout SECS            stop after SECS seconds (exit 98)
@@ -146,6 +150,45 @@ const conform_usage =
     \\  21  the trace file could not be read or parsed
     \\  22  the candidate frontier exceeded -limit
     \\  23  evaluation error while checking an observation
+    \\
+;
+
+const mbt_usage =
+    \\Usage:
+    \\  tlz mbt (--cmd CMD | --http URL) [options] SPEC[.tlz|.tla]
+    \\
+    \\Active Model-Based Testing: drives a real service through an NDJSON stdin/stdout
+    \\or HTTP adapter, live dual-checking LAWS (invariants + always_step) and model
+    \\conformance via O(1) direct action binding.
+    \\
+    \\Options:
+    \\  --cmd CMD                shell command for NDJSON stdin/stdout test harness
+    \\  --http URL               HTTP POST endpoint URL for JSON test harness
+    \\  --runs N                 number of test episodes (default: 100)
+    \\  --depth N                max steps per episode (default: 50)
+    \\  --seed N                 base PRNG seed (default: 1)
+    \\  --shrink                 run causal-aware trace shrinker with flake detection
+    \\  --replay FILE            replay a saved .tlz-repro/*.jsonl file deterministically
+    \\  --repro-dir DIR          directory for saved reproducers (default: .tlz-repro)
+    \\  --no-repro               do not save a reproducer file on failure
+    \\  --require-lock           require valid .tlz.lock (exit 14 if missing or tampered)
+    \\  -profile NAME            select named `check NAME:` profile in a .tlz spec
+    \\  -config FILE|-           cfg file (default: SPEC.cfg)
+    \\  -const NAME=VALUE        override CONSTANT from cfg (repeatable; alias: -D)
+    \\  -timeout SECS            stop after SECS seconds (exit 98)
+    \\  -trace-diff              print only changed variables in counterexample traces
+    \\  -dumpTrace FMT FILE      export failing trace (`itf`, `dot`, or `mermaid`)
+    \\  -json                    print schema-2 JSON result
+    \\  -v                       show per-action coverage summary
+    \\
+    \\Exit codes:
+    \\  0    all MBT episodes passed
+    \\  12   a safety `law` / INVARIANT was violated by the real app
+    \\  13   an `always_step` / action property was violated by the real app
+    \\  14   .tlz.lock missing (--require-lock) or tampered
+    \\  20   app transition diverged from model (non-conforming)
+    \\  98   stopped at -timeout
+    \\  255  harness or evaluation error
     \\
 ;
 
@@ -207,13 +250,24 @@ const Opts = struct {
     dump_trace_path: ?[]const u8 = null,
     simulate: bool = false,
     sim_cmd: bool = false,
+    sim_guided: bool = false,
     sim_num: u64 = 1000,
     sim_depth: u64 = 100,
     seed: ?u64 = null,
+    mbt_mode: bool = false,
+    mbt_cmd: ?[]const u8 = null,
+    mbt_http: ?[]const u8 = null,
+    mbt_runs: u64 = 100,
+    mbt_depth: u64 = 50,
+    mbt_shrink: bool = false,
+    mbt_replay: ?[]const u8 = null,
+    mbt_repro_dir: []const u8 = ".tlz-repro",
+    mbt_no_repro: bool = false,
     search_paths: []const []const u8 = &.{},
     profile: ?[]const u8 = null,
     require_lock: bool = false,
     strict_pack: bool = false,
+    verdict: bool = false,
     no_witness: bool = false,
     emit_tla: bool = false,
     emit_tla_out: ?[]const u8 = null,
@@ -453,6 +507,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
         .deadline_ns = o.deadline_ns,
         .workers = o.workers,
         .progress = if (o.progress) pp.hook() else null,
+        .guided = o.sim_guided,
     }, a);
     const secs = format.secsSince(io, t0);
     const code: u8 = switch (res.outcome) {
@@ -487,6 +542,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
             if (res.err_line > 0) try w.print(",\"line\":{d}", .{fl.line});
         }
         try w.print(",\"mode\":\"simulate\",\"generated\":{d},\"distinct\":-1,\"queue\":-1,\"depth\":{d},\"traces\":{d},\"seed\":{d}", .{ res.generated, res.depth, res.traces, res.seed });
+        if (res.guided) try w.print(",\"guided\":true,\"coverageBuckets\":{d}", .{res.coverage_buckets});
         if (res.outcome == .ok or res.outcome == .timeout)
             try w.writeAll(",\"hint\":\"simulation samples random behaviours: no error in them is not a proof that the spec is correct. Run without -simulate (with -maxstates or -timeout if the state space is large) for a full check\"");
         if (pr.prop_nodes.len > 0) {
@@ -508,7 +564,11 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
         try w.flush();
         return code;
     }
-    try w.print("Running random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ res.seed, o.sim_num, o.sim_depth });
+    if (res.guided) {
+        try w.print("Running coverage-guided simulation with seed {d}: up to {d} behaviors of up to {d} steps ({d} coverage bucket(s)).\n", .{ res.seed, o.sim_num, o.sim_depth, res.coverage_buckets });
+    } else {
+        try w.print("Running random simulation with seed {d}: up to {d} behaviors of up to {d} steps.\n", .{ res.seed, o.sim_num, o.sim_depth });
+    }
     if (pr.prop_nodes.len > 0) try w.print("Warning: PROPERTIES are not checked in simulation.\n", .{});
     switch (res.outcome) {
         .ok => try w.print("No error was found in {d} behaviors (this samples the state space; it is not a proof).\n", .{res.traces}),
@@ -554,6 +614,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
                 .fast = o.fast,
                 .trace_diff = o.trace_diff,
                 .simulate = o.simulate,
+                .sim_guided = o.sim_guided,
                 .sim_num = o.sim_num,
                 .sim_depth = o.sim_depth,
                 .sim_seed = sim_seed,
@@ -679,6 +740,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .fast = o.fast,
         .trace_diff = o.trace_diff,
         .simulate = o.simulate,
+        .sim_guided = o.sim_guided,
         .sim_num = o.sim_num,
         .sim_depth = o.sim_depth,
         .sim_seed = sim_seed,
@@ -694,7 +756,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "emit-zig", "emit-tla", "out", "simulate", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write" };
+const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -781,6 +843,9 @@ fn realMain(init: std.process.Init) !u8 {
     } else if (i < args.len and std.mem.eql(u8, args[i], "fmt")) {
         o.fmt_mode = true;
         i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "mbt")) {
+        o.mbt_mode = true;
+        i += 1;
     }
     var bad: ?[]const u8 = null;
     var bad_hint: ?[]const u8 = null;
@@ -788,7 +853,7 @@ fn realMain(init: std.process.Init) !u8 {
         var topic: guide.Topic = .tlz;
         var gjson = false;
         for (args[2..]) |gx| {
-            if (std.mem.eql(u8, gx, "--tla") or std.mem.eql(u8, gx, "-tla")) topic = .tla else if (std.mem.eql(u8, gx, "--mbt") or std.mem.eql(u8, gx, "-mbt")) topic = .mbt else if (std.mem.eql(u8, gx, "--tlz") or std.mem.eql(u8, gx, "-tlz")) topic = .tlz else if (std.mem.eql(u8, gx, "-json") or std.mem.eql(u8, gx, "--json")) gjson = true;
+            if (std.mem.eql(u8, gx, "--tla") or std.mem.eql(u8, gx, "-tla")) topic = .tla else if (std.mem.eql(u8, gx, "--mbt") or std.mem.eql(u8, gx, "-mbt")) topic = .mbt else if (std.mem.eql(u8, gx, "--patterns") or std.mem.eql(u8, gx, "-patterns")) topic = .patterns else if (std.mem.eql(u8, gx, "--tlz") or std.mem.eql(u8, gx, "-tlz")) topic = .tlz else if (std.mem.eql(u8, gx, "-json") or std.mem.eql(u8, gx, "--json")) gjson = true;
         }
         return guide.run(io, topic, gjson);
     }
@@ -854,6 +919,8 @@ fn realMain(init: std.process.Init) !u8 {
             o.require_lock = true;
         } else if (eq(u8, name, "strict-pack")) {
             o.strict_pack = true;
+        } else if (eq(u8, name, "verdict")) {
+            o.verdict = true;
         } else if (eq(u8, name, "no-witness")) {
             o.no_witness = true;
         } else if (eq(u8, name, "emit-tla")) {
@@ -997,16 +1064,62 @@ fn realMain(init: std.process.Init) !u8 {
                     };
                 };
             }
+        } else if (eq(u8, name, "guided")) {
+            o.sim_guided = true;
+        } else if (o.mbt_mode and eq(u8, name, "cmd")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--cmd needs a shell command";
+                break;
+            }
+            o.mbt_cmd = args[i];
+        } else if (o.mbt_mode and eq(u8, name, "http")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--http needs a URL";
+                break;
+            }
+            o.mbt_http = args[i];
+        } else if (o.mbt_mode and eq(u8, name, "runs")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--runs needs a number";
+                break;
+            }
+            o.mbt_runs = std.fmt.parseInt(u64, args[i], 10) catch {
+                bad = "--runs needs a non-negative number";
+                break;
+            };
+        } else if (o.mbt_mode and eq(u8, name, "shrink")) {
+            o.mbt_shrink = true;
+        } else if (o.mbt_mode and eq(u8, name, "replay")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--replay needs a .jsonl file path";
+                break;
+            }
+            o.mbt_replay = args[i];
+        } else if (o.mbt_mode and eq(u8, name, "repro-dir")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--repro-dir needs a directory path";
+                break;
+            }
+            o.mbt_repro_dir = args[i];
+        } else if (o.mbt_mode and eq(u8, name, "no-repro")) {
+            o.mbt_no_repro = true;
         } else if (eq(u8, name, "depth")) {
             i += 1;
             if (i >= args.len) {
                 bad = "-depth needs a number";
                 break;
             }
-            o.sim_depth = std.fmt.parseInt(u64, args[i], 10) catch {
+            const dval = std.fmt.parseInt(u64, args[i], 10) catch {
                 bad = "-depth needs a non-negative number";
                 break;
             };
+            o.sim_depth = dval;
+            o.mbt_depth = dval;
         } else if (eq(u8, name, "seed")) {
             i += 1;
             if (i >= args.len) {
@@ -1092,7 +1205,7 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
             var hb: [4096]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &hb);
-            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else usage);
+            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else if (o.mbt_mode) mbt_usage else usage);
             try fw.interface.flush();
             return 0;
         } else {
@@ -1202,6 +1315,43 @@ fn realMain(init: std.process.Init) !u8 {
             .json = o.json,
         });
     }
+    if (o.mbt_mode) {
+        if (o.spec == null or (o.mbt_cmd == null and o.mbt_http == null)) {
+            const msg = if (o.spec == null) "no spec file given" else "tlz mbt requires --cmd CMD or --http URL";
+            if (o.json) return rep.failAt("config", 151, .{ .hint = "tlz mbt --cmd \"./harness\" [--runs N] [--depth N] [--shrink] SPEC.tlz" }, "{s}", .{msg});
+            var buf: [4096]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &buf);
+            try fw.interface.print("Error: {s}\n\n{s}", .{ msg, mbt_usage });
+            try fw.interface.flush();
+            return 151;
+        }
+        if (o.mbt_cmd != null and o.mbt_http != null) {
+            return rep.failAt("config", 151, .{ .hint = "pass either --cmd or --http, not both" }, "cannot combine --cmd and --http", .{});
+        }
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
+        const pr = try a.create(Prep);
+        const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
+        if (pc != 0) return pc;
+        defer pr.deinit();
+        return mbt.run(a, io, pr, .{
+            .cmd = o.mbt_cmd,
+            .http_url = o.mbt_http,
+            .runs = o.mbt_runs,
+            .depth = o.mbt_depth,
+            .seed = o.seed orelse 1,
+            .do_shrink = o.mbt_shrink,
+            .replay_path = o.mbt_replay,
+            .repro_dir = o.mbt_repro_dir,
+            .no_repro = o.mbt_no_repro,
+            .json = o.json,
+            .trace_diff = o.trace_diff,
+            .dump_trace_fmt = o.dump_trace_fmt,
+            .dump_trace_path = o.dump_trace_path,
+            .deadline_ns = o.deadline_ns,
+            .verbose = o.verbose,
+            .spec_path = o.spec.?,
+        });
+    }
     if (o.conform) {
         if (o.spec == null or o.trace == null) {
             if (o.json) return rep.failAt("config", 1, .{ .hint = "tlz conform -trace FILE SPEC" }, "Missing {s}.", .{if (o.trace == null) "trace file (-trace FILE)" else "spec file"});
@@ -1216,7 +1366,7 @@ fn realMain(init: std.process.Init) !u8 {
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
         defer pr.deinit();
-        return conform.run(a, io, &pr.p, .{ .trace = o.trace.?, .hidden = o.hidden, .stutter = o.stutter, .behavior = o.behavior, .limit = o.limit, .noconstraints = o.noconstraints, .json = o.json });
+        return conform.run(a, io, &pr.p, .{ .trace = o.trace.?, .hidden = o.hidden, .stutter = o.stutter, .behavior = o.behavior, .limit = o.limit, .noconstraints = o.noconstraints, .json = o.json, .live = &pr.live });
     }
     if (o.eval_mode) {
         if (o.spec == null or o.eval_expr == null) {
@@ -1374,6 +1524,9 @@ fn realMain(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (o.verdict) {
+        return runVerdict(init, &o, rep);
+    }
     if (o.simulate) {
         // Use compiled native simulation when explicitly requested (-compiled) or
         // when the requested step budget is large enough to amortize compilation.
@@ -1399,6 +1552,281 @@ fn realMain(init: std.process.Init) !u8 {
         return runInterp(a, io, &o, pr, .{ .budget = o.budget });
     }
     return hybrid(init, &o);
+}
+
+fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const t0 = std.Io.Timestamp.now(io, .awake);
+
+    if (o.no_witness) return rep.fail("config", 151, "--verdict cannot be combined with --no-witness", .{});
+    if (o.simulate) return rep.fail("config", 151, "--verdict requires exhaustive checking, not simulation", .{});
+    if (o.max_states != null or o.max_depth != null) return rep.fail("config", 151, "--verdict requires an unbounded exhaustive check (remove -maxstates / -maxdepth)", .{});
+
+    const is_tlz = if (o.spec) |sp| std.mem.endsWith(u8, sp, ".tlz") else false;
+    if (is_tlz) o.require_lock = true;
+    o.strict_pack = true;
+    o.no_witness = false;
+
+    const pr = try a.create(Prep);
+    const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
+    if (pc != 0) {
+        if (!o.json) std.debug.print("Verdict: SOME LAWS FAIL\n", .{});
+        return pc;
+    }
+    defer pr.deinit();
+
+    const sm: ?*const @import("tlz_lower.zig").SurfaceMap = if (pr.surface) |*s| s else null;
+
+    // 1. Witness reachability gate
+    const wts = try audit.checkWitnesses(a, io, pr, sm, null, o.deadline_ns);
+    for (wts) |wt| {
+        if (wt.status != .reachable) {
+            var obuf: [2048]u8 = undefined;
+            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            if (o.json) {
+                try ofw.interface.writeAll("{\"status\":\"audit-failed\",\"verdict\":\"SOME LAWS FAIL\",\"kind\":\"unreachable-witness\",\"witness\":");
+                try rt.jsonStr(&ofw.interface, wt.name);
+                try ofw.interface.print(",\"message\":\"witness '{s}' is not reachable (vacuous spec)\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ wt.name, rt.version, rt.schema });
+            } else {
+                try ofw.interface.print("Error: witness '{s}' is not reachable (vacuous spec)\nVerdict: SOME LAWS FAIL\n", .{wt.name});
+            }
+            try ofw.interface.flush();
+            return 15;
+        }
+    }
+
+    // 2. Full state-space verification + independent cross-check + dead-action gate
+    const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
+    var why: []const u8 = "";
+    const em = prep.emitZig(a, pr, &why);
+    if (em == null and pr.strict_pack_err) {
+        if (!o.json) std.debug.print("Verdict: SOME LAWS FAIL\n", .{});
+        return rep.fail("semantic", 150, "{s}", .{why});
+    }
+
+    var distinct: u64 = 0;
+    var generated: u64 = 0;
+    var depth: u64 = 0;
+    var cross_checked = false;
+    var used_compiled = false;
+    var path_str: []const u8 = "interp";
+    var dead_actions: [][]const u8 = &.{};
+
+    const can_compile = em != null and o.mode != .interp and cache.zigInPath(a, io, init.environ_map);
+    if (o.mode == .compiled and !can_compile) {
+        if (!o.json) std.debug.print("Verdict: SOME LAWS FAIL\n", .{});
+        if (em == null) return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ pr.spath, why });
+        return rep.fail("semantic", 150, "zig was not found in PATH; cannot build compiled checker", .{});
+    }
+
+    if (can_compile) {
+        const e = em.?;
+        const cache_dir = try cache.cacheDir(a, io, init.environ_map);
+        const hh = cache.cacheKey(e.code);
+        const hash: []const u8 = &hh;
+        const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, hash });
+        const cwd = std.Io.Dir.cwd();
+        var bin: ?[]const u8 = if (cache.exists(io, cached_bin)) cached_bin else null;
+        if (bin == null) {
+            cwd.createDirPath(io, cache_dir) catch {};
+            bin = try cache.buildBinary(a, io, cache_dir, hash, e, o.deadline_ns);
+        }
+        if (bin) |bpath| {
+            var sfx: [8]u8 = undefined;
+            cache.randomSuffix(io, &sfx);
+            const wd = try std.fmt.allocPrint(a, "{s}/verdict-{s}", .{ cache_dir, sfx });
+            try cwd.createDirPath(io, wd);
+            defer cwd.deleteTree(io, wd) catch {};
+            const cpath = try std.fmt.allocPrint(a, "{s}/consts.bin", .{wd});
+            try cwd.writeFile(io, .{ .sub_path = cpath, .data = e.blob });
+
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(a, &.{
+                bpath,
+                "-workers",
+                try std.fmt.allocPrint(a, "{d}", .{o.workers}),
+                "-consts",
+                cpath,
+                "-file",
+                pr.spath,
+                "-json",
+            });
+            if (pr.p.src_files.len > 1) for (pr.p.src_files[1..]) |f| try argv.appendSlice(a, &.{ "-file", f.path });
+            if (!o.fast) try argv.append(a, "-deterministic");
+            if (o.deadline_ns) |dl| {
+                const left = @max(0, dl - std.Io.Timestamp.now(io, .awake).nanoseconds);
+                try argv.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d:.3}", .{@as(f64, @floatFromInt(left)) / 1e9}) });
+            }
+
+            const rres = try std.process.run(a, io, .{ .argv = argv.items, .stdout_limit = .limited(8 << 20) });
+            const rc: u8 = switch (rres.term) {
+                .exited => |c| c,
+                else => 255,
+            };
+            const trimmed = std.mem.trim(u8, rres.stdout, " \t\r\n");
+            const last_line = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |nl| trimmed[nl + 1 ..] else trimmed;
+
+            if (rc != 97) {
+                if (rc != 0) {
+                    var obuf: [4096]u8 = undefined;
+                    var ofw = std.Io.File.stdout().writer(io, &obuf);
+                    if (o.json) {
+                        if (last_line.len >= 2 and last_line[0] == '{' and last_line[last_line.len - 1] == '}') {
+                            try ofw.interface.writeAll(last_line[0 .. last_line.len - 1]);
+                            try ofw.interface.writeAll(",\"verdict\":\"SOME LAWS FAIL\"}\n");
+                        } else {
+                            try ofw.interface.print("{{\"status\":\"error\",\"verdict\":\"SOME LAWS FAIL\",\"message\":\"compiled checker exited with code {d}\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rc, rt.version, rt.schema });
+                        }
+                    } else {
+                        try ofw.interface.print("Error: verification failed (exit {d})\n", .{rc});
+                        if (last_line.len > 0) try ofw.interface.print("{s}\n", .{last_line});
+                        try ofw.interface.writeAll("Verdict: SOME LAWS FAIL\n");
+                    }
+                    try ofw.interface.flush();
+                    return rc;
+                }
+
+                // Parse compiled stats
+                const parsed = std.json.parseFromSlice(std.json.Value, a, last_line, .{}) catch null;
+                if (parsed) |pv| if (pv.value == .object) {
+                    const obj = pv.value.object;
+                    if (obj.get("distinct")) |dv| if (dv == .integer and dv.integer >= 0) {
+                        distinct = @intCast(dv.integer);
+                    };
+                    if (obj.get("generated")) |gv| if (gv == .integer and gv.integer >= 0) {
+                        generated = @intCast(gv.integer);
+                    };
+                    if (obj.get("depth")) |dpv| if (dpv == .integer and dpv.integer >= 0) {
+                        depth = @intCast(dpv.integer);
+                    };
+                };
+                used_compiled = true;
+                path_str = "compiled";
+
+                // Independent cross-check with interpreter on tractable state spaces
+                const cross_limit: u64 = 50_000;
+                if (distinct <= cross_limit and o.auto_symmetry == false and o.auto_canonicalize == false and o.por == false) {
+                    const ires = try check.run(&pr.p, .{
+                        .threads = 1,
+                        .check_deadlock = pr.check_deadlock,
+                        .io = io,
+                        .live = live,
+                        .coverage = true,
+                        .deadline_ns = o.deadline_ns,
+                    });
+                    if (ires.outcome != .ok or ires.distinct != distinct or ires.generated != generated) {
+                        var obuf: [2048]u8 = undefined;
+                        var ofw = std.Io.File.stdout().writer(io, &obuf);
+                        if (o.json) {
+                            try ofw.interface.print(
+                                "{{\"status\":\"error\",\"verdict\":\"SOME LAWS FAIL\",\"kind\":\"cross-check-mismatch\",\"message\":\"compiled ({d} distinct, {d} generated) disagreed with interpreter ({d} distinct, {d} generated, outcome={s})\",\"version\":\"{s}\",\"schema\":{d}}}\n",
+                                .{ distinct, generated, ires.distinct, ires.generated, @tagName(ires.outcome), rt.version, rt.schema },
+                            );
+                        } else {
+                            try ofw.interface.print(
+                                "Error: independent cross-check mismatch! compiled=({d} distinct, {d} generated) vs interp=({d} distinct, {d} generated, outcome={s})\nVerdict: SOME LAWS FAIL\n",
+                                .{ distinct, generated, ires.distinct, ires.generated, @tagName(ires.outcome) },
+                            );
+                        }
+                        try ofw.interface.flush();
+                        return 255;
+                    }
+                    cross_checked = true;
+                    path_str = "compiled+interp";
+                    const da = try audit.deadActionsFromCoverage(a, pr, sm, ires.cov);
+                    dead_actions = da.dead;
+                } else {
+                    const da = try audit.checkDeadActions(a, io, pr, sm, cross_limit, o.deadline_ns);
+                    dead_actions = da.dead;
+                }
+            }
+        }
+    }
+
+    if (!used_compiled) {
+        const ires = try check.run(&pr.p, .{
+            .threads = o.workers,
+            .check_deadlock = pr.check_deadlock,
+            .io = io,
+            .live = live,
+            .coverage = true,
+            .deadline_ns = o.deadline_ns,
+        });
+        const code = format.exitCode(ires);
+        if (code != 0) {
+            const secs = format.secsSince(io, t0);
+            var obuf: [4096]u8 = undefined;
+            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            if (o.json) {
+                var jbuf: std.Io.Writer.Allocating = .init(a);
+                try format.jsonResult(a, &jbuf.writer, &pr.p, ires, false, .{ .path = "interp", .secs = secs, .spath = pr.spath });
+                const line = std.mem.trimEnd(u8, jbuf.written(), " \t\r\n");
+                if (line.len >= 2 and line[line.len - 1] == '}') {
+                    try ofw.interface.writeAll(line[0 .. line.len - 1]);
+                    try ofw.interface.writeAll(",\"verdict\":\"SOME LAWS FAIL\"}\n");
+                } else {
+                    try ofw.interface.writeAll(jbuf.written());
+                }
+            } else {
+                try ofw.interface.print("Error: verification failed ({s})\nVerdict: SOME LAWS FAIL\n", .{@tagName(ires.outcome)});
+            }
+            try ofw.interface.flush();
+            return code;
+        }
+        distinct = ires.distinct;
+        generated = ires.generated;
+        depth = ires.depth;
+        path_str = "interp";
+        const da = try audit.deadActionsFromCoverage(a, pr, sm, ires.cov);
+        dead_actions = da.dead;
+    }
+
+    // 3. Dead-action gate
+    if (dead_actions.len > 0) {
+        var obuf: [2048]u8 = undefined;
+        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        if (o.json) {
+            try ofw.interface.writeAll("{\"status\":\"audit-failed\",\"verdict\":\"SOME LAWS FAIL\",\"kind\":\"dead-actions\",\"deadActions\":[");
+            for (dead_actions, 0..) |dn, di| {
+                if (di > 0) try ofw.interface.writeByte(',');
+                try rt.jsonStr(&ofw.interface, dn);
+            }
+            try ofw.interface.print("],\"message\":\"{d} dead action(s) never fired\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ dead_actions.len, rt.version, rt.schema });
+        } else {
+            try ofw.interface.print("Error: {d} dead action(s) never fired:", .{dead_actions.len});
+            for (dead_actions) |dn| try ofw.interface.print(" {s}", .{dn});
+            try ofw.interface.writeAll("\nVerdict: SOME LAWS FAIL\n");
+        }
+        try ofw.interface.flush();
+        return 15;
+    }
+
+    // 4. All gates passed!
+    const secs = format.secsSince(io, t0);
+    var obuf: [4096]u8 = undefined;
+    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    const w = &ofw.interface;
+    if (o.json) {
+        try w.print(
+            "{{\"status\":\"ok\",\"verdict\":\"ALL LAWS CHECK\",\"locked\":{},\"strictPack\":{},\"crossChecked\":{},\"witnessesChecked\":{d},\"deadActions\":[],\"path\":\"{s}\",\"generated\":{d},\"distinct\":{d},\"depth\":{d},\"elapsed\":{d:.4},\"version\":\"{s}\",\"schema\":{d}}}\n",
+            .{ is_tlz, used_compiled, cross_checked, wts.len, path_str, generated, distinct, depth, secs, rt.version, rt.schema },
+        );
+    } else {
+        try w.writeAll("Verdict: ALL LAWS CHECK\n");
+        try w.print("  contract: {s}\n", .{if (is_tlz) "locked (.tlz.lock verified)" else "standalone (.tla)"});
+        try w.print("  packing:  {s}\n", .{if (used_compiled) "strict-pack ok (compiled)" else "interp"});
+        if (cross_checked) {
+            try w.print("  cross:    compiled == interp ({d} distinct, {d} generated, depth {d})\n", .{ distinct, generated, depth });
+        } else {
+            try w.print("  search:   {s} ({d} distinct, {d} generated, depth {d})\n", .{ path_str, distinct, generated, depth });
+        }
+        try w.print("  witness:  {d}/{d} reachable\n", .{ wts.len, wts.len });
+        try w.writeAll("  actions:  0 dead\n");
+        try w.print("Finished in {d:.2}s.\n", .{secs});
+    }
+    try w.flush();
+    return 0;
 }
 
 fn checkWitnessGate(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !?u8 {
