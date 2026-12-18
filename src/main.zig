@@ -648,7 +648,8 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     }
     const e = em.?;
 
-    const hh = cache.cacheKey(e.code);
+    const mcpu = cache.targetMcpu(init.environ_map);
+    const hh = cache.cacheKeyFor(e.code, mcpu);
     const hash: []const u8 = &hh;
     const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, hash });
     const cwd = std.Io.Dir.cwd();
@@ -698,7 +699,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         }
         const t0 = std.Io.Timestamp.now(io, .awake);
         cwd.createDirPath(io, cache_dir) catch {};
-        bin = try cache.buildBinary(a, io, cache_dir, hash, e, o.deadline_ns);
+        bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns);
         build_s = format.secsSince(io, t0);
         if (bin == null and o.deadline_ns != null and std.Io.Timestamp.now(io, .awake).nanoseconds >= o.deadline_ns.?) {
             return cache.timedOutBuilding(rep, o.json, budget_stats, format.secsSince(io, t_run));
@@ -1623,14 +1624,15 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     if (can_compile) {
         const e = em.?;
         const cache_dir = try cache.cacheDir(a, io, init.environ_map);
-        const hh = cache.cacheKey(e.code);
+        const mcpu = cache.targetMcpu(init.environ_map);
+        const hh = cache.cacheKeyFor(e.code, mcpu);
         const hash: []const u8 = &hh;
         const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, hash });
         const cwd = std.Io.Dir.cwd();
         var bin: ?[]const u8 = if (cache.exists(io, cached_bin)) cached_bin else null;
         if (bin == null) {
             cwd.createDirPath(io, cache_dir) catch {};
-            bin = try cache.buildBinary(a, io, cache_dir, hash, e, o.deadline_ns);
+            bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns);
         }
         if (bin) |bpath| {
             var sfx: [8]u8 = undefined;

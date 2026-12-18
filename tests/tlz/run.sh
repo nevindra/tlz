@@ -432,4 +432,39 @@ MCP_V="$(printf '%s\n%s\n%s\n' \
 echo "$MCP_V" | grep -q 'ALL LAWS CHECK'
 echo "$MCP_V" | grep -q 'Business Process'
 
+# Issue #80: primed variable in law without always_step: lowers cleanly as action property (no SIGSEGV)
+cat > "$TMP/PrimeLawOk.tlz" <<'EOF'
+spec PrimeLawOk:
+  const M = 2
+  state:
+    x : 0..M = 0
+  on inc:
+    when x < M
+    x += 1
+  law mono: x' >= x
+  check s: M = 2
+EOF
+for m in -interp -compiled; do
+  j_p=$("$TLZ" check -json -deadlock "$m" "$TMP/PrimeLawOk.tlz" | tail -1)
+  python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["distinct"]==3, d' "$j_p"
+done
+
+cat > "$TMP/PrimeLawBad.tlz" <<'EOF'
+spec PrimeLawBad:
+  const M = 2
+  state:
+    x : 0..M = 0
+  on inc:
+    when x < M
+    x += 1
+  law mono: x' <= x
+  check s: M = 2
+EOF
+set +e
+j_pb=$("$TLZ" check -json -deadlock -interp "$TMP/PrimeLawBad.tlz" | tail -1)
+rc=$?
+set -e
+test "$rc" -eq 13
+python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="action-property", d' "$j_pb"
+
 echo "ALL .tlz v0.7.0 END-TO-END TESTS PASSED!"

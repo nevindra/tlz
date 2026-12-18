@@ -14,6 +14,7 @@ const E = @import("eval.zig");
 const L = @import("liveness.zig");
 const G = @import("graph.zig");
 const rt = @import("rt.zig");
+const guard_vm = @import("guard_vm.zig");
 const Value = V.Value;
 
 pub const Options = struct {
@@ -137,7 +138,7 @@ const Replay = struct {
             const vals = try c.a.alloc(Value, c.next.len);
             for (vals, c.next) |*v, nv| v.* = nv.?;
             var ec: E.Ctx = undefined;
-            fp = try reducedFp(c.p, c.a, vals, c.level, &ec);
+            fp = try reducedFp(c.p, c.a, vals, c.level, &ec, null);
         }
         if (normFp(fp) != r.target) return;
         const out = try r.keep.alloc(Value, c.next.len);
@@ -293,6 +294,8 @@ const Shared = struct {
     /// through a gate (each worker's in_insert) that a grower closes
     growing: std.atomic.Value(bool) = .init(false),
     workers: []Worker = &.{},
+    /// Compiled linear bytecode for pure state invariants (null -> AST eval fallback).
+    inv_bc: []const ?guard_vm.Code = &.{},
     /// persistent worker pool synchronization across BFS levels
     level_barrier: rt.Barrier = .{},
     pool_stop: std.atomic.Value(bool) = .init(false),
@@ -374,13 +377,32 @@ fn reduced(p: *const E.Program) bool {
     return p.view != null or !p.sym.isEmpty() or p.dead_rules.len > 0;
 }
 
+const ViewCacheEntry = struct {
+    raw: u64 = 0,
+    canon: u64 = 0,
+};
+
 /// The fingerprint under VIEW / SYMMETRY / dead-variable canonicalization.
-fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, level: u32, err: *E.Ctx) !u64 {
+fn reducedFp(p: *const E.Program, a: std.mem.Allocator, vals: []const Value, level: u32, err: *E.Ctx, vcache: ?*[1024]ViewCacheEntry) !u64 {
     if (p.view) |vn| {
         err.* = E.Ctx{ .p = p, .a = a, .cur = vals, .next = &.{}, .level = level };
-        var k = try err.eval(vn, null);
-        if (!p.sym.isEmpty()) k = try Sym.canonicalValueGroup(a, k, p.sym);
+        const k = try err.eval(vn, null);
+        if (!p.sym.isEmpty()) {
+            const raw_v = V.hash(var_seed, k);
+            const raw_tag = if (raw_v == 0) @as(u64, 1) else raw_v;
+            if (vcache) |vc| {
+                const slot = &vc[@intCast(raw_tag & 1023)];
+                if (slot.raw == raw_tag) return slot.canon;
+                const canon_fp = try Sym.canonicalValueGroupFp(a, k, p.sym);
+                slot.* = .{ .raw = raw_tag, .canon = canon_fp };
+                return canon_fp;
+            }
+            return Sym.canonicalValueGroupFp(a, k, p.sym);
+        }
         return V.mix(fp_seed, V.hash(var_seed, k));
+    }
+    if (!p.sym.isEmpty() and p.dead_rules.len == 0) {
+        return Sym.canonicalGroupFp(a, vals, p.sym);
     }
     const s = if (!p.sym.isEmpty()) try Sym.canonicalGroup(a, vals, p.sym) else vals;
     var fp: u64 = fp_seed;
@@ -536,6 +558,8 @@ const Worker = struct {
     /// plain fingerprint (a state is reached, expanded and fairness-stepped
     /// to many times; its smallest image under the group costs |group| copies)
     rcache: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Direct-mapped cache from raw VIEW hash -> canonical SYMMETRY fingerprint.
+    vcache: [1024]ViewCacheEntry = @splat(.{}),
 
     succ_hidx: std.ArrayList(u32) = .empty,
     /// fill succ_h: there are fairness conditions
@@ -576,7 +600,7 @@ const Worker = struct {
         if (w.rcache.count() >= 65536) w.rcache.clearRetainingCapacity();
         const g = try w.rcache.getOrPut(alloc, raw);
         if (g.found_existing) return g.value_ptr.*;
-        const fp = reducedFp(w.sh.p, a, vals, level, ec) catch |e| {
+        const fp = reducedFp(w.sh.p, a, vals, level, ec, &w.vcache) catch |e| {
             _ = w.rcache.remove(raw);
             return e;
         };
@@ -737,10 +761,15 @@ const Worker = struct {
         var ic = E.Ctx{ .p = w.sh.p, .a = scratch, .cur = vals, .next = &.{}, .level = w.sh.level + 1 };
         // a stored state's errors have the key it was found with, which may still go down
         const stored: u64 = if (out) 0 else normFp(fp);
-        for (w.sh.p.invariants, w.sh.p.invariant_names) |inv, name| {
-            const ok = ic.evalBool(inv, null) catch |e| {
-                return w.invFailed(&ic, stored, e);
-            };
+        for (w.sh.p.invariants, w.sh.p.invariant_names, 0..) |inv, name, ii| {
+            const ok = if (ii < w.sh.inv_bc.len and w.sh.inv_bc[ii] != null)
+                guard_vm.evalBool(w.sh.inv_bc[ii].?, vals) orelse (ic.evalBool(inv, null) catch |e| {
+                    return w.invFailed(&ic, stored, e);
+                })
+            else
+                ic.evalBool(inv, null) catch |e| {
+                    return w.invFailed(&ic, stored, e);
+                };
             if (!ok) {
                 w.fail(.invariant, vals, name, fp, out, w.emitKey(), stored);
                 return true;
@@ -1596,7 +1625,12 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
 
     const workers = try pa.alloc(Worker, opts.threads);
     defer pa.free(workers);
-    var sh = Shared{ .p = p, .visited = &visited, .frontier = &.{}, .opts = opts, .nvars = nvars, .result = &res, .live = opts.live };
+    var bc_arena = std.heap.ArenaAllocator.init(pa);
+    defer bc_arena.deinit();
+    const inv_bc = try bc_arena.allocator().alloc(?guard_vm.Code, p.invariants.len);
+    for (p.invariants, inv_bc) |inv, *dst| dst.* = guard_vm.compilePred(bc_arena.allocator(), p, inv);
+
+    var sh = Shared{ .p = p, .visited = &visited, .frontier = &.{}, .opts = opts, .nvars = nvars, .result = &res, .live = opts.live, .inv_bc = inv_bc };
     sh.constrained = p.constraints.len > 0 or p.action_constraints.len > 0;
     sh.cov_on = opts.coverage;
     sh.merges = reduced(p);

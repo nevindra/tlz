@@ -33,6 +33,7 @@ const finite_sets_ext =
     \\    IF set = {} THEN base
     \\    ELSE LET x == CHOOSE x \in set : TRUE
     \\         IN op(x, FoldSet(op, base, set \ {x}))
+    \\ReduceSet(op(_, _), set, acc) == FoldSet(op, acc, set)
     \\SumSet(S) == FoldSet(LAMBDA x, y : x + y, 0, S)
     \\ProductSet(S) == FoldSet(LAMBDA x, y : x * y, 1, S)
     \\MapThenSumSet(op(_), S) == FoldSet(LAMBDA x, y : op(x) + y, 0, S)

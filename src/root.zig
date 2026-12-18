@@ -13,6 +13,7 @@ pub const cfg = @import("cfg.zig");
 pub const modules = @import("modules.zig");
 pub const value = @import("value.zig");
 pub const eval = @import("eval.zig");
+pub const guard_vm = @import("guard_vm.zig");
 pub const check = @import("check.zig");
 pub const compile = @import("compile.zig");
 pub const liveness = @import("liveness.zig");

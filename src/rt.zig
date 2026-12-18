@@ -3892,7 +3892,7 @@ pub const DenseVisited = struct {
     pub fn init(space: usize) !DenseVisited {
         const nwords = (space + 63) / 64;
         const w = try std.heap.page_allocator.alloc(std.atomic.Value(u64), nwords);
-        for (w) |*slot| slot.* = .init(0);
+        @memset(std.mem.sliceAsBytes(w), 0);
         return .{ .words = w };
     }
 
@@ -3907,6 +3907,16 @@ pub const DenseVisited = struct {
         const mask: u64 = @as(u64, 1) << @intCast(key & 63);
         if ((d.words[wi].load(.monotonic) & mask) != 0) return false;
         return (d.words[wi].fetchOr(mask, .monotonic) & mask) == 0;
+    }
+
+    /// Single-worker fast path: avoids locked atomic RMW instructions completely.
+    pub inline fn testAndSetSingle(d: *DenseVisited, key: usize) bool {
+        const wi = key >> 6;
+        const mask: u64 = @as(u64, 1) << @intCast(key & 63);
+        const cur = d.words[wi].raw;
+        if ((cur & mask) != 0) return false;
+        d.words[wi].raw = cur | mask;
+        return true;
     }
 };
 
@@ -4071,8 +4081,7 @@ pub fn Search(comptime S: type) type {
             out_states: std.ArrayList(S.State) = .empty,
             batch: [batch_cap]BatchItem = undefined,
             batch_len: usize = 0,
-            dense_batch: [batch_cap]DenseItem = undefined,
-            dense_len: usize = 0,
+            local_distinct: usize = 0,
             arena_states: usize = 0,
             generated: u64 = 0,
             successors: u64 = 0,
@@ -4090,8 +4099,8 @@ pub fn Search(comptime S: type) type {
             /// 0: searching; 1: replaying; 2: enumerating fairness action
             /// `fair_k` (liveness). One flag keeps the hot path's check as it was.
             mode: u8 = 0,
-            // liveness graph: the states expanded, with their edges
-            rec: G.Records = .{},
+            // liveness graph: the states expanded, with their edges (pruned when !S.has_graph)
+            rec: if (S.has_graph) G.Records else void = if (S.has_graph) .{} else {},
             succ: std.ArrayList(u64) = .empty,
             masks: std.ArrayList(u64) = .empty,
             pbits: []u64 = &.{},
@@ -4211,39 +4220,12 @@ pub fn Search(comptime S: type) type {
                 }
             }
 
-            fn flushDenseBatch(w: *Worker) !void {
+            inline fn flushLocalDistinct(w: *Worker) void {
                 if (comptime !has_dense) return;
-                const n = w.dense_len;
-                if (n == 0) return;
-                w.dense_len = 0;
-                const d = w.sh.dense.?;
-                const words = d.words;
-                for (w.dense_batch[0..n]) |item| {
-                    @prefetch(&words[item.dk >> 6], .{ .rw = .read, .locality = 1, .cache = .data });
+                if (w.local_distinct > 0) {
+                    _ = w.sh.dense.?.count.fetchAdd(w.local_distinct, .monotonic);
+                    w.local_distinct = 0;
                 }
-                var c = Ctx{ .a = w.arena.allocator() };
-                const saved_ctx = w.ctx;
-                w.ctx = &c;
-                defer w.ctx = saved_ctx;
-                var added: usize = 0;
-                for (w.dense_batch[0..n]) |*item| {
-                    if (!d.testAndSet(item.dk)) continue;
-                    added += 1;
-                    if (checkInv(&c, &item.st, w.from_next, item.changed) catch |e| {
-                        if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
-                        if (e == error.EvalFailed) {
-                            w.failEvalAt(Key.of(w.cur_idx, 0), 0);
-                            return e;
-                        }
-                        return e;
-                    }) |name| {
-                        if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
-                        w.fail(.invariant, item.st, name, 0, false, Key.of(w.cur_idx, 0), 0);
-                        return;
-                    }
-                    try w.out_states.append(pa, item.st);
-                }
-                if (added > 0) _ = d.count.fetchAdd(added, .monotonic);
             }
 
             fn allocBlock(w: *Worker) !*PartBlock {
@@ -4571,9 +4553,19 @@ pub fn Search(comptime S: type) type {
                 const cmask: u64 = comptime changedMask(same);
                 if (comptime has_dense) if (w.sh.use_dense) {
                     const dk = S.packDense(&st) orelse return error.DenseOverflow;
-                    w.dense_batch[w.dense_len] = .{ .dk = dk, .st = st, .changed = cmask };
-                    w.dense_len += 1;
-                    if (w.dense_len == batch_cap) try w.flushDenseBatch();
+                    const d = w.sh.dense.?;
+                    const won = if (w.sh.threads == 1) d.testAndSetSingle(dk) else d.testAndSet(dk);
+                    if (!won) return;
+                    w.local_distinct += 1;
+                    if (w.sh.opts.max_states != null and (w.local_distinct & 1023) == 0) {
+                        w.flushLocalDistinct();
+                    }
+                    if (try checkInv(w.ctx, &st, w.from_next, cmask)) |name| {
+                        w.flushLocalDistinct();
+                        w.fail(.invariant, st, name, 0, false, Key.of(w.cur_idx, 0), 0);
+                        return;
+                    }
+                    try w.out_states.append(pa, st);
                     return;
                 };
                 const fp = try w.fpOf(&st, same);
@@ -4918,7 +4910,10 @@ pub fn Search(comptime S: type) type {
 
                 if (comptime isFixedState(S.State)) if (sh.use_fixed_shards) {
                     const total = sh.fixed_total;
-                    const chunk: usize = @max(1, @min(256, total / (sh.threads * 8) + 1));
+                    const chunk: usize = if (sh.use_dense)
+                        @max(64, @min(4096, total / (sh.threads * 8) + 1))
+                    else
+                        @max(1, @min(256, total / (sh.threads * 8) + 1));
                     var cur_shard: usize = 0;
                     var expand_err: ?anyerror = null;
                     outer: while (!sh.stop.load(.acquire)) {
@@ -5008,11 +5003,11 @@ pub fn Search(comptime S: type) type {
                         }
                         return;
                     }
+                    if (comptime has_dense) if (sh.use_dense) {
+                        w.flushLocalDistinct();
+                        return;
+                    };
                     if (expand_err == null and !sh.stop.load(.acquire)) {
-                        if (comptime has_dense) if (sh.use_dense) {
-                            w.flushDenseBatch() catch |e| w.failed(e);
-                            return;
-                        };
                         if (sh.can_batch) w.flushBatch() catch |e| w.failed(e);
                     }
                     return;
@@ -5199,19 +5194,21 @@ pub fn Search(comptime S: type) type {
             if (comptime @hasDecl(S, "has_por") and S.has_por and !S.has_live) {
                 return runPor(opts);
             }
-            const can_dense = (comptime has_dense) and
-                S.sym_orbits.len == 0 and S.sym_maps.len == 0 and
-                S.cactive.len == 0 and S.aactive.len == 0 and
-                (opts.fast or opts.threads <= 1 or opts.max_states == null);
-            if (can_dense) {
-                const r = runMode(opts, true, false) catch |e| switch (e) {
-                    error.DenseOverflow => return runVisited(opts),
-                    else => return e,
-                };
-                if (r.outcome == .ok or r.outcome == .bound) return r;
-                var replay_opts = opts;
-                replay_opts.progress = false;
-                return runMode(replay_opts, false, true);
+            if (comptime has_dense) {
+                const can_dense =
+                    S.sym_orbits.len == 0 and S.sym_maps.len == 0 and
+                    S.cactive.len == 0 and S.aactive.len == 0 and
+                    (opts.fast or opts.threads <= 1 or opts.max_states == null);
+                if (can_dense) {
+                    const r = runMode(opts, true, false) catch |e| switch (e) {
+                        error.DenseOverflow => return runVisited(opts),
+                        else => return e,
+                    };
+                    if (r.outcome == .ok or r.outcome == .bound) return r;
+                    var replay_opts = opts;
+                    replay_opts.progress = false;
+                    return runMode(replay_opts, false, true);
+                }
             }
             return runVisited(opts);
         }
@@ -5626,7 +5623,7 @@ pub fn Search(comptime S: type) type {
             return runMode(opts, false, true);
         }
 
-        fn runMode(opts: RunOpts, comptime use_dense: bool, comptime keep_parents: bool) !Result(S) {
+        fn runMode(opts: RunOpts, comptime use_dense: bool, keep_parents: bool) !Result(S) {
             const threads = opts.threads;
             var res = Result(S){};
             const will_partitioned = (comptime isFixedState(S.State)) and !use_dense and !keep_parents and opts.fast and !S.has_graph and S.nacts == 0 and threads > 1 and threads <= Visited.num_shards;
@@ -5684,7 +5681,7 @@ pub fn Search(comptime S: type) type {
                 w.ctx = &c;
                 S.init(&c, w) catch |e| {
                     if (e != error.EvalFailed) return e;
-                    if (use_dense) w.flushDenseBatch() catch |fe| if (fe != error.EvalFailed) return fe;
+                    if (use_dense) w.flushLocalDistinct();
                     // an invariant of an initial state could not be evaluated: among the fails
                     if (settle(workers, &res).key != Key.none) {
                         if (res.outcome == .invariant) {
@@ -5701,9 +5698,7 @@ pub fn Search(comptime S: type) type {
                     res.err_line = c.err_line;
                     return res;
                 };
-                if (use_dense) w.flushDenseBatch() catch |e| {
-                    if (e != error.EvalFailed) return e;
-                };
+                if (use_dense) w.flushLocalDistinct();
                 _ = settle(workers, &res);
                 res.generated += w.generated;
                 w.generated = 0;
@@ -5757,10 +5752,16 @@ pub fn Search(comptime S: type) type {
                 var level_count: usize = 0;
                 if (use_fixed_shards) {
                     var total_n: usize = 0;
+                    const max_retain_bytes: usize = (64 << 20) / @max(threads, 1);
+                    const elem_sz: usize = @max(@sizeOf(S.State), 1);
                     for (workers, 0..) |*w, i| {
-                        prev_states[i].deinit(pa);
-                        prev_states[i] = w.out_states;
-                        w.out_states = .empty;
+                        std.mem.swap(std.ArrayList(S.State), &prev_states[i], &w.out_states);
+                        if (w.out_states.capacity * elem_sz > max_retain_bytes) {
+                            w.out_states.deinit(pa);
+                            w.out_states = .empty;
+                        } else {
+                            w.out_states.clearRetainingCapacity();
+                        }
                         w.out_fps.clearRetainingCapacity();
                         sh.fixed_shards[i] = prev_states[i].items;
                         total_n += prev_states[i].items.len;
@@ -5839,7 +5840,7 @@ pub fn Search(comptime S: type) type {
                     w.expanded = 0;
                     w.arena_states = 0;
                 }
-                if (threads == 1) {
+                if (threads == 1 or (use_dense and level_count < 4096)) {
                     workers[0].run();
                 } else {
                     sh.level_barrier.wait(opts.io, threads);

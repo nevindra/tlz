@@ -1618,6 +1618,7 @@ pub const Compiler = struct {
             if (try c.hoist(d, v, expect, G{ .d = d })) |x| return x;
         };
         if (args.len != d.params.len) return c.fail(n.line, "'{s}' takes {d} arguments", .{ d.name, d.params.len });
+        if (try c.tryCompileExtIntrinsic(n, d, args, env, path, expect)) |res| return res;
         if (d.fn_binds == null and c.recursive.contains(d)) return c.callRecOp(n, d, cenv, args, env, path);
         // (an operator given to a higher-order one may call that one again: only
         // its own body says that it is recursive)
@@ -1658,6 +1659,194 @@ pub const Compiler = struct {
         const body = try c.expr(d.body, e, path, expect);
         const lbl = try c.fresh("b");
         return c.typed(try c.pr("({s}: {{ {s}break :{s} {s}; }})", .{ lbl, decls.items, lbl, body.code }), body.ty);
+    }
+
+    /// Lowers standard CommunityModules (`FiniteSetsExt`, `SequencesExt`, `Folds`,
+    /// `Functions`) recursive higher-order fold/quantify idioms directly into inline
+    /// loops so external copies of `FiniteSetsExt.tla` / `SequencesExt.tla` compile
+    /// without hitting recursive higher-order monomorphization limits (#86).
+    fn isTrivialChooseArg(arg: *Node, env: Env) bool {
+        const body: *Node = switch (arg.data) {
+            .lambda => |d| if (d.params.len == 1) d.body else return false,
+            .ident => |x| switch (x.ref) {
+                .op => |d| if (d.params.len == 1) d.body else return false,
+                .local => |i| blk: {
+                    const f = lookup(env, i);
+                    if (f.b == .op and f.b.op.d.params.len == 1) break :blk f.b.op.d.body;
+                    return false;
+                },
+                else => return false,
+            },
+            else => return false,
+        };
+        return body.data == .choose and body.data.choose.body.data == .boolean and body.data.choose.body.data.boolean;
+    }
+
+    fn setSliceAndElem(c: *Compiler, line: u32, sx: Ex) Err!?struct { slice_code: []const u8, elem_ty: T } {
+        return switch (sx.ty.*) {
+            .set => |et| .{ .slice_code = sx.code, .elem_ty = et },
+            .bitset => |di| .{
+                .slice_code = if (c.final) try c.pr("(try ({s}).toSlice(c.a))", .{sx.code}) else "",
+                .elem_ty = c.doms.items[di].elem,
+            },
+            .any => .{
+                .slice_code = if (c.final) try c.pr("(try rt.asSet(c, {d}, {s}))", .{ line, sx.code }) else "",
+                .elem_ty = t_any,
+            },
+            .unknown => .{ .slice_code = "", .elem_ty = t_unknown },
+            else => null,
+        };
+    }
+
+    fn emitSetFoldLoop(
+        c: *Compiler,
+        n: *Node,
+        op_arg: *Node,
+        base_arg: *Node,
+        set_arg: *Node,
+        map_arg: ?*Node,
+        env: Env,
+        path: ?*const Path,
+        expect: ?T,
+    ) Err!?Ex {
+        const op_b = c.opBinding(n, op_arg, env) catch return null;
+        if (op_b.op.d.params.len != 2) return null;
+        const map_b: ?Binding = if (map_arg) |ma| (c.opBinding(n, ma, env) catch return null) else null;
+        if (map_b) |mb| if (mb.op.d.params.len != 1) return null;
+
+        const sx = try c.expr(set_arg, env, path, null);
+        const se = (try c.setSliceAndElem(n.line, sx)) orelse return null;
+        const bx = try c.expr(base_arg, env, path, expect);
+
+        const elem_nm = try c.fresh("e");
+        const acc_nm = try c.fresh("acc");
+
+        const item_ex: Ex = if (map_b) |mb|
+            try c.applyOp(n, mb.op.d, mb.op.env, &.{.{ .code = elem_nm, .ty = se.elem_ty }}, path, null)
+        else
+            .{ .code = elem_nm, .ty = se.elem_ty };
+
+        var acc_ty = try c.joinOpt(n.line, bx.ty, expect);
+        var step = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{ item_ex, .{ .code = acc_nm, .ty = acc_ty } }, path, expect);
+        const joined = try c.join(n.line, acc_ty, step.ty);
+        if (!tyEql(joined, acc_ty)) {
+            acc_ty = joined;
+            step = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{ item_ex, .{ .code = acc_nm, .ty = acc_ty } }, path, acc_ty);
+        }
+        if (acc_ty.* == .unknown) return try c.unknownEx(n, "FoldSet");
+        if (!c.final) return .{ .code = "", .ty = acc_ty };
+
+        const base_c = try c.coerce(base_arg.line, bx, acc_ty);
+        const step_c = try c.coerce(n.line, step, acc_ty);
+        const lbl = try c.fresh("b");
+        const sl_nm = try c.fresh("fs");
+        const idx_nm = try c.fresh("fi");
+        // Reverse iteration matches `LET x == CHOOSE x \in S : TRUE IN op(x, FoldSet(op, base, S \ {x}))`.
+        return .{
+            .code = try c.pr(
+                "({s}: {{ const {s} = {s}; var {s}: {s} = {s}; var {s}: usize = {s}.len; while ({s} > 0) {{ {s} -= 1; const {s} = {s}[{s}]; rt.touch({s}); {s} = {s}; }} break :{s} {s}; }})",
+                .{ lbl, sl_nm, se.slice_code, acc_nm, try c.zt(acc_ty), base_c.code, idx_nm, sl_nm, idx_nm, idx_nm, elem_nm, sl_nm, idx_nm, elem_nm, acc_nm, step_c.code, lbl, acc_nm },
+            ),
+            .ty = acc_ty,
+        };
+    }
+
+    fn tryCompileExtIntrinsic(c: *Compiler, n: *Node, d: *ast.Def, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!?Ex {
+        if (d.fn_binds != null or d.name.ptr == by_name.ptr) return null;
+        const is_rec = mentions(*Node, d.body, d);
+
+        // FoldSet(op(_, _), base, set)
+        if (std.mem.eql(u8, d.name, "FoldSet") and args.len == 3 and d.opParam(0) and !d.opParam(1) and !d.opParam(2) and is_rec) {
+            return c.emitSetFoldLoop(n, args[0], args[1], args[2], null, env, path, expect);
+        }
+        // ReduceSet(op(_, _), set, acc)
+        if (std.mem.eql(u8, d.name, "ReduceSet") and args.len == 3 and d.opParam(0) and !d.opParam(1) and !d.opParam(2) and is_rec) {
+            return c.emitSetFoldLoop(n, args[0], args[2], args[1], null, env, path, expect);
+        }
+        // MapThenFoldSet(op(_, _), base, f(_), choose(_), set)
+        if (std.mem.eql(u8, d.name, "MapThenFoldSet") and args.len == 5 and d.opParam(0) and d.opParam(2) and d.opParam(3) and is_rec) {
+            if (isTrivialChooseArg(args[3], env)) {
+                return c.emitSetFoldLoop(n, args[0], args[1], args[4], args[2], env, path, expect);
+            }
+        }
+        // Quantify(S, P(_)) == Cardinality({s \in S : P(s)})
+        if (std.mem.eql(u8, d.name, "Quantify") and args.len == 2 and !d.opParam(0) and d.opParam(1)) {
+            const op_b = c.opBinding(n, args[1], env) catch return null;
+            if (op_b.op.d.params.len != 1) return null;
+            const sx = try c.expr(args[0], env, path, null);
+            const se = (try c.setSliceAndElem(n.line, sx)) orelse return null;
+            const elem_nm = try c.fresh("q");
+            const pred = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{.{ .code = elem_nm, .ty = se.elem_ty }}, path, t_bool);
+            if (pred.ty.* != .boolean and pred.ty.* != .unknown and pred.ty.* != .any) return null;
+            if (!c.final) return .{ .code = "", .ty = t_int };
+            const pred_c = try c.coerce(n.line, pred, t_bool);
+            const lbl = try c.fresh("b");
+            const cnt = try c.fresh("cnt");
+            return .{
+                .code = try c.pr("({s}: {{ var {s}: i64 = 0; for ({s}) |{s}| {{ rt.touch({s}); if ({s}) {s} += 1; }} break :{s} {s}; }})", .{
+                    lbl, cnt, se.slice_code, elem_nm, elem_nm, pred_c.code, cnt, lbl, cnt,
+                }),
+                .ty = t_int,
+            };
+        }
+        // FoldLeft(op(_, _), base, seq)
+        if (std.mem.eql(u8, d.name, "FoldLeft") and args.len == 3 and d.opParam(0) and !d.opParam(1) and !d.opParam(2) and is_rec) {
+            const op_b = c.opBinding(n, args[0], env) catch return null;
+            if (op_b.op.d.params.len != 2) return null;
+            const sq = try c.seqArg(n, args[2], env, path, null);
+            const bx = try c.expr(args[1], env, path, expect);
+            const elem_nm = try c.fresh("e");
+            const acc_nm = try c.fresh("acc");
+            var acc_ty = try c.joinOpt(n.line, bx.ty, expect);
+            var step = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{ .{ .code = acc_nm, .ty = acc_ty }, .{ .code = elem_nm, .ty = c.elemOf(sq.ty) } }, path, expect);
+            const joined = try c.join(n.line, acc_ty, step.ty);
+            if (!tyEql(joined, acc_ty)) {
+                acc_ty = joined;
+                step = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{ .{ .code = acc_nm, .ty = acc_ty }, .{ .code = elem_nm, .ty = c.elemOf(sq.ty) } }, path, acc_ty);
+            }
+            if (acc_ty.* == .unknown) return try c.unknownEx(n, "FoldLeft");
+            if (!c.final) return .{ .code = "", .ty = acc_ty };
+            const base_c = try c.coerce(args[1].line, bx, acc_ty);
+            const step_c = try c.coerce(n.line, step, acc_ty);
+            const lbl = try c.fresh("b");
+            return .{
+                .code = try c.pr("({s}: {{ var {s}: {s} = {s}; for ({s}) |{s}| {{ rt.touch({s}); {s} = {s}; }} break :{s} {s}; }})", .{
+                    lbl, acc_nm, try c.zt(acc_ty), base_c.code, sq.code, elem_nm, elem_nm, acc_nm, step_c.code, lbl, acc_nm,
+                }),
+                .ty = acc_ty,
+            };
+        }
+        // FoldRight(op(_, _), seq, base)
+        if (std.mem.eql(u8, d.name, "FoldRight") and args.len == 3 and d.opParam(0) and !d.opParam(1) and !d.opParam(2) and is_rec) {
+            const op_b = c.opBinding(n, args[0], env) catch return null;
+            if (op_b.op.d.params.len != 2) return null;
+            const sq = try c.seqArg(n, args[1], env, path, null);
+            const bx = try c.expr(args[2], env, path, expect);
+            const elem_nm = try c.fresh("e");
+            const acc_nm = try c.fresh("acc");
+            var acc_ty = try c.joinOpt(n.line, bx.ty, expect);
+            var step = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{ .{ .code = elem_nm, .ty = c.elemOf(sq.ty) }, .{ .code = acc_nm, .ty = acc_ty } }, path, expect);
+            const joined = try c.join(n.line, acc_ty, step.ty);
+            if (!tyEql(joined, acc_ty)) {
+                acc_ty = joined;
+                step = try c.applyOp(n, op_b.op.d, op_b.op.env, &.{ .{ .code = elem_nm, .ty = c.elemOf(sq.ty) }, .{ .code = acc_nm, .ty = acc_ty } }, path, acc_ty);
+            }
+            if (acc_ty.* == .unknown) return try c.unknownEx(n, "FoldRight");
+            if (!c.final) return .{ .code = "", .ty = acc_ty };
+            const base_c = try c.coerce(args[2].line, bx, acc_ty);
+            const step_c = try c.coerce(n.line, step, acc_ty);
+            const lbl = try c.fresh("b");
+            const sl_nm = try c.fresh("fq");
+            const idx_nm = try c.fresh("fi");
+            return .{
+                .code = try c.pr(
+                    "({s}: {{ const {s} = {s}; var {s}: {s} = {s}; var {s}: usize = {s}.len; while ({s} > 0) {{ {s} -= 1; const {s} = {s}[{s}]; rt.touch({s}); {s} = {s}; }} break :{s} {s}; }})",
+                    .{ lbl, sl_nm, sq.code, acc_nm, try c.zt(acc_ty), base_c.code, idx_nm, sl_nm, idx_nm, idx_nm, elem_nm, sl_nm, idx_nm, elem_nm, acc_nm, step_c.code, lbl, acc_nm },
+                ),
+                .ty = acc_ty,
+            };
+        }
+        return null;
     }
 
     fn tryOutlineOp(c: *Compiler, d: *ast.Def, args: []*Node, env: Env, path: ?*const Path, expect: ?T) Err!?Ex {
@@ -2839,7 +3028,14 @@ pub const Compiler = struct {
                         }), .ty = vt };
                     },
                     .unknown => return c.unknownEx(n, "a function application"),
-                    else => return c.fail(n.line, "applying a {s}", .{try c.describe(f.ty)}),
+                    else => {
+                        // During inference, a variable holding a sentinel (e.g. NULL) may widen to
+                        // `any` once another branch assigns a function/record. In the final pass,
+                        // emit runtime `rt.valApply` so short-circuited guards (`f /= NULL /\ f[k]`) work.
+                        if (!c.final) return c.unknownEx(n, "a function application");
+                        const kv = try c.expr(x.args[0], env, path, null);
+                        return .{ .code = try c.pr("(try rt.valApply(c, {d}, {s}, {s}))", .{ n.line, try c.boxVal(f), try c.boxVal(kv) }), .ty = t_any };
+                    },
                 }
             },
             .dot => |x| {
@@ -2865,7 +3061,13 @@ pub const Compiler = struct {
                         }), .ty = ft.v };
                     },
                     .unknown => return c.unknownEx(n, "a record field"),
-                    else => return c.fail(n.line, "field .{s} of a {s}", .{ x.field, try c.describe(r.ty) }),
+                    else => {
+                        // Allow sentinel values (e.g. `msg = NULL` in Init, `msg' = [type |-> ...]` in Next)
+                        // to defer until type inference joins the variable into `any`, and allow
+                        // short-circuited dead guards (`msg /= NULL /\ msg.type = ...`) at runtime.
+                        if (!c.final) return c.unknownEx(n, "a record field");
+                        return .{ .code = try c.pr("(try rt.valField(c, {d}, {s}, {d}))", .{ n.line, try c.boxVal(r), x.id }), .ty = t_any };
+                    },
                 }
             },
             .except => |x| {
@@ -3635,6 +3837,47 @@ pub const Compiler = struct {
                     const d = c.doms.items[b.ty.dom_fn.dom];
                     const ft = try c.mk(.{ .func = .{ .k = d.elem, .v = b.ty.dom_fn.v } });
                     b = .{ .code = if (c.final) try c.pr("(try ({s}).toFn(c.a))", .{b.code}) else "", .ty = ft };
+                }
+                // Static non-variant record merge: `[a |-> 1] @@ [b |-> 2]` stays packed as a struct.
+                if (a.ty.* == .rec and b.ty.* == .rec and !isVariant(a.ty.rec) and !isVariant(b.ty.rec)) {
+                    var merged: std.ArrayList(RF) = .empty;
+                    for (a.ty.rec) |af| try merged.append(c.a, .{ .id = af.id, .ty = af.ty });
+                    for (b.ty.rec) |bf| {
+                        if (fieldIndex(a.ty.rec, bf.id) == null) try merged.append(c.a, .{ .id = bf.id, .ty = bf.ty });
+                    }
+                    std.mem.sort(RF, merged.items, {}, struct {
+                        fn lt(_: void, x: RF, y: RF) bool {
+                            return x.id < y.id;
+                        }
+                    }.lt);
+                    const res_ty = try c.recOrFunc(n.line, merged.items);
+                    if (!c.final) return .{ .code = "", .ty = res_ty };
+                    if (res_ty.* == .rec) {
+                        const lbl = try c.fresh("b");
+                        const an = try c.fresh("ra");
+                        const bn = try c.fresh("rb");
+                        var fields_buf: std.ArrayList(u8) = .empty;
+                        for (merged.items, 0..) |mf, mi| {
+                            if (mi > 0) try fields_buf.appendSlice(c.a, ", ");
+                            const src_name = if (fieldIndex(a.ty.rec, mf.id) != null) an else bn;
+                            const src_ty = if (fieldIndex(a.ty.rec, mf.id)) |ai_| a.ty.rec[ai_].ty else b.ty.rec[fieldIndex(b.ty.rec, mf.id).?].ty;
+                            const tgt_ty = if (fieldIndex(res_ty.rec, mf.id)) |ti| res_ty.rec[ti].ty else mf.ty;
+                            const fex = try c.coerce(n.line, .{ .code = try c.pr("{s}.@\"{s}\"", .{ src_name, c.name(mf.id) }), .ty = src_ty }, tgt_ty);
+                            try fields_buf.print(c.a, ".@\"{s}\" = {s}", .{ c.name(mf.id), fex.code });
+                        }
+                        const init_expr = try c.recInit(res_ty, merged.items, fields_buf.items);
+                        return .{
+                            .code = try c.pr("({s}: {{ const {s} = {s}; const {s} = {s}; rt.touch({s}); rt.touch({s}); break :{s} {s}; }})", .{
+                                lbl, an, a.code, bn, b.code, an, bn, lbl, init_expr,
+                            }),
+                            .ty = res_ty,
+                        };
+                    }
+                }
+                // Mixed record / function / tuple / boxed merge: fall back cleanly to `rt.valMerge`.
+                if (a.ty.* == .rec or b.ty.* == .rec or a.ty.* == .tuple or b.ty.* == .tuple) {
+                    if (!c.final) return .{ .code = "", .ty = t_any };
+                    return .{ .code = try c.pr("(try rt.valMerge(c, {d}, {s}, {s}))", .{ n.line, try c.boxVal(a), try c.boxVal(b) }), .ty = t_any };
                 }
                 const ty = try c.join(n.line, a.ty, b.ty);
                 if (ty.* == .unknown) return c.unknownEx(n, "@@");

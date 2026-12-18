@@ -88,8 +88,19 @@ pub fn cacheDir(a: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     return cache;
 }
 
-/// Computes the 128-bit hex cache key for emitted Zig source + embedded runtime + toolchain/platform.
+/// Target CPU tuning for locally cached compiled checkers (`-mcpu=native` by default;
+/// override with `TLZ_MCPU=baseline` if portable cached binaries are needed).
+pub fn targetMcpu(env: *const std.process.Environ.Map) []const u8 {
+    if (env.get("TLZ_MCPU")) |m| if (m.len > 0) return m;
+    return "native";
+}
+
+/// Computes the 128-bit hex cache key for emitted Zig source + embedded runtime + toolchain/platform/CPU.
 pub fn cacheKey(code: []const u8) [32]u8 {
+    return cacheKeyFor(code, "native");
+}
+
+pub fn cacheKeyFor(code: []const u8, mcpu: []const u8) [32]u8 {
     var dg: [32]u8 = undefined;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
     sha.update(rt.version);
@@ -99,6 +110,11 @@ pub fn cacheKey(code: []const u8) [32]u8 {
     sha.update(@tagName(builtin.os.tag));
     sha.update("-");
     sha.update(@tagName(builtin.cpu.arch));
+    sha.update("\x00");
+    sha.update(mcpu);
+    sha.update("\x00");
+    sha.update(builtin.cpu.model.name);
+    sha.update(std.mem.asBytes(&builtin.cpu.features.ints));
     sha.update("\x00");
     sha.update(code);
     sha.update("\x00");
@@ -352,19 +368,24 @@ const Watchdog = struct {
 };
 
 /// Builds the binary for spec.zig/rt.zig into `<cache>/<hash>/spec`; null if zig
-/// fails (or is killed at `deadline_ns`).
-pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, deadline_ns: ?i96) !?[]const u8 {
+/// fails (or is killed at `deadline_ns`). Shares `<cache>/zig-global` across distinct
+/// specs so Zig reuses compiled `std`/`compiler-rt` artifacts and targets `-mcpu=native`
+/// by default (override via `TLZ_MCPU`).
+pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, mcpu: []const u8, deadline_ns: ?i96) !?[]const u8 {
     const cwd = std.Io.Dir.cwd();
     var sfx: [8]u8 = undefined;
     randomSuffix(io, &sfx);
     const tmp = try std.fmt.allocPrint(a, "{s}/{s}.tmp-{s}", .{ cache, hash, sfx });
     const final = try std.fmt.allocPrint(a, "{s}/{s}", .{ cache, hash });
+    const global_cache = try std.fmt.allocPrint(a, "{s}/zig-global", .{cache});
+    const mcpu_flag = try std.fmt.allocPrint(a, "-mcpu={s}", .{mcpu});
     try cwd.createDirPath(io, tmp);
+    cwd.createDirPath(io, global_cache) catch {};
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/spec.zig", .{tmp}), .data = em.code });
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/rt.zig", .{tmp}), .data = @embedFile("rt.zig") });
     try cwd.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/graph.zig", .{tmp}), .data = @embedFile("graph.zig") });
     var child = std.process.spawn(io, .{
-        .argv = &.{ "zig", "build-exe", "-OReleaseFast", "-fstrip", "spec.zig" },
+        .argv = &.{ "zig", "build-exe", "-OReleaseFast", "-fstrip", mcpu_flag, "--global-cache-dir", global_cache, "spec.zig" },
         .cwd = .{ .path = tmp },
         .stdin = .ignore,
         .stdout = .ignore,

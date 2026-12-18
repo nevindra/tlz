@@ -554,12 +554,16 @@ fn runMutateCompiled(
     const blob = compile.constsBlob(&c, pr.check_deadlock) catch return null;
 
     const cache_dir = try cache.cacheDir(a, io, environ_map);
-    const hh = cache.cacheKey(code);
+    const mcpu = cache.targetMcpu(environ_map);
+    const hh = cache.cacheKeyFor(code, mcpu);
     const dir = try std.fmt.allocPrint(a, "{s}/mut_{s}", .{ cache_dir, &hh });
     const bin = try std.fmt.allocPrint(a, "{s}/spec", .{dir});
     const consts_path = try std.fmt.allocPrint(a, "{s}/consts.bin", .{dir});
+    const global_cache = try std.fmt.allocPrint(a, "{s}/zig-global", .{cache_dir});
+    const mcpu_flag = try std.fmt.allocPrint(a, "-mcpu={s}", .{mcpu});
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, dir);
+    cwd.createDirPath(io, global_cache) catch {};
     try cwd.writeFile(io, .{ .sub_path = consts_path, .data = blob });
 
     if (!cache.exists(io, bin)) {
@@ -572,7 +576,7 @@ fn runMutateCompiled(
 
         const emit_flag = try std.fmt.allocPrint(a, "-femit-bin={s}", .{bin});
         const bres = std.process.run(a, io, .{
-            .argv = &.{ "zig", "build-exe", "-OReleaseFast", spec_zig, emit_flag },
+            .argv = &.{ "zig", "build-exe", "-OReleaseFast", "-fstrip", mcpu_flag, "--global-cache-dir", global_cache, spec_zig, emit_flag },
         }) catch return null;
         if (bres.term != .exited or bres.term.exited != 0) return null;
     }

@@ -22,6 +22,8 @@ pub const Func = struct {
     /// interned key list (see `shapes`), 0 = not interned. Equal non-zero
     /// shapes mean equal keys; `keys` then points at the shared copy.
     shape: u32 = 0,
+    /// lazily cached 64-bit structural hash of (keys, vals); 0 = not yet computed.
+    val_hash: u64 = 0,
 };
 
 // ------------------------------------------------------------------ shapes
@@ -30,7 +32,23 @@ pub const Func = struct {
 // state stores a shape id instead of the keys, equal shapes skip the key
 // compare, and the keys' hash is computed once.
 
-pub const Shape = struct { keys: []const Value, khash: u64 };
+pub const Shape = struct { keys: []const Value, khash: u64, has_model_keys: bool = false };
+
+fn valueHasModel(v: Value) bool {
+    return switch (v) {
+        .model => true,
+        .boolean, .int, .str => false,
+        .set, .seq => |xs| blk: {
+            for (xs) |x| if (valueHasModel(x)) break :blk true;
+            break :blk false;
+        },
+        .func => |f| blk: {
+            for (f.keys) |k| if (valueHasModel(k)) break :blk true;
+            for (f.vals) |val| if (valueHasModel(val)) break :blk true;
+            break :blk false;
+        },
+    };
+}
 
 const shape_cap = 1 << 16; // ids; slots below are twice that
 const max_shape_keys = 64;
@@ -71,9 +89,13 @@ pub const shapes = struct {
         // keys may live in a per-state arena: copy them into the shared shape arena
         const sa = arena.allocator();
         const copy = sa.alloc(Value, ks.len) catch return 0;
-        for (copy, ks) |*d, k| d.* = copyTo(sa, k) catch return 0;
+        var has_mk = false;
+        for (copy, ks) |*d, k| {
+            d.* = copyTo(sa, k) catch return 0;
+            if (!has_mk and valueHasModel(d.*)) has_mk = true;
+        }
         const id = len;
-        list[id] = .{ .keys = copy, .khash = kh };
+        list[id] = .{ .keys = copy, .khash = kh, .has_model_keys = has_mk };
         len += 1;
         @atomicStore(u32, &slots[r.slot], id, .release);
         return id;
@@ -105,7 +127,7 @@ pub fn copyTo(a: std.mem.Allocator, v: Value) !Value {
             };
             const vs = try a.alloc(Value, f.vals.len);
             for (vs, f.vals) |*y, x| y.* = try copyTo(a, x);
-            g.* = .{ .keys = ks, .vals = vs, .shape = f.shape };
+            g.* = .{ .keys = ks, .vals = vs, .shape = f.shape, .val_hash = f.val_hash };
             break :blk .{ .func = g };
         },
     };
@@ -355,23 +377,62 @@ pub inline fn mix(h: u64, x: u64) u64 {
     return z ^ (z >> 31);
 }
 
+const scalar_lut_len = 2048;
+
+const str_hash_lut: [scalar_lut_len]u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [scalar_lut_len]u64 = undefined;
+    for (0..scalar_lut_len) |i| t[i] = mix(0x5354_5231_9e37_79b9, @as(u64, i));
+    break :blk t;
+};
+
+const model_hash_lut: [scalar_lut_len]u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [scalar_lut_len]u64 = undefined;
+    for (0..scalar_lut_len) |i| t[i] = mix(0x4d4f_4431_bf58_476d, @as(u64, i));
+    break :blk t;
+};
+
+pub inline fn strHash(id: u32) u64 {
+    return if (id < scalar_lut_len) str_hash_lut[id] else mix(0x5354_5231_9e37_79b9, id);
+}
+
+pub inline fn modelHash(id: u32) u64 {
+    return if (id < scalar_lut_len) model_hash_lut[id] else mix(0x4d4f_4431_bf58_476d, id);
+}
+
+/// Cached structural 64-bit hash of an immutable `Func` (keys + vals).
+/// Race-free across worker threads because `Func` is immutable and every thread
+/// computes the identical non-zero hash.
+pub fn funcHash(f: *const Func) u64 {
+    const mf: *Func = @constCast(f);
+    const cached = @atomicLoad(u64, &mf.val_hash, .monotonic);
+    if (cached != 0) return cached;
+    var h = mix(0x4655_4e43_94d0_49bb, if (f.shape != 0) shapes.get(f.shape).khash else keysHash(f.keys));
+    for (f.vals) |x| h = hash(h, x);
+    const res = if (h == 0) 1 else h;
+    @atomicStore(u64, &mf.val_hash, res, .monotonic);
+    return res;
+}
+
 pub fn hash(h0: u64, v: Value) u64 {
-    const tag: u64 = @backingInt(std.meta.activeTag(v));
-    var h = mix(h0, tag + 0x51);
     switch (v) {
-        .boolean => |b| h = mix(h, @intFromBool(b)),
-        .int => |x| h = mix(h, @bitCast(x)),
-        .str, .model => |x| h = mix(h, x),
-        .set, .seq => |xs| {
-            h = mix(h, xs.len);
+        .boolean => |b| return mix(h0, if (b) 0x1111_2222_3333_4444 else 0x5555_6666_7777_8888),
+        .int => |x| return mix(mix(h0, 0x2222_3333_4444_5555), @bitCast(x)),
+        .str => |x| return mix(h0, strHash(x)),
+        .model => |x| return mix(h0, modelHash(x)),
+        .set => |xs| {
+            var h = mix(h0, 0x5345_5400_0000_0000 +% xs.len);
             for (xs) |x| h = hash(h, x);
+            return h;
         },
-        .func => |f| {
-            h = mix(h, if (f.shape != 0) shapes.get(f.shape).khash else keysHash(f.keys));
-            for (f.vals) |x| h = hash(h, x);
+        .seq => |xs| {
+            var h = mix(h0, 0x5345_5100_0000_0000 +% xs.len);
+            for (xs) |x| h = hash(h, x);
+            return h;
         },
+        .func => |f| return mix(h0, funcHash(f)),
     }
-    return h;
 }
 
 // ------------------------------------------------------------- serialization

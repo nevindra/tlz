@@ -1498,6 +1498,76 @@ const Lowerer = struct {
             else => false,
         };
     }
+
+    fn hasPrimedExpr(e: *const P.Expr) bool {
+        return switch (e.data) {
+            .prime => true,
+            .num, .boolean, .str, .sym, .ident => false,
+            .unop => |u| hasPrimedExpr(u.e),
+            .binop => |b| hasPrimedExpr(b.l) or hasPrimedExpr(b.r),
+            .if_then_else => |x| hasPrimedExpr(x.c) or hasPrimedExpr(x.t) or hasPrimedExpr(x.e),
+            .let_expr => |le| hasPrimedExpr(le.val) or hasPrimedExpr(le.body),
+            .quant => |q| blk: {
+                for (q.binds) |bp| if (hasPrimedExpr(bp.domain)) break :blk true;
+                break :blk hasPrimedExpr(q.body);
+            },
+            .agg => |ag| blk: {
+                if (ag.direct) |d| if (hasPrimedExpr(d)) break :blk true;
+                if (ag.expr) |ex| if (hasPrimedExpr(ex)) break :blk true;
+                for (ag.binds) |bp| if (hasPrimedExpr(bp.domain)) break :blk true;
+                if (ag.filter) |fl| if (hasPrimedExpr(fl)) break :blk true;
+                break :blk false;
+            },
+            .set_lit => |xs| blk: {
+                for (xs) |x| if (hasPrimedExpr(x)) break :blk true;
+                break :blk false;
+            },
+            .set_comp => |sc| blk: {
+                if (hasPrimedExpr(sc.expr)) break :blk true;
+                for (sc.binds) |bp| if (hasPrimedExpr(bp.domain)) break :blk true;
+                if (sc.filter) |fl| if (hasPrimedExpr(fl)) break :blk true;
+                break :blk false;
+            },
+            .seq_lit => |xs| blk: {
+                for (xs) |x| if (hasPrimedExpr(x)) break :blk true;
+                break :blk false;
+            },
+            .map_lit => |ms| blk: {
+                for (ms) |m| if (hasPrimedExpr(m.key) or hasPrimedExpr(m.val)) break :blk true;
+                break :blk false;
+            },
+            .map_comp => |mc| blk: {
+                if (hasPrimedExpr(mc.key) or hasPrimedExpr(mc.val)) break :blk true;
+                for (mc.binds) |bp| if (hasPrimedExpr(bp.domain)) break :blk true;
+                if (mc.filter) |fl| if (hasPrimedExpr(fl)) break :blk true;
+                break :blk false;
+            },
+            .rec_lit => |rc| blk: {
+                if (rc.spread) |sp| if (hasPrimedExpr(sp)) break :blk true;
+                for (rc.fields) |fl| if (hasPrimedExpr(fl.val)) break :blk true;
+                break :blk false;
+            },
+            .tuple_lit => |xs| blk: {
+                for (xs) |x| if (hasPrimedExpr(x)) break :blk true;
+                break :blk false;
+            },
+            .call => |cl| blk: {
+                if (hasPrimedExpr(cl.callee)) break :blk true;
+                for (cl.args) |ag| if (hasPrimedExpr(ag.val)) break :blk true;
+                break :blk false;
+            },
+            .field => |fl| hasPrimedExpr(fl.target),
+            .index => |ix| hasPrimedExpr(ix.target) or hasPrimedExpr(ix.idx),
+            .match_expr => |mx| blk: {
+                if (hasPrimedExpr(mx.scrutinee)) break :blk true;
+                for (mx.arms) |arm| {
+                    if (arm.guard) |g| if (hasPrimedExpr(g)) break :blk true;
+                    if (hasPrimedExpr(arm.body)) break :blk true;
+                }
+                break :blk false;
+            },
+        };
+    }
 };
 
 pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]const u8, diag: *Diag) Err!Lowered {
@@ -1676,7 +1746,7 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     for (cs.laws) |lw| {
         try law_names.append(a, lw.name);
         const bs = try l.lowerExpr(lw.body, null);
-        if (lw.always_step) {
+        if (lw.always_step or (!Lowerer.isTemporalExpr(lw.body) and Lowerer.hasPrimedExpr(lw.body))) {
             try defs.print(a, "{s} == [][{s}]_vars\n", .{ lw.name, bs });
             try prop_names.append(a, lw.name);
         } else if (Lowerer.isTemporalExpr(lw.body)) {

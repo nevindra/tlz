@@ -1153,6 +1153,7 @@ pub const Ctx = struct {
 
     fn readVar(c: *Ctx, n: *Node, i: u32) Error!Value {
         if (c.init_mode or c.primed) {
+            if (i >= c.next.len) return c.fail(n, "primed variable '{s}' cannot be evaluated in a state invariant (use PROPERTY [][...]_vars or always_step:)", .{c.p.var_names[i]});
             c.next_reads +%= 1;
             return c.next[i] orelse {
                 c.unassigned = true;

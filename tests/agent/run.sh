@@ -594,5 +594,64 @@ jcheck "cli: tlz sim subcommand works with -num/-depth/-seed" 'r["status"] == "o
 jcheck "cli: removed --parse flag rejected with exit 151" 'r["status"] == "setup-error" and r["kind"] == "config" and code == 151' "$T" -json --parse "$ASDIR/PorCounters.tla"
 jcheck "cli: removed -stats flag rejected with exit 151" 'r["status"] == "setup-error" and r["kind"] == "config" and code == 151' "$T" -json -stats "$ASDIR/PorCounters.tla"
 
+# Issue #86: sentinel+record, @@ on records/mixed maps, and external CommunityModules FiniteSetsExt/SequencesExt intrinsics
+I86DIR="$ASDIR/i86"
+mkdir -p "$I86DIR"
+cat > "$I86DIR/SentinelRec.tla" <<'EOF'
+---- MODULE SentinelRec ----
+CONSTANT NULL
+VARIABLE msg
+Init == msg = NULL
+Next == \/ (msg = NULL /\ msg' = [type |-> "Ping", src |-> 1])
+        \/ (msg /= NULL /\ msg.type = "Ping" /\ msg' = NULL)
+Inv == msg = NULL \/ (msg.type = "Ping" /\ msg.src = 1)
+====
+EOF
+printf 'CONSTANT NULL = NULL\nINIT Init\nNEXT Next\nINVARIANT Inv\n' > "$I86DIR/SentinelRec.cfg"
+jcheck "issue #86: sentinel + record compiles cleanly" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 2 and r["generated"] == 3 and code == 0' "$T" -json -deadlock -compiled "$I86DIR/SentinelRec.tla"
+
+cat > "$I86DIR/RecMerge.tla" <<'EOF'
+---- MODULE RecMerge ----
+EXTENDS Integers, TLC
+VARIABLE r
+Init == r = [a |-> 1] @@ [b |-> 2]
+Next == \/ (r.a < 3 /\ r' = ("a" :> (r.a + 1)) @@ r)
+        \/ (r.b < 3 /\ r' = [b |-> r.b + 1] @@ r)
+Inv == r.a >= 1 /\ r.a <= 3 /\ r.b >= 2 /\ r.b <= 3
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$I86DIR/RecMerge.cfg"
+jcheck "issue #86: @@ on records and mixed maps compiles cleanly" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 6 and r["generated"] == 8 and code == 0' "$T" -json -deadlock -compiled "$I86DIR/RecMerge.tla"
+
+cat > "$I86DIR/FiniteSetsExt.tla" <<'EOF'
+---- MODULE FiniteSetsExt ----
+EXTENDS Integers, FiniteSets
+RECURSIVE MapThenFoldSet(_, _, _, _, _)
+MapThenFoldSet(op(_, _), base, f(_), choose(_), S) ==
+    IF S = {} THEN base
+    ELSE LET x == choose(S)
+         IN op(f(x), MapThenFoldSet(op, base, f, choose, S \ {x}))
+FoldSet(op(_, _), base, S) == MapThenFoldSet(op, base, LAMBDA x: x, LAMBDA s: CHOOSE x \in s: TRUE, S)
+ReduceSet(op(_, _), S, acc) == FoldSet(op, acc, S)
+SumSet(S) == FoldSet(LAMBDA x, y: x + y, 0, S)
+Quantify(S, P(_)) == MapThenFoldSet(LAMBDA x, y: x + y, 0, LAMBDA x: IF P(x) THEN 1 ELSE 0, LAMBDA s: CHOOSE x \in s: TRUE, S)
+====
+EOF
+cat > "$I86DIR/ExtFolds.tla" <<'EOF'
+---- MODULE ExtFolds ----
+EXTENDS Integers, Sequences, FiniteSets, FiniteSetsExt, SequencesExt
+VARIABLES s, q
+Init == s = {} /\ q = <<>>
+Next == \/ (\E x \in 1..3 : x \notin s /\ s' = s \cup {x} /\ q' = Append(q, x))
+        \/ (s /= {} /\ s' = {} /\ q' = <<>>)
+Inv == SumSet(s) = FoldLeft(LAMBDA a, b: a + b, 0, q)
+    /\ SumSet(s) = FoldRight(LAMBDA a, b: a + b, q, 0)
+    /\ SumSet(s) = ReduceSet(LAMBDA a, b: a + b, s, 0)
+    /\ Quantify(s, LAMBDA x: x >= 2) <= Cardinality(s)
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$I86DIR/ExtFolds.cfg"
+jcheck "issue #86: external CommunityModules FiniteSetsExt/SequencesExt compiles cleanly" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 16 and r["generated"] == 31 and code == 0' "$T" -json -deadlock -compiled "$I86DIR/ExtFolds.tla"
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail
