@@ -309,11 +309,57 @@ pub fn WideBitSet(comptime E: type, comptime dom_ptr: *const []const E, comptime
         const table_mask = table_cap - 1;
         var idx_table: [table_cap]u16 = @splat(0xffff);
 
+        inline fn fastKeyHash(x: E) u64 {
+            const ti = @typeInfo(E);
+            if (comptime ti == .@"struct") {
+                const s = ti.@"struct";
+                comptime var all_scalar = true;
+                inline for (s.field_types) |FT| {
+                    const fti = @typeInfo(FT);
+                    if (fti != .bool and fti != .int and fti != .@"enum") all_scalar = false;
+                }
+                if (comptime all_scalar) {
+                    const primes = [_]u64{
+                        0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9, 0x94d049bb133111eb, 0x517cc1b727220a95,
+                        0x2545f4914f6cdd1d, 0xd6e8feb86659fd93, 0xa0761d6478bd642f, 0xe7037ed1a0b428db,
+                    };
+                    var acc: u64 = 0;
+                    if (comptime @hasField(E, "$has")) {
+                        acc ^= @as(u64, x.@"$has") *% primes[0];
+                        inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                            if (comptime i == 0) continue;
+                            if (present(E, x, i)) {
+                                const fv: u64 = switch (@typeInfo(FT)) {
+                                    .bool => @intFromBool(@field(x, f)),
+                                    .int => |ii| if (ii.signedness == .signed) @bitCast(@as(i64, @field(x, f))) else @as(u64, @field(x, f)),
+                                    .@"enum" => @backingInt(@field(x, f)),
+                                    else => unreachable,
+                                };
+                                acc ^= fv *% primes[i % primes.len];
+                            }
+                        }
+                    } else {
+                        inline for (s.field_names, s.field_types, 0..) |f, FT, i| {
+                            const fv: u64 = switch (@typeInfo(FT)) {
+                                .bool => @intFromBool(@field(x, f)),
+                                .int => |ii| if (ii.signedness == .signed) @bitCast(@as(i64, @field(x, f))) else @as(u64, @field(x, f)),
+                                .@"enum" => @backingInt(@field(x, f)),
+                                else => unreachable,
+                            };
+                            acc ^= fv *% primes[i % primes.len];
+                        }
+                    }
+                    return ((acc ^ (acc >> 32)) *% 0x9e3779b97f4a7c15) >> 32;
+                }
+            }
+            return hash(E, 0x517cc1b7, x);
+        }
+
         pub fn initIndex() void {
             @memset(&idx_table, 0xffff);
             const dom = dom_ptr.*;
             for (dom, 0..) |x, i| {
-                var slot: usize = @intCast(hash(E, 0x517cc1b7, x) & table_mask);
+                var slot: usize = @intCast(fastKeyHash(x) & table_mask);
                 while (idx_table[slot] != 0xffff) slot = (slot + 1) & table_mask;
                 idx_table[slot] = @intCast(i);
             }
@@ -342,7 +388,7 @@ pub fn WideBitSet(comptime E: type, comptime dom_ptr: *const []const E, comptime
         }
         pub inline fn lookup(x: E) ?usize {
             const dom = dom_ptr.*;
-            var slot: usize = @intCast(hash(E, 0x517cc1b7, x) & table_mask);
+            var slot: usize = @intCast(fastKeyHash(x) & table_mask);
             while (true) : (slot = (slot + 1) & table_mask) {
                 const id = idx_table[slot];
                 if (id == 0xffff) return null;
@@ -830,6 +876,10 @@ pub inline fn asInt(c: *Ctx, line: u32, v: Val) error{EvalFailed}!i64 {
     return if (v == .int) v.int else c.fail(line, "expected an integer");
 }
 
+pub inline fn asStr(c: *Ctx, line: u32, v: Val) error{EvalFailed}!Str {
+    return if (v == .str) v.str else c.fail(line, "expected a string");
+}
+
 pub inline fn asSet(c: *Ctx, line: u32, v: Val) error{EvalFailed}![]const Val {
     return if (v == .set) v.set else c.fail(line, "expected a set");
 }
@@ -1209,6 +1259,41 @@ pub inline fn mix(h: u64, x: u64) u64 {
     return z ^ (z >> 31);
 }
 
+fn isFlatHashable(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => true,
+        .array => |arr| isFlatHashable(arr.child) and @sizeOf(T) == arr.len * @sizeOf(arr.child),
+        .@"struct" => |s| blk: {
+            if (isBoundedSeq(T) or @hasField(T, "$has")) break :blk false;
+            var sum: usize = 0;
+            for (s.field_types) |FT| {
+                if (!isFlatHashable(FT)) break :blk false;
+                sum += @sizeOf(FT);
+            }
+            break :blk sum == @sizeOf(T);
+        },
+        else => false,
+    };
+}
+
+inline fn hashFlatBytes(h: u64, bytes: []const u8) u64 {
+    var x = h;
+    var i: usize = 0;
+    while (i + 8 <= bytes.len) : (i += 8) {
+        x = mix(x, std.mem.readInt(u64, bytes[i..][0..8], .little));
+    }
+    if (i < bytes.len) {
+        var tail: u64 = 0;
+        var sh: u6 = 0;
+        while (i < bytes.len) : (i += 1) {
+            tail |= @as(u64, bytes[i]) << sh;
+            sh +%= 8;
+        }
+        x = mix(x, tail);
+    }
+    return x;
+}
+
 pub fn hash(comptime T: type, h: u64, v: T) u64 {
     switch (@typeInfo(T)) {
         .bool => return mix(h, @intFromBool(v)),
@@ -1233,6 +1318,9 @@ pub fn hash(comptime T: type, h: u64, v: T) u64 {
             if (comptime isEnumStr(T)) return mix(h, v.idx);
             if (comptime isBitSet(T)) return mix(h, @as(u64, v.bits) ^ 0x9e3779b97f4a7c15);
             if (comptime isDomFn(T)) {
+                if (comptime isFlatHashable(T)) {
+                    return hashFlatBytes(mix(h, T.dom_len), std.mem.asBytes(&v));
+                }
                 var x = mix(h, T.dom_len);
                 for (v.vals) |e| x = hash(T.ValT, x, e);
                 return x;

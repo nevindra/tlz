@@ -369,11 +369,52 @@ const Watchdog = struct {
     }
 };
 
+/// Extracts the first meaningful compiler error line from `zig build-exe` stderr,
+/// stripping ANSI escapes and temporary build directory prefixes.
+fn firstZigError(a: std.mem.Allocator, raw: []const u8, tmp_prefix: []const u8) ?[]const u8 {
+    if (raw.len == 0) return null;
+    // Strip ANSI escape sequences into a scratch buffer
+    var clean: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
+            i += 2;
+            while (i < raw.len and raw[i] != 'm') : (i += 1) {}
+            if (i < raw.len) i += 1;
+            continue;
+        }
+        clean.append(a, raw[i]) catch return null;
+        i += 1;
+    }
+    var fallback: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, clean.items, '\n');
+    while (it.next()) |line0| {
+        var line = std.mem.trim(u8, line0, " \t\r");
+        if (line.len == 0) continue;
+        if (tmp_prefix.len > 0 and std.mem.startsWith(u8, line, tmp_prefix)) {
+            line = line[tmp_prefix.len..];
+            if (line.len > 0 and (line[0] == '/' or line[0] == '\\')) line = line[1..];
+        }
+        if (fallback == null) fallback = line;
+        if (std.mem.indexOf(u8, line, ": error:") != null or std.mem.startsWith(u8, line, "error:")) {
+            const cap = @min(line.len, 400);
+            return a.dupe(u8, line[0..cap]) catch null;
+        }
+    }
+    if (fallback) |fb| {
+        const cap = @min(fb.len, 400);
+        return a.dupe(u8, fb[0..cap]) catch null;
+    }
+    return null;
+}
+
 /// Builds the binary for spec.zig/rt.zig into `<cache>/<hash>/spec`; null if zig
 /// fails (or is killed at `deadline_ns`). Shares `<cache>/zig-global` across distinct
 /// specs so Zig reuses compiled `std`/`compiler-rt` artifacts and targets `-mcpu=native`
-/// by default (override via `TLZ_MCPU`).
-pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, mcpu: []const u8, deadline_ns: ?i96) !?[]const u8 {
+/// by default (override via `TLZ_MCPU`). When `err_out` is non-null and the build fails,
+/// it receives the first Zig compiler error line captured from stderr.
+pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, mcpu: []const u8, deadline_ns: ?i96, err_out: ?*?[]const u8) !?[]const u8 {
+    if (err_out) |eo| eo.* = null;
     const cwd = std.Io.Dir.cwd();
     var sfx: [8]u8 = undefined;
     randomSuffix(io, &sfx);
@@ -391,18 +432,51 @@ pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []
         .cwd = .{ .path = tmp },
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .ignore,
+        .stderr = .pipe,
     }) catch {
         cwd.deleteTree(io, tmp) catch {};
         return null;
     };
     var dog = Watchdog{ .io = io, .pid = child.id.?, .deadline_ns = deadline_ns };
     const dog_t: ?std.Thread = if (deadline_ns != null) std.Thread.spawn(.{}, Watchdog.run, .{&dog}) catch null else null;
+    var stderr_buf: std.ArrayList(u8) = .empty;
+    if (child.stderr) |ef| {
+        var rbuf: [4096]u8 = undefined;
+        var rr = ef.reader(io, &rbuf);
+        while (true) {
+            const chunk = rr.interface.takeDelimiterInclusive('\n') catch |e| switch (e) {
+                error.EndOfStream => blk: {
+                    const rem = rr.interface.buffered();
+                    if (rem.len > 0 and stderr_buf.items.len < 16384) {
+                        const take = @min(rem.len, 16384 - stderr_buf.items.len);
+                        stderr_buf.appendSlice(a, rem[0..take]) catch {};
+                    }
+                    break :blk null;
+                },
+                error.StreamTooLong => {
+                    const rem = rr.interface.buffered();
+                    if (rem.len > 0 and stderr_buf.items.len < 16384) {
+                        const take = @min(rem.len, 16384 - stderr_buf.items.len);
+                        stderr_buf.appendSlice(a, rem[0..take]) catch {};
+                    }
+                    rr.interface.tossBuffered();
+                    continue;
+                },
+                else => break,
+            };
+            const line = chunk orelse break;
+            if (stderr_buf.items.len < 16384) {
+                const take = @min(line.len, 16384 - stderr_buf.items.len);
+                stderr_buf.appendSlice(a, line[0..take]) catch {};
+            }
+        }
+    }
     const term = child.wait(io);
     dog.done.store(true, .release);
     if (dog_t) |t| t.join();
     const ok = childCode(try term) == 0;
     if (!ok) {
+        if (err_out) |eo| eo.* = firstZigError(a, stderr_buf.items, tmp);
         cwd.deleteTree(io, tmp) catch {};
         return null;
     }

@@ -130,7 +130,7 @@ the interpreter past `-budget` because compilation was unavailable).
 | `incomplete` | 98 | stopped at a bound, no error found so far | `reason`: `maxstates`, `maxdepth`, `timeout`, `maxmem` (`peakRssBytes`, `maxMemBytes`); `hint` |
 | `incomplete` | 99 | `-interp -budget` ran out | `reason`: `budget` |
 | `assumption` | 10 | an `ASSUME` is false | `message`, `file`, `line`, `col` |
-| `setup-error` | 150 / 151 | the spec / cfg cannot be used | `kind`, `message`, `file`, `line`, `col`, `hint` |
+| `setup-error` | 150 / 151 | the spec / cfg cannot be used (or `zig build-exe` failed under `-compiled`, including the first Zig compiler error line in `message`) | `kind`, `message`, `file`, `line`, `col`, `hint` |
 
 A trace step looks like this:
 

@@ -661,5 +661,88 @@ jcheck "issue #89: -maxmem 1K stops simulation cleanly with exit 98" 'r["status"
 jcheck "issue #89: TLZ_MAXMEM env var respected" 'r["status"] == "incomplete" and r["reason"] == "maxmem" and r["maxMemBytes"] == 2048 and code == 98' env TLZ_MAXMEM=2K "$T" -json -interp "$D/Inf.tla"
 jcheck "issue #89: generous -maxmem 50% allows normal check to pass" 'r["status"] == "ok" and code == 0' "$T" -json -interp -maxmem 50% "$I86DIR/SentinelRec.tla"
 
+# Issue #97: filtered function set in Init (DomFn vs Fn)
+I97DIR="$ASDIR/i97"
+mkdir -p "$I97DIR"
+cat > "$I97DIR/FnFilterInit.tla" <<'EOF'
+---- MODULE FnFilterInit ----
+EXTENDS Integers
+CONSTANTS Keys, Special
+VARIABLE f
+
+Init == f \in {g \in [Keys -> -1..2] :
+                 \A k \in Keys : IF k \in Special THEN g[k] = -1 ELSE g[k] >= 0}
+
+Next == \E k \in Keys : /\ f[k] < 2
+                        /\ f' = [f EXCEPT ![k] = @ + 1]
+
+Spec == Init /\ [][Next]_f
+
+TypeOK == f \in [Keys -> -1..2]
+====
+EOF
+cat > "$I97DIR/FnFilterInit.cfg" <<'EOF'
+CONSTANTS
+    Keys = {k1, k2}
+    Special = {k2}
+SPECIFICATION Spec
+INVARIANT TypeOK
+CHECK_DEADLOCK FALSE
+EOF
+jcheck "issue #97: filtered function set in Init (interp)" 'r["status"] == "ok" and r["generated"] == 20 and r["distinct"] == 12 and code == 0' "$T" check -json -interp -config "$I97DIR/FnFilterInit.cfg" "$I97DIR/FnFilterInit.tla"
+jcheck "issue #97: filtered function set in Init (compiled)" 'r["status"] == "ok" and r["path"] == "compiled" and r["generated"] == 20 and r["distinct"] == 12 and code == 0' "$T" check -json -compiled -config "$I97DIR/FnFilterInit.cfg" "$I97DIR/FnFilterInit.tla"
+
+# Issue #98: EXCEPT key from a variable typed as []const rt.Val (<<>> or mixed tuple)
+cat > "$I97DIR/SeqKey.tla" <<'EOF'
+---- MODULE SeqKey ----
+EXTENDS Integers, Sequences
+CONSTANTS Keys
+VARIABLES owners, job
+
+Init == /\ owners = [k \in Keys |-> {}]
+        /\ job = <<>>
+
+Start(k) == /\ job = <<>>
+            /\ job' = <<k, 1>>
+            /\ owners' = [owners EXCEPT ![k] = @ \cup {"w"}]
+
+End == /\ job # <<>>
+       /\ owners' = [owners EXCEPT ![job[1]] = @ \ {"w"}]
+       /\ job' = <<>>
+
+Next == (\E k \in Keys : Start(k)) \/ End
+Spec == Init /\ [][Next]_<<owners, job>>
+TypeOK == owners \in [Keys -> SUBSET {"w"}]
+====
+EOF
+cat > "$I97DIR/SeqKey.cfg" <<'EOF'
+CONSTANTS
+    Keys = {k1, k2}
+SPECIFICATION Spec
+INVARIANT TypeOK
+CHECK_DEADLOCK FALSE
+EOF
+jcheck "issue #98: rt.Val EXCEPT key (interp)" 'r["status"] == "ok" and r["generated"] == 5 and r["distinct"] == 3 and code == 0' "$T" check -json -interp -config "$I97DIR/SeqKey.cfg" "$I97DIR/SeqKey.tla"
+jcheck "issue #98: rt.Val EXCEPT key (compiled)" 'r["status"] == "ok" and r["path"] == "compiled" and r["generated"] == 5 and r["distinct"] == 3 and code == 0' "$T" check -json -compiled -config "$I97DIR/SeqKey.cfg" "$I97DIR/SeqKey.tla"
+
+# Issue #99: failed zig build-exe surfaces first Zig compiler error line + hint in JSON and text
+FAKEZIG="$I97DIR/fakebin"
+mkdir -p "$FAKEZIG"
+cat > "$FAKEZIG/zig" <<'EOF'
+#!/bin/sh
+if [ "$1" = "version" ]; then echo "0.17.1"; exit 0; fi
+echo "spec.zig:45:686: error: expected type 'rt.Str', found 'rt.Val'" >&2
+exit 1
+EOF
+chmod +x "$FAKEZIG/zig"
+I99CACHE="$I97DIR/cache99"
+jcheck "issue #99: failed zig build-exe reports first error line & hint (json)" 'r["status"] == "setup-error" and r["kind"] == "semantic" and "spec.zig:45:686: error:" in r["message"] and "-interp" in r.get("hint", "") and code == 150' env TLZ_CACHE="$I99CACHE" PATH="$FAKEZIG:$PATH" "$T" check -json -compiled -config "$I97DIR/SeqKey.cfg" "$I97DIR/SeqKey.tla"
+out99=$(env TLZ_CACHE="$I99CACHE" PATH="$FAKEZIG:$PATH" "$T" check -compiled -config "$I97DIR/SeqKey.cfg" "$I97DIR/SeqKey.tla" 2>&1 || true)
+if echo "$out99" | grep -q "spec.zig:45:686: error:" && echo "$out99" | grep -q -- "-interp"; then
+  ok "issue #99: failed zig build-exe reports first error line & hint (text)"
+else
+  bad "issue #99 text output: $out99"
+fi
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

@@ -747,14 +747,28 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         }
         const t0 = std.Io.Timestamp.now(io, .awake);
         cwd.createDirPath(io, cache_dir) catch {};
-        bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns);
+        var zig_err: ?[]const u8 = null;
+        bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns, &zig_err);
         build_s = format.secsSince(io, t0);
         if (bin == null and o.deadline_ns != null and std.Io.Timestamp.now(io, .awake).nanoseconds >= o.deadline_ns.?) {
             return cache.timedOutBuilding(rep, o.json, budget_stats, format.secsSince(io, t_run));
         }
         if (bin == null) {
-            if (o.mode == .compiled) return rep.fail("semantic", 150, "zig build-exe failed for {s}", .{epr.spath});
-            note(o, "zig build failed: using the interpreter", .{});
+            if (o.mode == .compiled) {
+                if (zig_err) |ze| {
+                    return rep.failAt("semantic", 150, .{
+                        .hint = "run again with -interp, or read the generated code with --emit-zig",
+                    }, "zig build-exe failed for {s}: {s}", .{ epr.spath, ze });
+                }
+                return rep.failAt("semantic", 150, .{
+                    .hint = "run again with -interp, or read the generated code with --emit-zig",
+                }, "zig build-exe failed for {s}", .{epr.spath});
+            }
+            if (zig_err) |ze| {
+                note(o, "zig build failed ({s}): using the interpreter", .{ze});
+            } else {
+                note(o, "zig build failed: using the interpreter", .{});
+            }
             var arena3 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena3.deinit();
             const a3 = arena3.allocator();
@@ -1789,7 +1803,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
         var bin: ?[]const u8 = if (cache.exists(io, cached_bin)) cached_bin else null;
         if (bin == null) {
             cwd.createDirPath(io, cache_dir) catch {};
-            bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns);
+            bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns, null);
         }
         if (bin) |bpath| {
             var sfx: [8]u8 = undefined;

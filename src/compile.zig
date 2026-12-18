@@ -711,6 +711,7 @@ pub const Compiler = struct {
             return switch (target.*) {
                 .boolean => .{ .code = try c.pr("(try rt.asBool(c, {d}, {s}))", .{ line, x.code }), .ty = target },
                 .int => .{ .code = try c.pr("(try rt.asInt(c, {d}, {s}))", .{ line, x.code }), .ty = target },
+                .str => .{ .code = try c.pr("(try rt.asStr(c, {d}, {s}))", .{ line, x.code }), .ty = target },
                 .set => |et| if (et.* == .any) .{ .code = try c.pr("(try rt.asSet(c, {d}, {s}))", .{ line, x.code }), .ty = target } else x,
                 .seq => |et| if (et.* == .any) .{ .code = try c.pr("(try rt.asSeq(c, {d}, {s}))", .{ line, x.code }), .ty = target } else x,
                 else => x,
@@ -750,6 +751,26 @@ pub const Compiler = struct {
         }
         if (target.* == .seq and x.ty.* == .seq and target.seq.* == .any and x.ty.seq.* != .any) {
             return .{ .code = try c.pr("(try rt.boxSlice({s}, \"{s}\", true, c.a, names, {s}))", .{ try c.zt(x.ty.seq), try c.shapeStr(x.ty.seq), x.code }), .ty = target };
+        }
+        if ((target.* == .set and x.ty.* == .set) or (target.* == .seq and x.ty.* == .seq)) {
+            const dst_et = if (target.* == .set) target.set else target.seq;
+            const src_et = if (x.ty.* == .set) x.ty.set else x.ty.seq;
+            if (!tyEql(dst_et, src_et)) {
+                const lbl = try c.fresh("b");
+                const sv = try c.fresh("s");
+                const ov = try c.fresh("o");
+                const ev = try c.fresh("e");
+                const iv = try c.fresh("i");
+                const elem_c = try c.coerce(line, .{ .code = ev, .ty = src_et }, dst_et);
+                const dst_zt = try c.zt(dst_et);
+                const finish = if (target.* == .set)
+                    try c.pr("@as([]const {s}, rt.normalize({s}, {s}))", .{ dst_zt, dst_zt, ov })
+                else
+                    try c.pr("@as([]const {s}, {s})", .{ dst_zt, ov });
+                return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s} = try c.a.alloc({s}, {s}.len); for ({s}, 0..) |{s}, {s}| {s}[{s}] = {s}; break :{s} {s}; }})", .{
+                    lbl, sv, x.code, ov, dst_zt, sv, sv, ev, iv, ov, iv, elem_c.code, lbl, finish,
+                }), .ty = target };
+            }
         }
         if (target.* == .seq and x.ty.* == .tuple and target.seq.* == .any) {
             const lbl = try c.fresh("b");
@@ -1500,6 +1521,8 @@ pub const Compiler = struct {
                 } else if (g.ty.* == .bitset and t.* == .set and allowsBitSet(expect)) {
                     t = g.ty;
                 } else if (g.ty.* == .set and g.ty.set.* == .bitset and t.* == .set and t.set.* == .set and expect != null and expect.?.* == .set and expect.?.set.* == .bitset) {
+                    t = g.ty;
+                } else if (g.ty.* == .set and g.ty.set.* == .dom_fn and t.* == .set and (t.set.* == .func or t.set.* == .seq or t.set.* == .tuple) and (expect == null or expect.?.* == .unknown or (expect.?.* == .set and (expect.?.set.* == .unknown or expect.?.set.* == .dom_fn)))) {
                     t = g.ty;
                 } else if (c.join(0, t, g.ty)) |j| t = j else |_| {}
             } else |e| if (e == error.OutOfMemory) return e;
@@ -2600,12 +2623,45 @@ pub const Compiler = struct {
                 } else try s.print(c.a, "return c.fail({d}, \"no CASE arm applies\")", .{n.line});
                 return c.typed(try c.pr("({s})", .{s.items}), ty);
             },
-            .let => |x| return c.expr(x.body, try c.letEnv(x.defs, env), path, expect),
+            .let => |x| {
+                var decls: std.ArrayList(u8) = .empty;
+                const e2 = try c.letEnvMemo(x.defs, x.body, env, path, &decls);
+                const b = try c.expr(x.body, e2, path, expect);
+                if (decls.items.len == 0 or !c.final) return b;
+                const lbl = try c.fresh("b");
+                return c.typed(try c.pr("({s}: {{ {s}break :{s} {s}; }})", .{ lbl, decls.items, lbl, b.code }), b.ty);
+            },
             .exists, .forall => {
                 const is_e = n.data == .exists;
                 const q = if (is_e) n.data.exists else n.data.forall;
+                if (c.final) {
+                    if (try c.tryConstBitSetQuorum(n, env)) |fast| return fast;
+                }
                 if (c.final and q.binds.len == 1 and q.binds[0].names.len == 1 and q.binds[0].pattern == null) {
                     if (try c.tryBranchlessQuant(is_e, q.binds[0].set, q.body, env, path)) |fast| return fast;
+                    if (is_e) {
+                        const s_ex = try c.expr(q.binds[0].set, env, path, null);
+                        if (s_ex.ty.* == .bitset) {
+                            const dom_id = s_ex.ty.bitset;
+                            if (try c.peelBitSetConstPreds(dom_id, q.body)) |peeled| {
+                                const masked = try c.pr("(({s}).cap({s}))", .{ s_ex.code, peeled.mask_lit });
+                                if (peeled.rem.len == 0) {
+                                    if (c.doms.items[dom_id].wide) return .{ .code = try c.pr("(!({s}).isEmpty())", .{masked}), .ty = t_bool };
+                                    return .{ .code = try c.pr("(({s}).bits != 0)", .{masked}), .ty = t_bool };
+                                }
+                                const o = try c.openBitSetCode(dom_id, masked, env);
+                                var conds: std.ArrayList(u8) = .empty;
+                                for (peeled.rem, 0..) |rn, ri| {
+                                    if (ri > 0) try conds.appendSlice(c.a, " and ");
+                                    try conds.print(c.a, "({s})", .{try c.boolEx(rn, o.env, path)});
+                                }
+                                const lbl = try c.fresh("b");
+                                return .{ .code = try c.pr("({s}: {{ {s}if ({s}) break :{s} true; {s}break :{s} false; }})", .{
+                                    lbl, o.open, conds.items, lbl, o.close, lbl,
+                                }), .ty = t_bool };
+                            }
+                        }
+                    }
                 }
                 const o = try c.openBinds(q.binds, env, path);
                 const body = try c.boolEx(q.body, o.env, path);
@@ -2714,6 +2770,34 @@ pub const Compiler = struct {
             .set_filter => |x| {
                 if (c.final and allowsBitSet(expect)) {
                     if (try c.tryBranchlessFilter(x.set, x.pred, env, path, expect)) |fast| return fast;
+                }
+                if (c.final and allowsBitSet(expect)) {
+                    const s_ex = try c.expr(x.set, env, path, null);
+                    if (s_ex.ty.* == .bitset) {
+                        const dom_id = s_ex.ty.bitset;
+                        if (try c.peelBitSetConstPreds(dom_id, x.pred)) |peeled| {
+                            const bt = s_ex.ty;
+                            const masked = try c.pr("(({s}).cap({s}))", .{ s_ex.code, peeled.mask_lit });
+                            if (peeled.rem.len == 0) return .{ .code = masked, .ty = bt };
+                            const o = try c.openBitSetCode(dom_id, masked, env);
+                            var conds: std.ArrayList(u8) = .empty;
+                            for (peeled.rem, 0..) |rn, ri| {
+                                if (ri > 0) try conds.appendSlice(c.a, " and ");
+                                try conds.print(c.a, "({s})", .{try c.boolEx(rn, o.env, path)});
+                            }
+                            const di = o.env.?.b.val.dom_idx.?;
+                            const lbl = try c.fresh("b");
+                            const out = try c.fresh("o");
+                            if (c.doms.items[dom_id].wide) {
+                                return .{ .code = try c.pr("({s}: {{ var {s} = {s}.empty(); {s}if ({s}) {s}.words[{s} >> 6] |= @as(u64, 1) << @intCast({s} & 63); {s}break :{s} {s}; }})", .{
+                                    lbl, out, try c.zt(bt), o.open, conds.items, out, di, di, o.close, lbl, out,
+                                }), .ty = bt };
+                            }
+                            return .{ .code = try c.pr("({s}: {{ var {s}: u64 = 0; {s}if ({s}) {s} |= @as(u64, 1) << @intCast({s}); {s}break :{s} {s}{{ .bits = @intCast({s}) }}; }})", .{
+                                lbl, out, o.open, conds.items, out, di, o.close, lbl, try c.zt(bt), out,
+                            }), .ty = bt };
+                        }
+                    }
                 }
                 var b = [_]ast.Bind{.{ .names = &.{x.name}, .set = x.set }};
                 const o = try c.openBinds(&b, env, path);
@@ -3330,6 +3414,469 @@ pub const Compiler = struct {
         });
     }
 
+    fn packRecHasField(c: *Compiler, vi: usize, field_name: []const u8) Err!bool {
+        const pzt = c.var_pack_zt[vi] orelse return false;
+        // Extract trailing `P<n>` identifier before closing `)`s
+        var end = pzt.len;
+        while (end > 0 and pzt[end - 1] == ')') : (end -= 1) {}
+        var start = end;
+        while (start > 0 and (std.ascii.isAlphanumeric(pzt[start - 1]) or pzt[start - 1] == '_')) : (start -= 1) {}
+        const leaf = pzt[start..end];
+        if (leaf.len < 2 or leaf[0] != 'P') return false;
+        const needle = try c.pr("@\"{s}\":", .{field_name});
+        for (c.pack_recs.items) |prec| {
+            if (std.mem.eql(u8, prec.name, leaf)) {
+                return std.mem.indexOf(u8, prec.body, needle) != null;
+            }
+        }
+        return false;
+    }
+
+    fn bindNameCount(bs: []ast.Bind) u32 {
+        var n: u32 = 0;
+        for (bs) |b| n += @intCast(b.names.len);
+        return n;
+    }
+
+    fn hasActionConstruct(n: *const Node) bool {
+        return switch (n.data) {
+            .prime, .action_sq, .action_angle, .fairness => true,
+            .unop => |u| u.op == .unchanged or hasActionConstruct(u.e),
+            .ident => |x| x.ref == .op and x.ref.op.no_action != .yes,
+            .app => |x| (x.ref == .builtin and x.ref.builtin == .cdot) or (x.ref == .op and x.ref.op.no_action != .yes) or for (x.args) |a| {
+                if (hasActionConstruct(a)) break true;
+            } else false,
+            .binop => |b| hasActionConstruct(b.l) or hasActionConstruct(b.r),
+            .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
+                if (hasActionConstruct(e)) break true;
+            } else false,
+            .if_ => |x| hasActionConstruct(x.c) or hasActionConstruct(x.t) or hasActionConstruct(x.e),
+            .case_ => |x| blk: {
+                for (x.arms) |arm| if (hasActionConstruct(arm.cond) or hasActionConstruct(arm.val)) break :blk true;
+                break :blk if (x.other) |o| hasActionConstruct(o) else false;
+            },
+            .let => |x| blk: {
+                for (x.defs) |d| {
+                    if (d.fn_binds) |bs| for (bs) |b| if (hasActionConstruct(b.set)) break :blk true;
+                    if (hasActionConstruct(d.body)) break :blk true;
+                }
+                break :blk hasActionConstruct(x.body);
+            },
+            .exists, .forall => |x| blk: {
+                for (x.binds) |b| if (hasActionConstruct(b.set)) break :blk true;
+                break :blk hasActionConstruct(x.body);
+            },
+            .choose => |x| hasActionConstruct(x.set) or hasActionConstruct(x.body),
+            .set_filter => |x| hasActionConstruct(x.set) or hasActionConstruct(x.pred),
+            .set_map => |x| blk: {
+                for (x.binds) |b| if (hasActionConstruct(b.set)) break :blk true;
+                break :blk hasActionConstruct(x.e);
+            },
+            .func => |x| blk: {
+                for (x.binds) |b| if (hasActionConstruct(b.set)) break :blk true;
+                break :blk hasActionConstruct(x.body);
+            },
+            .record, .record_set => |fs| for (fs) |f| {
+                if (hasActionConstruct(f.e)) break true;
+            } else false,
+            .func_set => |x| hasActionConstruct(x.dom) or hasActionConstruct(x.rng),
+            .apply => |x| hasActionConstruct(x.f) or for (x.args) |a| {
+                if (hasActionConstruct(a)) break true;
+            } else false,
+            .dot => |x| hasActionConstruct(x.e),
+            .except => |x| blk: {
+                if (hasActionConstruct(x.f)) break :blk true;
+                for (x.updates) |u| {
+                    if (hasActionConstruct(u.val)) break :blk true;
+                    for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (hasActionConstruct(e)) break :blk true;
+                }
+                break :blk false;
+            },
+            .lambda => |d| hasActionConstruct(d.body),
+            else => false,
+        };
+    }
+
+    fn usedUnderPrime(n: *const Node, depth: u32, in_prime: bool) bool {
+        return switch (n.data) {
+            .ident => |x| in_prime and x.ref == .local and x.ref.local == depth,
+            .prime => |e| usedUnderPrime(e, depth, true),
+            .unop => |u| usedUnderPrime(u.e, depth, in_prime),
+            .binop => |b| usedUnderPrime(b.l, depth, in_prime) or usedUnderPrime(b.r, depth, in_prime),
+            .app => |x| (in_prime and x.ref == .local and x.ref.local == depth) or for (x.args) |a| {
+                if (usedUnderPrime(a, depth, in_prime)) break true;
+            } else false,
+            .conj, .disj, .set_enum, .tuple, .product => |xs| for (xs) |e| {
+                if (usedUnderPrime(e, depth, in_prime)) break true;
+            } else false,
+            .if_ => |x| usedUnderPrime(x.c, depth, in_prime) or usedUnderPrime(x.t, depth, in_prime) or usedUnderPrime(x.e, depth, in_prime),
+            .case_ => |x| blk: {
+                for (x.arms) |arm| if (usedUnderPrime(arm.cond, depth, in_prime) or usedUnderPrime(arm.val, depth, in_prime)) break :blk true;
+                break :blk if (x.other) |o| usedUnderPrime(o, depth, in_prime) else false;
+            },
+            .let => |x| blk: {
+                const nd: u32 = @intCast(x.defs.len);
+                for (x.defs, 0..) |d, i| {
+                    const vis: u32 = @intCast(i + 1);
+                    const extra: u32 = @intCast(d.params.len + if (d.fn_binds) |bs| bindNameCount(bs) else 0);
+                    if (usedUnderPrime(d.body, depth + vis + extra, in_prime)) break :blk true;
+                }
+                break :blk usedUnderPrime(x.body, depth + nd, in_prime);
+            },
+            .exists, .forall => |x| blk: {
+                for (x.binds) |b| if (usedUnderPrime(b.set, depth, in_prime)) break :blk true;
+                break :blk usedUnderPrime(x.body, depth + bindNameCount(x.binds), in_prime);
+            },
+            .choose => |x| usedUnderPrime(x.set, depth, in_prime) or usedUnderPrime(x.body, depth + 1, in_prime),
+            .set_filter => |x| usedUnderPrime(x.set, depth, in_prime) or usedUnderPrime(x.pred, depth + 1, in_prime),
+            .set_map => |x| blk: {
+                for (x.binds) |b| if (usedUnderPrime(b.set, depth, in_prime)) break :blk true;
+                break :blk usedUnderPrime(x.e, depth + bindNameCount(x.binds), in_prime);
+            },
+            .func => |x| blk: {
+                for (x.binds) |b| if (usedUnderPrime(b.set, depth, in_prime)) break :blk true;
+                break :blk usedUnderPrime(x.body, depth + bindNameCount(x.binds), in_prime);
+            },
+            .record, .record_set => |fs| for (fs) |f| {
+                if (usedUnderPrime(f.e, depth, in_prime)) break true;
+            } else false,
+            .func_set => |x| usedUnderPrime(x.dom, depth, in_prime) or usedUnderPrime(x.rng, depth, in_prime),
+            .apply => |x| usedUnderPrime(x.f, depth, in_prime) or for (x.args) |a| {
+                if (usedUnderPrime(a, depth, in_prime)) break true;
+            } else false,
+            .dot => |x| usedUnderPrime(x.e, depth, in_prime),
+            .except => |x| blk: {
+                if (usedUnderPrime(x.f, depth, in_prime)) break :blk true;
+                for (x.updates) |u| {
+                    if (usedUnderPrime(u.val, depth, in_prime)) break :blk true;
+                    for (u.path) |pe| if (pe == .index) for (pe.index) |e| if (usedUnderPrime(e, depth, in_prime)) break :blk true;
+                }
+                break :blk false;
+            },
+            .lambda => |d| usedUnderPrime(d.body, depth + @as(u32, @intCast(d.params.len)), in_prime),
+            else => false,
+        };
+    }
+
+    fn letEnvMemo(c: *Compiler, defs: []*ast.Def, body: *const Node, env: Env, path: ?*const Path, decls: *std.ArrayList(u8)) Err!Env {
+        var e = env;
+        const can_memo = c.final and c.at == null and !c.primed and !c.init_mode and !c.in_setup and c.cur_nx == null;
+        for (defs, 0..) |d, di| {
+            if (can_memo and d.params.len == 0 and d.fn_binds == null and d.cached == null and E.closedIn(d.body, 0, 1) and !hasActionConstruct(d.body) and astSize(d.body, 4) >= 3) {
+                const body_idx: u32 = @intCast(defs.len - 1 - di);
+                var under_p = usedUnderPrime(body, body_idx, false);
+                if (!under_p) {
+                    for (defs[di + 1 ..], 1..) |d2, step| {
+                        const extra: u32 = @intCast(d2.params.len + if (d2.fn_binds) |bs| bindNameCount(bs) else 0);
+                        if (usedUnderPrime(d2.body, @as(u32, @intCast(step)) + extra, false)) {
+                            under_p = true;
+                            break;
+                        }
+                    }
+                }
+                if (!under_p) {
+                    // Temporarily push a dummy self frame so De Bruijn indices inside `d.body` align
+                    const saved_e = e;
+                    const self_f = try c.a.create(Frame);
+                    self_f.* = .{ .b = .{ .op = .{ .d = d, .env = null } }, .next = saved_e };
+                    self_f.b.op.env = self_f;
+                    const maybe_v: ?Ex = c.expr(d.body, self_f, path, null) catch |err| switch (err) {
+                        error.CompileFailed => blk: {
+                            c.err_msg = "";
+                            c.unassigned = false;
+                            break :blk null;
+                        },
+                        else => return err,
+                    };
+                    if (maybe_v) |vx| if (known(vx.ty)) {
+                        const lm = try c.fresh("lm");
+                        const lbl = try c.fresh("b");
+                        const vt = try c.zt(vx.ty);
+                        try decls.print(c.a, "var {s}: ?{s} = null; _ = &{s}; ", .{ lm, vt, lm });
+                        const lazy_code = try c.pr("({s} orelse ({s}: {{ const _v: {s} = {s}; {s} = _v; break :{s} _v; }}))", .{
+                            lm, lbl, vt, vx.code, lm, lbl,
+                        });
+                        e = try c.push(saved_e, .{ .val = .{ .code = lazy_code, .ty = vx.ty, .sid = vx.sid, .dom = vx.dom, .dom_idx = vx.dom_idx } });
+                        continue;
+                    };
+                }
+            }
+            const f = try c.a.create(Frame);
+            f.* = .{ .b = .{ .op = .{ .d = d, .env = null } }, .next = e };
+            f.b.op.env = f; // the definition sees itself
+            e = f;
+        }
+        return e;
+    }
+
+    /// Evaluates a constant-level predicate `pred(m)` (closed except for local 0)
+    /// against every element of `c.doms[dom_id].vals` at compile time. Returns a
+    /// bitmask of matching domain indices, or null if any element errors/isn't bool.
+    fn evalBitSetConstMask(c: *Compiler, dom_id: u32, pred: *Node) ?[8]u64 {
+        if (E.readsState(pred) or !E.closedIn(pred, 1, std.math.maxInt(u32))) return null;
+        const dm = c.doms.items[dom_id];
+        if (dm.vals.len == 0 or dm.vals.len > 512) return null;
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        var ec = E.Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = true };
+        var words: [8]u64 = @splat(0);
+        for (dm.vals, 0..) |val, idx| {
+            var frame = E.Frame{ .b = .{ .val = val }, .next = null };
+            const res = ec.eval(pred, &frame) catch return null;
+            if (res != .boolean) return null;
+            if (res.boolean) {
+                words[idx >> 6] |= @as(u64, 1) << @intCast(idx & 63);
+            }
+        }
+        return words;
+    }
+
+    fn formatBitSetMaskLit(c: *Compiler, dom_id: u32, words: [8]u64) Err![]const u8 {
+        const dm = c.doms.items[dom_id];
+        const bt = try c.mk(.{ .bitset = dom_id });
+        const bs_t = try c.zt(bt);
+        if (!dm.wide) {
+            return c.pr("{s}{{ .bits = @intCast(@as(u64, {d})) }}", .{ bs_t, words[0] });
+        }
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(c.a, "{s}{{ .words = .{{ ", .{bs_t});
+        for (0..dm.words()) |wi| {
+            if (wi > 0) try out.appendSlice(c.a, ", ");
+            try out.print(c.a, "{d}", .{words[wi]});
+        }
+        try out.appendSlice(c.a, " } }");
+        return out.items;
+    }
+
+    fn openBitSetCode(c: *Compiler, dom_id: u32, bs_code: []const u8, env0: Env) Err!Opened {
+        const dm = c.doms.items[dom_id];
+        const sn = try c.fresh("s");
+        const dom_sl = try c.domSlice(dom_id);
+        const m = try c.fresh("m");
+        const xi = try c.fresh("xi");
+        const x = try c.fresh("x");
+        const env = try c.push(env0, .{ .val = .{ .code = x, .ty = dm.elem, .dom = dom_id, .dom_idx = xi } });
+        if (dm.wide) {
+            const wi = try c.fresh("wi");
+            const open = try c.pr("{{ const {s} = {s}; inline for (0..{d}) |{s}| {{ var {s}: u64 = {s}.words[{s}]; while ({s} != 0) : ({s} &= {s} - 1) {{ const {s}: usize = {s} * 64 + @ctz({s}); const {s} = {s}[{s}]; rt.touch({s}); rt.touch({s}); ", .{
+                sn, bs_code, dm.words(), wi, m, sn, wi, m, m, m, xi, wi, m, x, dom_sl, xi, x, xi,
+            });
+            return .{ .open = open, .close = "} } } ", .env = env };
+        }
+        const open = try c.pr("{{ const {s} = ({s}).bits; var {s}: u64 = {s}; while ({s} != 0) : ({s} &= {s} - 1) {{ const {s}: usize = @ctz({s}); const {s} = {s}[{s}]; rt.touch({s}); rt.touch({s}); ", .{
+            sn, bs_code, m, sn, m, m, m, xi, m, x, dom_sl, xi, x, xi,
+        });
+        return .{ .open = open, .close = "} } ", .env = env };
+    }
+
+    /// Splits a conjunction over a BitSet/WideBitSet bound variable (local 0) into
+    /// a compile-time constant bitmask (for conjuncts that only inspect `m` & constants)
+    /// plus remaining dynamic conjuncts.
+    fn peelBitSetConstPreds(c: *Compiler, dom_id: u32, body: *Node) Err!?struct { mask_lit: []const u8, rem: []*Node } {
+        var cs: std.ArrayList(*Node) = .empty;
+        try flattenConj(c.a, body, &cs);
+        var combined: [8]u64 = @splat(~@as(u64, 0));
+        var peeled = false;
+        var rem: std.ArrayList(*Node) = .empty;
+        for (cs.items) |ch| {
+            if (c.evalBitSetConstMask(dom_id, ch)) |mw| {
+                for (0..8) |wi| combined[wi] &= mw[wi];
+                peeled = true;
+            } else {
+                try rem.append(c.a, ch);
+            }
+        }
+        if (!peeled) return null;
+        return .{ .mask_lit = try c.formatBitSetMaskLit(dom_id, combined), .rem = rem.items };
+    }
+
+    const QuorumRes = union(enum) {
+        const_bool: bool,
+        bit: usize,
+        subset_mask: [8]u64,
+        any_mask: [8]u64,
+        code: []const u8,
+    };
+
+    fn quorumResToCode(c: *Compiler, dom_id: u32, var_expr: []const u8, qr: QuorumRes) Err![]const u8 {
+        return switch (qr) {
+            .const_bool => |b| if (b) "true" else "false",
+            .bit => |ci| c.pr("(({s}).hasBit({d}))", .{ var_expr, ci }),
+            .subset_mask => |w| blk: {
+                const ml = try c.formatBitSetMaskLit(dom_id, w);
+                break :blk c.pr("(({s}).subseteq({s}))", .{ ml, var_expr });
+            },
+            .any_mask => |w| blk: {
+                const ml = try c.formatBitSetMaskLit(dom_id, w);
+                if (c.doms.items[dom_id].wide) break :blk c.pr("(!(({s}).cap({s})).isEmpty())", .{ var_expr, ml });
+                break :blk c.pr("((({s}).cap({s})).bits != 0)", .{ var_expr, ml });
+            },
+            .code => |s| s,
+        };
+    }
+
+    fn evalBitSetQuorum(
+        c: *Compiler,
+        n: *Node,
+        vi: u32,
+        dom_id: u32,
+        var_expr: []const u8,
+        c_env: Env,
+        e_env: E.Env,
+        e_depth: u32,
+        scratch: std.mem.Allocator,
+        budget: *usize,
+    ) Err!?QuorumRes {
+        if (budget.* == 0) return null;
+        switch (n.data) {
+            .binop => |b| {
+                if (b.op == .in and b.r.data == .ident and b.r.data.ident.ref == .variable and b.r.data.ident.ref.variable == vi) {
+                    if (E.readsState(b.l) or !E.closed(b.l, e_depth)) return null;
+                    var ec = E.Ctx{ .p = c.p, .a = scratch, .next = &.{}, .precompute = true };
+                    const cv = ec.eval(b.l, e_env) catch return null;
+                    budget.* -= 1;
+                    if (c.domIdxOfVal(dom_id, cv)) |ci| return .{ .bit = ci };
+                    return .{ .const_bool = false };
+                }
+                return null;
+            },
+            .app => |ap| {
+                const target: ?struct { d: *ast.Def, env: Env } = switch (ap.ref) {
+                    .op => |d| .{ .d = d, .env = null },
+                    .local => |i| blk: {
+                        const f = lookup(c_env, i);
+                        break :blk if (f.b == .op) .{ .d = f.b.op.d, .env = f.b.op.env } else null;
+                    },
+                    else => null,
+                };
+                const t = target orelse return null;
+                if (t.d.fn_binds != null or ap.args.len != t.d.params.len) return null;
+                var ec = E.Ctx{ .p = c.p, .a = scratch, .next = &.{}, .precompute = true };
+                var next_e: E.Env = null;
+                var next_c: Env = t.env;
+                for (ap.args) |arg| {
+                    if (E.readsState(arg) or !E.closed(arg, e_depth)) return null;
+                    const av = ec.eval(arg, e_env) catch return null;
+                    const ef = try scratch.create(E.Frame);
+                    ef.* = .{ .b = .{ .val = av }, .next = next_e };
+                    next_e = ef;
+                    next_c = try c.push(next_c, .{ .val = .{ .code = "", .ty = t_unknown } });
+                }
+                return c.evalBitSetQuorum(t.d.body, vi, dom_id, var_expr, next_c, next_e, @intCast(ap.args.len), scratch, budget);
+            },
+            .forall, .exists => {
+                const is_e = n.data == .exists;
+                const q = if (is_e) n.data.exists else n.data.forall;
+                // Expand multi-bind quantifiers one binder at a time
+                return c.evalBitSetQuorumBinds(is_e, q.binds, 0, 0, q.body, vi, dom_id, var_expr, c_env, e_env, e_depth, scratch, budget);
+            },
+            else => return null,
+        }
+    }
+
+    fn evalBitSetQuorumBinds(
+        c: *Compiler,
+        is_e: bool,
+        binds: []ast.Bind,
+        bi: usize,
+        ni: usize,
+        body: *Node,
+        vi: u32,
+        dom_id: u32,
+        var_expr: []const u8,
+        c_env: Env,
+        e_env: E.Env,
+        e_depth: u32,
+        scratch: std.mem.Allocator,
+        budget: *usize,
+    ) Err!?QuorumRes {
+        if (bi >= binds.len) {
+            return c.evalBitSetQuorum(body, vi, dom_id, var_expr, c_env, e_env, e_depth, scratch, budget);
+        }
+        const b = binds[bi];
+        if (b.pattern != null) return null;
+        if (E.readsState(b.set) or !E.closed(b.set, e_depth)) return null;
+        var ec = E.Ctx{ .p = c.p, .a = scratch, .next = &.{}, .precompute = true };
+        const sv = ec.eval(b.set, e_env) catch return null;
+        if (sv != .set or sv.set.len > 16) return null;
+        const next_bi = if (ni + 1 < b.names.len) bi else bi + 1;
+        const next_ni = if (ni + 1 < b.names.len) ni + 1 else 0;
+        if (sv.set.len == 0) return .{ .const_bool = !is_e };
+
+        var all_mask = true;
+        var mask: [8]u64 = @splat(0);
+        var parts: std.ArrayList([]const u8) = .empty;
+        for (sv.set) |elem| {
+            const ef = try scratch.create(E.Frame);
+            ef.* = .{ .b = .{ .val = elem }, .next = e_env };
+            const cf = try c.push(c_env, .{ .val = .{ .code = "", .ty = t_unknown } });
+            const sub = (try c.evalBitSetQuorumBinds(is_e, binds, next_bi, next_ni, body, vi, dom_id, var_expr, cf, ef, e_depth + 1, scratch, budget)) orelse return null;
+            switch (sub) {
+                .const_bool => |cb| {
+                    if (is_e and cb) return .{ .const_bool = true };
+                    if (!is_e and !cb) return .{ .const_bool = false };
+                },
+                .bit => |ci| {
+                    mask[ci >> 6] |= @as(u64, 1) << @intCast(ci & 63);
+                    try parts.append(c.a, try c.quorumResToCode(dom_id, var_expr, sub));
+                },
+                .subset_mask => |mw| {
+                    if (!is_e) {
+                        for (0..8) |wi| mask[wi] |= mw[wi];
+                    } else {
+                        all_mask = false;
+                    }
+                    try parts.append(c.a, try c.quorumResToCode(dom_id, var_expr, sub));
+                },
+                .any_mask => |mw| {
+                    if (is_e) {
+                        for (0..8) |wi| mask[wi] |= mw[wi];
+                    } else {
+                        all_mask = false;
+                    }
+                    try parts.append(c.a, try c.quorumResToCode(dom_id, var_expr, sub));
+                },
+                .code => |cd| {
+                    all_mask = false;
+                    try parts.append(c.a, cd);
+                },
+            }
+        }
+        if (parts.items.len == 0) return .{ .const_bool = !is_e };
+        if (all_mask) return if (is_e) .{ .any_mask = mask } else .{ .subset_mask = mask };
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(c.a, '(');
+        for (parts.items, 0..) |p, pi| {
+            if (pi > 0) try out.appendSlice(c.a, if (is_e) " or " else " and ");
+            try out.appendSlice(c.a, p);
+        }
+        try out.append(c.a, ')');
+        return .{ .code = out.items };
+    }
+
+    fn tryConstBitSetQuorum(c: *Compiler, n: *Node, env: Env) Err!?Ex {
+        if (!c.final or c.init_mode or c.primed or c.cur_nx != null or c.in_setup) return null;
+        // Collect candidate BitSet/WideBitSet state variable read by `n` (including via local LET ops)
+        var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
+        var mask = varReadMaskRec(c.a, n, &seen) catch return null;
+        if (mask == 0) {
+            var f = env;
+            while (f) |fr| : (f = fr.next) {
+                if (fr.b == .op) mask |= varReadMaskRec(c.a, fr.b.op.d.body, &seen) catch 0;
+            }
+        }
+        if (mask == 0 or (mask & (mask - 1)) != 0) return null;
+        const vi: u32 = @ctz(mask);
+        if (vi >= c.vty.len or c.vty[vi].* != .bitset) return null;
+        const dom_id = c.vty[vi].bitset;
+        const var_expr = try c.pr("s.@\"{s}\"", .{c.p.var_names[vi]});
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        var budget: usize = 96;
+        const qr = (try c.evalBitSetQuorum(n, vi, dom_id, var_expr, env, null, 0, scratch.allocator(), &budget)) orelse return null;
+        return .{ .code = try c.quorumResToCode(dom_id, var_expr, qr), .ty = t_bool };
+    }
+
     fn letEnv(c: *Compiler, defs: []*ast.Def, env: Env) Err!Env {
         var e = env;
         for (defs) |d| {
@@ -3463,8 +4010,22 @@ pub const Compiler = struct {
                             try c.join(n.line, ft.v, inner.ty);
                         const ty = try c.mk(.{ .dom_fn = .{ .dom = ft.dom, .v = new_v } });
                         if (!c.final) return .{ .code = "", .ty = ty };
-                        k = try c.coerce(args[0].line, k, d.elem);
                         const inner2 = try c.coerce(n.line, inner, ty.dom_fn.v);
+                        if (k.ty.* == .any) {
+                            const kv = try c.fresh("k");
+                            const tag = switch (d.elem.*) {
+                                .str => "str",
+                                .int => "int",
+                                .boolean => "boolean",
+                                else => null,
+                            };
+                            if (tag) |tg| {
+                                return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s}: rt.Val = {s}; if ({s} != .{s}) break :{s} {s}; const {s} = rt.indexOf({s}, {s}, {s}.{s}) orelse break :{s} {s}; break :{s} {s}.setAt({s}, {s}); }})", .{
+                                    lbl, fv, base.code, kv, k.code, kv, tg, lbl, fv, iv, try c.zt(d.elem), try c.domSlice(ft.dom), kv, tg, lbl, fv, lbl, fv, iv, inner2.code,
+                                }), .ty = ty };
+                            }
+                        }
+                        k = try c.coerce(args[0].line, k, d.elem);
                         if (k.dom == ft.dom) if (k.dom_idx) |di| {
                             return .{ .code = try c.pr("({s}: {{ const {s} = {s}; const {s}: usize = {s}; break :{s} {s}.setAt({s}, {s}); }})", .{
                                 lbl, fv, base.code, iv, di, lbl, fv, iv, inner2.code,
@@ -3484,12 +4045,27 @@ pub const Compiler = struct {
                         const fv = try c.fresh("f");
                         const iv = try c.fresh("i");
                         const inner = try c.update(n, .{ .code = try c.pr("{s}.vals[{s}]", .{ fv, iv }), .ty = ft.v }, path_[1..], val, env, path);
-                        const ty = try c.mk(.{ .func = .{ .k = try c.join(n.line, ft.k, k.ty), .v = try c.join(n.line, ft.v, inner.ty) } });
+                        const keep_k = ft.k.* != .unknown and ft.k.* != .any and k.ty.* == .any;
+                        const ty = try c.mk(.{ .func = .{ .k = if (keep_k) ft.k else try c.join(n.line, ft.k, k.ty), .v = try c.join(n.line, ft.v, inner.ty) } });
                         if (!c.final) return .{ .code = "", .ty = ty };
-                        k = try c.coerce(args[0].line, k, ty.func.k);
                         const inner2 = try c.coerce(n.line, inner, ty.func.v);
                         const kn = try c.zt(ty.func.k);
                         const vn = try c.zt(ty.func.v);
+                        if (keep_k) {
+                            const kv = try c.fresh("k");
+                            const tag = switch (ty.func.k.*) {
+                                .str => "str",
+                                .int => "int",
+                                .boolean => "boolean",
+                                else => null,
+                            };
+                            if (tag) |tg| {
+                                return .{ .code = try c.pr("({s}: {{ const {s}: rt.Fn({s}, {s}) = {s}; const {s}: rt.Val = {s}; if ({s} != .{s}) break :{s} {s}; const {s} = rt.indexOf({s}, {s}.keys, {s}.{s}) orelse break :{s} {s}; break :{s} try rt.fnSet({s}, {s}, c.a, {s}, {s}, {s}); }})", .{
+                                    lbl, fv, kn, vn, base.code, kv, k.code, kv, tg, lbl, fv, iv, kn, fv, kv, tg, lbl, fv, lbl, kn, vn, fv, iv, inner2.code,
+                                }), .ty = ty };
+                            }
+                        }
+                        k = try c.coerce(args[0].line, k, ty.func.k);
                         return .{ .code = try c.pr("({s}: {{ const {s}: rt.Fn({s}, {s}) = {s}; const {s} = rt.indexOf({s}, {s}.keys, {s}) orelse break :{s} {s}; break :{s} try rt.fnSet({s}, {s}, c.a, {s}, {s}, {s}); }})", .{
                             lbl, fv, kn, vn, base.code, iv, kn, fv, k.code, lbl, fv, lbl, kn, vn, fv, iv, inner2.code,
                         }), .ty = ty };
@@ -3809,6 +4385,24 @@ pub const Compiler = struct {
                         }
                     }
                 }
+                // Compile-time constant element lookup in BitSet / WideBitSet -> 1-instruction hasBit(ci)
+                if (c.final) if (c.evalConstNode(l)) |cv| {
+                    const st_probe = c.expr(r, env, path, null) catch |err| switch (err) {
+                        error.CompileFailed => blk: {
+                            c.err_msg = "";
+                            c.unassigned = false;
+                            break :blk null;
+                        },
+                        else => return err,
+                    };
+                    if (st_probe) |st| if (st.ty.* == .bitset) {
+                        const code = if (c.domIdxOfVal(st.ty.bitset, cv)) |ci|
+                            try c.pr("(({s}).hasBit({d}))", .{ st.code, ci })
+                        else
+                            "false";
+                        return .{ .code = if (op == .in) code else try c.pr("(!{s})", .{code}), .ty = t_bool };
+                    };
+                };
                 var x = try c.expr(l, env, path, null);
                 if (c.final and r.data == .set_enum and r.data.set_enum.len > 0) {
                     const st = try c.expr(r, env, path, try c.mk(.{ .set = x.ty }));
@@ -3829,6 +4423,9 @@ pub const Compiler = struct {
                         if (!dm.wide and mv.dom == a.ty.bitset and mv.dom_idx != null) {
                             return .{ .code = try c.pr("(({s}).cup({s}.bit({s})))", .{ a.code, try c.zt(a.ty), mv.dom_idx.? }), .ty = a.ty };
                         }
+                        if (c.evalConstNode(elem_n)) |cv| if (c.domIdxOfVal(a.ty.bitset, cv)) |ci| {
+                            return .{ .code = try c.pr("(({s}).cup({s}.bit({d})))", .{ a.code, try c.zt(a.ty), ci }), .ty = a.ty };
+                        };
                         const mv2 = try c.as(mv, elem_n, env, path, dm.elem);
                         return .{ .code = try c.pr("(try ({s}).addChecked({s}))", .{ a.code, mv2.code }), .ty = a.ty };
                     }
@@ -4606,6 +5203,24 @@ pub const Compiler = struct {
     fn domIdxOptCode(c: *Compiler, dom_id: u32, arg: *Node, env: Env, path: ?*const Path) Err!struct { code: []const u8, opt: bool } {
         const d = c.doms.items[dom_id];
         var k = try c.expr(arg, env, path, d.elem);
+        if (k.ty.* == .any) {
+            const tag = switch (d.elem.*) {
+                .str => "str",
+                .int => "int",
+                .boolean => "boolean",
+                else => null,
+            };
+            if (tag) |tg| {
+                const lbl = try c.fresh("b");
+                const kv = try c.fresh("k");
+                return .{
+                    .code = try c.pr("({s}: {{ const {s}: rt.Val = {s}; break :{s} if ({s} == .{s}) rt.indexOf({s}, {s}, {s}.{s}) else null; }})", .{
+                        lbl, kv, k.code, lbl, kv, tg, try c.zt(d.elem), try c.domSlice(dom_id), kv, tg,
+                    }),
+                    .opt = true,
+                };
+            }
+        }
         k = try c.coerce(arg.line, k, d.elem);
         if (k.dom == dom_id) if (k.dom_idx) |di| {
             return .{ .code = di, .opt = false };
@@ -4635,8 +5250,9 @@ pub const Compiler = struct {
                 if (u.path[1] == .index) {
                     if (u.path[1].index.len != 1 or ft1.v.* != .dom_fn) return null;
                 } else {
-                    if (ft1.v.* != .rec or isVariant(ft1.v.rec)) return null;
+                    if (ft1.v.* != .rec) return null;
                     const fid = u.path[1].field.id;
+                    if (isVariant(ft1.v.rec) and !try c.packRecHasField(vi, c.name(fid))) return null;
                     const has = for (ft1.v.rec) |rf| {
                         if (rf.id == fid) break true;
                     } else false;
@@ -4646,8 +5262,9 @@ pub const Compiler = struct {
                 // len == 3: ![k1][k2].fld
                 if (u.path[1] != .index or u.path[1].index.len != 1 or ft1.v.* != .dom_fn) return null;
                 const ft2 = ft1.v.dom_fn;
-                if (u.path[2] != .field or ft2.v.* != .rec or isVariant(ft2.v.rec)) return null;
+                if (u.path[2] != .field or ft2.v.* != .rec) return null;
                 const fid = u.path[2].field.id;
+                if (isVariant(ft2.v.rec) and !try c.packRecHasField(vi, c.name(fid))) return null;
                 const has = for (ft2.v.rec) |rf| {
                     if (rf.id == fid) break true;
                 } else false;
@@ -5057,6 +5674,38 @@ pub const Compiler = struct {
                 defer c.lab_branch = saved;
                 if (c.final) {
                     if (try c.tryExistsSubmask(x, env, rest, path)) |fast| return fast;
+                    if (x.binds.len == 1 and x.binds[0].names.len == 1 and x.binds[0].pattern == null) {
+                        const s_ex = c.expr(x.binds[0].set, env, path, null) catch |e| switch (e) {
+                            error.CompileFailed => blk: {
+                                c.err_msg = "";
+                                c.unassigned = false;
+                                break :blk null;
+                            },
+                            else => return e,
+                        };
+                        if (s_ex) |se| if (se.ty.* == .bitset) {
+                            const dom_id = se.ty.bitset;
+                            if (try c.peelBitSetConstPreds(dom_id, x.body)) |peeled| {
+                                const masked = try c.pr("(({s}).cap({s}))", .{ se.code, peeled.mask_lit });
+                                const o = try c.openBitSetCode(dom_id, masked, env);
+                                var p2 = try c.copyPath(path);
+                                const body_code = if (peeled.rem.len == 0)
+                                    try c.cont(rest, &p2)
+                                else blk: {
+                                    var r_cont = rest;
+                                    var ri = peeled.rem.len;
+                                    while (ri > 1) {
+                                        ri -= 1;
+                                        const k = try c.a.create(Cont);
+                                        k.* = .{ .kind = .{ .node = .{ .n = peeled.rem[ri], .env = o.env } }, .next = r_cont };
+                                        r_cont = k;
+                                    }
+                                    break :blk try c.act(peeled.rem[0], o.env, r_cont, &p2);
+                                };
+                                return c.pr("{s}{s}{s}", .{ o.open, body_code, o.close });
+                            }
+                        };
+                    }
                 }
                 c.unassigned = false;
                 const o = c.openBinds(x.binds, env, path) catch |e| {
@@ -5093,7 +5742,13 @@ pub const Compiler = struct {
                 } else try s.print(c.a, "{{ if (c.on) return c.fail({d}, \"no CASE arm applies\"); }} ", .{n.line});
                 return s.items;
             },
-            .let => |x| return c.actWithDefer(x.body, try c.letEnv(x.defs, env), rest, path, deferred_at),
+            .let => |x| {
+                var decls: std.ArrayList(u8) = .empty;
+                const e2 = try c.letEnvMemo(x.defs, x.body, env, path, &decls);
+                const body = try c.actWithDefer(x.body, e2, rest, path, deferred_at);
+                if (decls.items.len == 0 or !c.final) return body;
+                return c.pr("{{ {s}{s}}} ", .{ decls.items, body });
+            },
             .ident, .app => {
                 const ref, const args: []*Node = switch (n.data) {
                     .ident => |x| .{ x.ref, &.{} },
