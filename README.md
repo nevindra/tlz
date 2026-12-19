@@ -221,4 +221,4 @@ Legacy subcommand aliases (`sim`, `mbt`, `conform`, `testgen`, `audit`, `explain
 
 ## Acknowledgements & License
 
-TLA+ and TLC are the work of Leslie Lamport and the TLA+ community. `tlz` takes architectural inspiration from `warpspec`. Roadmap tracked on [GitHub Issues](https://github.com/nevindra/tlz/issues). Licensed under [MIT](LICENSE).
+TLA+ and TLC are the work of Leslie Lamport and the TLA+ community. `tlz`'s engine takes architectural inspiration from `warpspec`, while `.tlz`'s syntax ergonomics, locked-contract workflow, and developer experience draw inspiration from [Quint](https://quint-lang.org), [Spock](https://spock.leostera.dev), and [Bend](https://github.com/bendlang/bend). Roadmap tracked on [GitHub Issues](https://github.com/nevindra/tlz/issues). Licensed under [MIT](LICENSE).
