@@ -143,14 +143,16 @@ out=$(printf '%s\n' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"Viol.tla","mode":"interp"}}}' \
   '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"tlz_check","arguments":{"spec":"Typo.tla"}}}' \
+  '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"tlz_testgen","arguments":{"spec":"Viol.tla","maxTraces":5,"maxDepth":10}}}' \
   | "$T" mcp)
 if printf '%s' "$out" | python3 -c '
 import json, sys
 ms = {m["id"]: m for m in map(json.loads, sys.stdin.read().splitlines())}
 assert ms[1]["result"]["serverInfo"]["name"] == "tlz"
-assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_guide", "tlz_audit", "tlz_explain", "tlz_lock_status", "tlz_eval", "tlz_simulate", "tlz_mbt", "tlz_conform", "tlz_inspect", "tlz_lint"]
+assert [t["name"] for t in ms[2]["result"]["tools"]] == ["tlz_check", "tlz_guide", "tlz_audit", "tlz_explain", "tlz_lock_status", "tlz_eval", "tlz_simulate", "tlz_mbt", "tlz_conform", "tlz_testgen", "tlz_inspect", "tlz_lint"]
 assert ms[3]["result"]["structuredContent"]["status"] == "invariant" and not ms[3]["result"]["isError"]
-assert ms[4]["result"]["isError"]'; then ok "mcp"; else bad "mcp: $(printf '%s' "$out" | head -c 300)"; fi
+assert ms[4]["result"]["isError"]
+assert ms[5]["result"]["structuredContent"]["status"] == "ok" and ms[5]["result"]["structuredContent"]["actionsCovered"] >= 1 and not ms[5]["result"]["isError"]'; then ok "mcp"; else bad "mcp: $(printf '%s' "$out" | head -c 300)"; fi
 
 # --- -auto-symmetry soundness (positive, distinguished leader, partial orbit, unsafe CHOOSE)
 ASDIR=$(mktemp -d)
@@ -743,6 +745,15 @@ if echo "$out99" | grep -q "spec.zig:45:686: error:" && echo "$out99" | grep -q 
 else
   bad "issue #99 text output: $out99"
 fi
+
+# Issue #49: tlz testgen (JSONL round-trip with tlz conform + ITF export)
+TGDIR=$(mktemp -d)
+trap 'rm -rf "$ASDIR" "$I97DIR" "$TGDIR"' EXIT
+jcheck "issue #49: tlz testgen actions JSONL" 'r["status"] == "ok" and r["actionsCovered"] == r["actionsTotal"] and r["actionsTotal"] == 3 and r["uncovered"] == [] and r["traces"] >= 1 and code == 0' "$T" testgen -json -coverage-target actions -maxtraces 10 -maxdepth 20 -out "$TGDIR/jsonl" ../conform/Q.tla
+for tf in "$TGDIR"/jsonl/*.jsonl; do
+  jcheck "issue #49: testgen JSONL passes conform ($(basename "$tf"))" 'r["status"] == "conforms" and code == 0' "$T" conform -json -trace "$tf" ../conform/Q.tla
+done
+jcheck "issue #49: tlz testgen ITF format" 'r["status"] == "ok" and r["format"] == "itf" and len(r["files"]) >= 1 and code == 0' "$T" testgen -json -format itf -out "$TGDIR/itf" ../conform/Q.tla
 
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

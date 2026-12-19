@@ -38,6 +38,7 @@ pub const lock = @import("lock.zig");
 pub const audit = @import("audit.zig");
 pub const mbt = @import("mbt.zig");
 pub const shrink = @import("shrink.zig");
+pub const testgen = @import("testgen.zig");
 
 pub const version = rt.version;
 pub const schema = rt.schema;

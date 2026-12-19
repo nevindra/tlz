@@ -30,6 +30,7 @@ const lock = @import("lock.zig");
 const audit = @import("audit.zig");
 const mbt = @import("mbt.zig");
 const viz = @import("viz.zig");
+const testgen = @import("testgen.zig");
 
 const Rep = format.Rep;
 const Prep = prep.Prep;
@@ -39,6 +40,7 @@ const usage =
     \\  tlz [check] [options] SPEC[.tla|.tlz]
     \\  tlz sim [-guided] [options] SPEC
     \\  tlz mbt --cmd CMD|--http URL [options] SPEC  active MBT against a real service
+    \\  tlz testgen [options] SPEC               export minimal action-coverage traces (JSONL/ITF)
     \\  tlz guide [--tla | --mbt | --patterns] [-json]  embedded syntax, patterns & agent guide
     \\  tlz lock [-json] LAWS.tlz                write .tlz.lock (human-only)
     \\  tlz audit [--mutate] [options] SPEC      dead-action, witness & single-bin mutation audit
@@ -210,6 +212,31 @@ const mbt_usage =
     \\
 ;
 
+const testgen_usage =
+    \\Usage:
+    \\  tlz testgen [options] SPEC[.tla|.tlz]
+    \\
+    \\Generate a compact suite of test traces maximizing action or branch coverage,
+    \\exported as JSON Lines (compatible with `tlz conform`) or Apalache ITF JSON.
+    \\
+    \\Options:
+    \\  -coverage-target actions|branches  coverage objective (default: actions)
+    \\  -maxtraces N                       maximum traces to export (default: 20)
+    \\  -maxdepth N                        maximum BFS / walk depth (default: 30)
+    \\  -maxstates N                       maximum states explored in BFS (default: 200000)
+    \\  -seed N                            PRNG seed for tie-breaking & walks (default: 1)
+    \\  -format jsonl|itf                  trace format (default: jsonl)
+    \\  -out DIR                           directory to write trace files
+    \\  -config FILE|-                     cfg file (default: SPEC.cfg)
+    \\  -profile NAME                      select named `check NAME:` profile in .tlz
+    \\  -const NAME=VALUE                  override CONSTANT from cfg (repeatable; alias: -D)
+    \\  -I DIR                             add directory to module search path
+    \\  -timeout SECS                      stop after SECS seconds
+    \\  -maxmem SIZE|PCT                   stop if RSS exceeds SIZE or % of RAM
+    \\  -json                              print schema-2 JSON result
+    \\
+;
+
 const eval_usage =
     \\Usage:
     \\  tlz eval [-config FILE|-] [-const NAME=VALUE]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
@@ -308,6 +335,10 @@ const Opts = struct {
     lock_status_mode: bool = false,
     fmt_mode: bool = false,
     fmt_write: bool = false,
+    testgen_mode: bool = false,
+    testgen_target: testgen.Target = .actions,
+    testgen_max_traces: usize = 20,
+    testgen_fmt: testgen.Format = .jsonl,
 
     fn toPrep(o: *const Opts) prep.Opts {
         return .{
@@ -820,7 +851,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro" };
+const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -915,6 +946,9 @@ fn realMain(init: std.process.Init) !u8 {
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "mbt")) {
         o.mbt_mode = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "testgen")) {
+        o.testgen_mode = true;
         i += 1;
     }
     var bad: ?[]const u8 = null;
@@ -1166,6 +1200,44 @@ fn realMain(init: std.process.Init) !u8 {
             }
         } else if (eq(u8, name, "guided")) {
             o.sim_guided = true;
+        } else if (o.testgen_mode and eq(u8, name, "coverage-target")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-coverage-target needs 'actions' or 'branches'";
+                break;
+            }
+            if (eq(u8, args[i], "actions")) {
+                o.testgen_target = .actions;
+            } else if (eq(u8, args[i], "branches")) {
+                o.testgen_target = .branches;
+            } else {
+                bad = "-coverage-target must be 'actions' or 'branches'";
+                break;
+            }
+        } else if (o.testgen_mode and eq(u8, name, "maxtraces")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-maxtraces needs a number";
+                break;
+            }
+            o.testgen_max_traces = std.fmt.parseInt(usize, args[i], 10) catch {
+                bad = "-maxtraces needs a non-negative number";
+                break;
+            };
+        } else if (o.testgen_mode and eq(u8, name, "format")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-format needs 'jsonl' or 'itf'";
+                break;
+            }
+            if (eq(u8, args[i], "jsonl")) {
+                o.testgen_fmt = .jsonl;
+            } else if (eq(u8, args[i], "itf")) {
+                o.testgen_fmt = .itf;
+            } else {
+                bad = "-format must be 'jsonl' or 'itf'";
+                break;
+            }
         } else if (o.mbt_mode and eq(u8, name, "cmd")) {
             i += 1;
             if (i >= args.len) {
@@ -1305,7 +1377,7 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
             var hb: [4096]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &hb);
-            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else if (o.mbt_mode) mbt_usage else usage);
+            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else if (o.mbt_mode) mbt_usage else if (o.testgen_mode) testgen_usage else usage);
             try fw.interface.flush();
             return 0;
         } else {
@@ -1466,6 +1538,26 @@ fn realMain(init: std.process.Init) !u8 {
             .workers = o.workers,
             .interp_only = o.mode == .interp,
             .json = o.json,
+        });
+    }
+    if (o.testgen_mode) {
+        if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz testgen [-coverage-target actions|branches] [-maxtraces N] [-maxdepth N] [-format jsonl|itf] [-out DIR] [-json] SPEC" }, "no spec file given", .{});
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
+        const pr = try a.create(Prep);
+        const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
+        if (pc != 0) return pc;
+        defer pr.deinit();
+        return testgen.run(a, io, &pr.p, .{
+            .coverage_target = o.testgen_target,
+            .max_traces = o.testgen_max_traces,
+            .max_depth = o.max_depth orelse 30,
+            .max_states = o.max_states orelse 200_000,
+            .seed = o.seed orelse 1,
+            .fmt = o.testgen_fmt,
+            .out_dir = o.emit_tla_out,
+            .json = o.json,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
         });
     }
     if (o.mbt_mode) {

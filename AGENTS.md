@@ -15,6 +15,7 @@ tlz check -json -timeout 120 -maxmem 4G Spec.tla          # bounded BFS; read la
 tlz check -json --verdict model.tlz                       # strict .tlz CI gate (lock + strict-pack + witnesses + cross-check)
 tlz audit -json --mutate model.tlz                        # dead actions, witness reachability, single-binary mutation score
 tlz eval -json --why-not Spec.tla 'Act' -state '<state>'  # pinpoint failing guard conjuncts
+tlz testgen -json -out traces/ Spec.tla                   # export minimal action-coverage JSONL/ITF test traces
 tlz mbt -json --cmd "./harness" --guided --shrink --require-lock model.tlz
 ```
 
@@ -53,10 +54,10 @@ Trace steps contain `action` (`null` on initial state), `changed`, JSON `state`,
 
 ## MCP Server (`tlz mcp`)
 
-Register the 11-tool stdio MCP server:
+Register the 12-tool stdio MCP server:
 
 ```sh
 claude mcp add tlz -- tlz mcp
 ```
 
-Tools: `tlz_guide`, `tlz_check`, `tlz_mbt`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`. (`tlz_lock` is intentionally omitted so only humans/CI can lock contracts.) `isError` is set only for setup errors, not spec violations.
+Tools: `tlz_guide`, `tlz_check`, `tlz_mbt`, `tlz_testgen`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`. (`tlz_lock` is intentionally omitted so only humans/CI can lock contracts.) `isError` is set only for setup errors, not spec violations.

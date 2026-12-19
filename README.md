@@ -26,7 +26,7 @@ Finished in 0.21s   (peak RSS: 14.6 MB)
 - **TLC-exact semantics + sound reductions:** Exact generated/distinct/depth parity with TLC, full liveness (`[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P` under `WF`/`SF` + general GPVW Büchi in interp), and unified `-reduce` (orbit symmetry, dead-variable canonicalization, Sleep-Set/Ample-Set POR).
 - **`.tlz` surface language & human-locked contracts:** Optional typed, indentation-clean `.tlz` specs ([RFC-0001](docs/rfcs/0001-tlz-language-and-dst.md)) with split `LAWS.tlz` + `model.tlz`, tamper-evident `.tlz.lock` (`tlz lock` / `--require-lock`, exit `14`), strict CI gate (`--verdict`), single-binary mutation auditing (`tlz audit --mutate`), deterministic `tlz explain`, and lossless `--emit-tla` export to TLC.
 - **End-to-end verification & interactive debugging:** Active Model-Based Testing (`tlz mbt --cmd|--http --guided --shrink`), streaming conformance (`tlz conform -trace -`), coverage-guided simulation (`tlz sim -guided`), static linter (`tlz lint`), guard debugger (`tlz eval --why-not`), structural `-trace-diff`, Mermaid/ITF/DOT export, single-file HTML reports (`tlz viz`), and live click-to-step web studio (`tlz studio`).
-- **Agent-native by design:** Schema-2 `-json` (and `-json=stream`) on every subcommand, embedded version-locked `tlz guide [--tla|--mbt|--patterns]`, repeatable `-const K=V` overrides (no temp `.cfg` hacks), `-maxmem` RSS guard, and a native 11-tool stdio MCP server (`tlz mcp`).
+- **Agent-native by design:** Schema-2 `-json` (and `-json=stream`) on every subcommand, embedded version-locked `tlz guide [--tla|--mbt|--patterns]`, repeatable `-const K=V` overrides (no temp `.cfg` hacks), `-maxmem` RSS guard, `tlz testgen`, and a native 12-tool stdio MCP server (`tlz mcp`).
 
 ## Benchmarks
 
@@ -99,10 +99,10 @@ Ready-to-use Agent Skills live under [`skills/`](skills/) (compatible with Claud
 - **[`tlz-spec`](skills/tlz-spec/SKILL.md)** — `.tlz` authoring, contract-lock discipline (never touch `LAWS.tlz`/`.tlz.lock`), `--verdict`, `--mutate`, and `--emit-tla`.
 - **[`tlz-mbt`](skills/tlz-mbt/SKILL.md)** — Gate 2 Active MBT (`--cmd`/`--http`, `--guided`, `--shrink`, `.tlz-repro` replay) and streaming conformance.
 
-Or connect the native 11-tool MCP server and embedded guides directly:
+Or connect the native 12-tool MCP server and embedded guides directly:
 
 ```sh
-claude mcp add tlz -- tlz mcp     # 11 tools over stdio (`tlz_lock` intentionally omitted)
+claude mcp add tlz -- tlz mcp     # 12 tools over stdio (`tlz_lock` intentionally omitted)
 tlz guide                         # version-locked syntax & loop reference (--tla | --mbt | --patterns)
 ```
 
@@ -116,6 +116,7 @@ tlz guide                         # version-locked syntax & loop reference (--tl
 | Command | Purpose |
 |---|---|
 | `tlz [check] [opts] SPEC` | Model check `.tla` or `.tlz` (`-config`, `-profile`, `-const K=V`, `-reduce[=sym,dead,por]`, `-interp`, `-compiled`, `-workers N`, `-deadlock`, `-deterministic`, `-timeout`, `-maxmem`, `-maxstates`, `-maxdepth`, `-json[=stream]`, `-trace-diff`, `-dumpTrace itf\|dot\|mermaid FILE`, `--require-lock`, `--strict-pack`, `--verdict`, `--emit-tla -out DIR`) |
+| `tlz testgen [-out DIR] SPEC` | Export minimal action/branch-coverage traces in JSONL (`conform`-compatible) or Apalache ITF JSON |
 | `tlz guide [--tla\|--mbt\|--patterns]` | Version-locked embedded reference (`-json` supported) |
 | `tlz lock LAWS.tlz` / `tlz lock-status` | Write (human-only) or verify canonical AST `.tlz.lock` |
 | `tlz audit [--mutate] SPEC` | Dead-action, witness reachability, and single-binary mutation audit |
@@ -128,7 +129,7 @@ tlz guide                         # version-locked syntax & loop reference (--tl
 | `tlz inspect` / `tlz lint` | Inspect structure/reductions or statically lint before BFS |
 | `tlz viz` / `tlz studio` | Single-file interactive HTML report or live click-to-step web studio |
 | `tlz cache [path\|size\|list\|clean]` | Manage `$TLZ_CACHE` (default `~/.cache/tlz`) |
-| `tlz mcp` | 11-tool MCP server over stdio (`tlz_check`, `tlz_mbt`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_guide`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) |
+| `tlz mcp` | 12-tool MCP server over stdio (`tlz_check`, `tlz_mbt`, `tlz_testgen`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_guide`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) |
 
 ### Exit codes
 

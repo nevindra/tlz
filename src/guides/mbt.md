@@ -53,3 +53,9 @@ For huge or unbounded specs, run compiled native coverage-guided simulation with
 ```sh
 tlz sim -guided -num 50000 -depth 200 -seed 1 Spec.tlz
 ```
+
+## Offline Action-Coverage Trace Generation (`tlz testgen`)
+Export a minimal suite of JSONL (`tlz conform`-compatible) or Apalache ITF traces covering all reachable actions or effect branches:
+```sh
+tlz testgen -json -coverage-target actions -maxtraces 20 -maxdepth 30 -out traces/ Spec.tlz
+```
