@@ -819,5 +819,10 @@ jcheck "issue #53: -inductive StrongInv ok (interp)" 'r["status"] == "ok" and r.
 jcheck "issue #53: -inductive StrongInv ok (compiled)" 'r["status"] == "ok" and r["path"] == "compiled" and r.get("inductive") is True and code == 0' "$T" check -json -compiled -inductive TypeOK -inv StrongInv "$TGDIR/Ind.tla"
 jcheck "issue #53: -inductive BadBase fails Init => Inv" 'r["status"] == "invariant-init" and r["name"] == "BadBase" and code == 12' "$T" check -json -interp -inductive TypeOK -inv BadBase "$TGDIR/Ind.tla"
 
+# Issue #10: compiled tableau properties and WF/SF inside a property
+jcheck "issue #10: compiled tableau P1Spec" 'r["status"] == "liveness" and r["path"] == "compiled" and r["distinct"] == 8 and r["loopTo"] == 4 and code == 13' "$T" check -json -compiled -deterministic -config ../lang/LtlP1Spec.cfg ../lang/Ltl.tla
+jcheck "issue #10: compiled WF inside property P6Spec (false)" 'r["status"] == "liveness" and r["path"] == "compiled" and r["distinct"] == 8 and code == 13' "$T" check -json -compiled -deterministic -config ../lang/LtlP6Spec.cfg ../lang/Ltl.tla
+jcheck "issue #10: compiled WF inside property P7Spec (true)" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 8 and code == 0' "$T" check -json -compiled -deterministic -config ../lang/LtlP7Spec.cfg ../lang/Ltl.tla
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

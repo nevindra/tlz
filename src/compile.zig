@@ -3194,7 +3194,25 @@ pub const Compiler = struct {
                 for (x.updates) |u| f = try c.update(n, f, u.path, u.val, env, path);
                 return f;
             },
-            .action_sq, .action_angle, .fairness => return c.fail(n.line, "temporal formula in an expression", .{}),
+            .action_sq => |x| {
+                const a_code = try c.boolEx(x.a, env, path);
+                const pn = try c.a.create(Node);
+                pn.* = .{ .line = n.line, .data = .{ .prime = x.sub } };
+                const eq_n = try c.a.create(Node);
+                eq_n.* = .{ .line = n.line, .data = .{ .binop = .{ .op = .eq, .l = pn, .r = x.sub } } };
+                const u_code = try c.boolEx(eq_n, env, path);
+                return .{ .code = try c.pr("(({s}) or ({s}))", .{ a_code, u_code }), .ty = t_bool };
+            },
+            .action_angle => |x| {
+                const a_code = try c.boolEx(x.a, env, path);
+                const pn = try c.a.create(Node);
+                pn.* = .{ .line = n.line, .data = .{ .prime = x.sub } };
+                const neq_n = try c.a.create(Node);
+                neq_n.* = .{ .line = n.line, .data = .{ .binop = .{ .op = .neq, .l = pn, .r = x.sub } } };
+                const ch_code = try c.boolEx(neq_n, env, path);
+                return .{ .code = try c.pr("(({s}) and ({s}))", .{ a_code, ch_code }), .ty = t_bool };
+            },
+            .fairness => return c.fail(n.line, "temporal formula in an expression", .{}),
             .lambda => return c.fail(n.line, "LAMBDA is not supported by the compiler yet", .{}),
         }
     }
@@ -5909,6 +5927,23 @@ pub const Compiler = struct {
                 }
                 return c.guard(n, env, rest, path, deferred_at);
             },
+            .action_sq => |x| {
+                var p1 = try c.copyPath(path);
+                var p2 = try c.copyPath(path);
+                const c1 = try c.act(x.a, env, rest, &p1);
+                const u = try c.a.create(Node);
+                u.* = .{ .line = n.line, .data = .{ .unop = .{ .op = .unchanged, .e = x.sub } } };
+                const c2 = try c.act(u, env, rest, &p2);
+                return c.pr("{{ {s}}} {{ {s}}} ", .{ c1, c2 });
+            },
+            .action_angle => |x| {
+                const pn = try c.a.create(Node);
+                pn.* = .{ .line = n.line, .data = .{ .prime = x.sub } };
+                const neq_n = try c.a.create(Node);
+                neq_n.* = .{ .line = n.line, .data = .{ .binop = .{ .op = .neq, .l = pn, .r = x.sub } } };
+                const k = Cont{ .kind = .{ .node = .{ .n = neq_n, .env = env } }, .next = rest };
+                return c.act(x.a, env, &k, path);
+            },
             else => return c.guard(n, env, rest, path, deferred_at),
         }
     }
@@ -5939,8 +5974,11 @@ pub const Compiler = struct {
         preds: []const []const u8 = &.{},
         fair: []const []const u8 = &.{},
         subs: []const []const u8 = &.{},
+        fair_fallback: []const bool = &.{},
         /// [][A]_v properties: the Boolean [A]_v over (s, t)
         acts: []const []const u8 = &.{},
+        /// action atoms for tableau properties / WF-SF inside properties: Boolean over (s, t)
+        atoms: []const []const u8 = &.{},
         /// the cfg's VIEW, over s
         view: ?Ex = null,
         /// Per-mutant compiled Next bodies (single-binary `tlz audit --mutate`)
@@ -6011,17 +6049,43 @@ pub const Compiler = struct {
         }
         const fair = try c.a.alloc([]const u8, lv.fair.len);
         const subs = try c.a.alloc([]const u8, lv.fair.len);
-        for (lv.fair, fair, subs) |f, *code, *sub| {
+        const fbs = try c.a.alloc(bool, lv.fair.len);
+        for (lv.fair, fair, subs, fbs) |f, *code, *sub, *fb| {
             const env = try c.liveEnv(f.env);
             var pth = try c.freshPath();
             c.in_fair = @max(f.a.line, 1);
             defer c.in_fair = 0;
-            code.* = try c.act(f.a, env, null, &pth);
-            sub.* = if (f.all_vars) "" else try c.subChanged(f.sub, env);
+            const saved_msg = c.err_msg;
+            const saved_line = c.err_line;
+            if (c.act(f.a, env, null, &pth)) |act_code| {
+                code.* = act_code;
+                sub.* = if (f.all_vars) "" else try c.subChanged(f.sub, env);
+                fb.* = false;
+            } else |er| {
+                if (er != error.CompileFailed or f.cond or f.step_atom == null) return er;
+                c.err_msg = saved_msg;
+                c.err_line = saved_line;
+                code.* = "";
+                sub.* = "";
+                fb.* = true;
+            }
+        }
+        const atoms = try c.a.alloc([]const u8, lv.atoms.len);
+        for (lv.atoms, atoms) |at, *code| {
+            const env = try c.liveEnv(at.env);
+            var pth = try c.stepPath();
+            const holds = try c.boolEx(at.a, env, &pth);
+            code.* = switch (at.kind) {
+                .plain => holds,
+                .angle => try c.pr("({s}) and ({s})", .{ holds, try c.subChanged(at.sub.?, env) }),
+                .square => try c.pr("!({s}) or ({s})", .{ try c.subChanged(at.sub.?, env), holds }),
+            };
         }
         out.preds = preds;
         out.fair = fair;
         out.subs = subs;
+        out.fair_fallback = fbs;
+        out.atoms = atoms;
     }
 
     fn genAll(c: *Compiler) Err!Parts {
@@ -6490,16 +6554,44 @@ pub fn constsBlob(c: *Compiler, check_deadlock: bool) Err![]const u8 {
 fn emitLive(c: *Compiler, out: *std.ArrayList(u8), parts: Compiler.Parts) Err!void {
     const a = c.a;
     const lv = c.live orelse {
-        try out.appendSlice(a, "pub const has_live = false;\npub const has_graph = false;\npub const nacts = 0;\npub const npreds = 0;\npub const nfair = 0;\npub const fair_strong = [0]bool{};\npub const fair_all = [0]bool{};\npub const props = [0]rt.Prop{};\n\n");
+        try out.appendSlice(a, "pub const has_live = false;\npub const has_graph = false;\npub const nacts = 0;\npub const npreds = 0;\npub const nfair = 0;\npub const natoms = 0;\npub const live_stutter = false;\npub const live_cond_mask: u64 = ~@as(u64, 0);\npub const fair_strong = [0]bool{};\npub const fair_all = [0]bool{};\npub const fair_fallback = [0]bool{};\npub const fair_step_atom = [0]u32{};\npub const props = [0]rt.Prop{};\npub const auts = [0]rt.G.Aut{};\n\n");
         return;
     };
-    try out.print(a, "pub const has_live = true;\npub const has_graph = {};\npub const nacts = {d};\npub const npreds = {d};\npub const nfair = {d};\n", .{ lv.graph, lv.acts.len, lv.preds.len, lv.fair.len });
+    try out.print(a, "pub const has_live = true;\npub const has_graph = {};\npub const nacts = {d};\npub const npreds = {d};\npub const nfair = {d};\npub const natoms = {d};\npub const live_stutter = {};\npub const live_cond_mask: u64 = 0x{x};\n", .{ lv.graph, lv.acts.len, lv.preds.len, lv.fair.len, lv.atoms.len, lv.stutter, lv.cond_mask });
     try out.print(a, "pub const fair_strong = [{d}]bool{{ ", .{lv.fair.len});
     for (lv.fair) |f| try out.print(a, "{}, ", .{f.strong});
     try out.print(a, "}};\npub const fair_all = [{d}]bool{{ ", .{lv.fair.len});
     for (lv.fair) |f| try out.print(a, "{}, ", .{f.all_vars});
+    try out.print(a, "}};\npub const fair_fallback = [{d}]bool{{ ", .{lv.fair.len});
+    for (parts.fair_fallback) |fb| try out.print(a, "{}, ", .{fb});
+    try out.print(a, "}};\npub const fair_step_atom = [{d}]u32{{ ", .{lv.fair.len});
+    for (lv.fair) |f| try out.print(a, "{d}, ", .{f.step_atom orelse 0});
     try out.print(a, "}};\npub const props = [{d}]rt.Prop{{\n", .{lv.props.len});
-    for (lv.props) |pr| try out.print(a, "    .{{ .name = {s}, .kind = .{s}, .p = {d}, .q = {d}, .act = {d} }},\n", .{ try quoted(a, pr.name), @tagName(pr.kind), pr.p, pr.q, pr.act });
+    for (lv.props) |pr| try out.print(a, "    .{{ .name = {s}, .kind = .{s}, .p = {d}, .q = {d}, .act = {d}, .aut = {d} }},\n", .{ try quoted(a, pr.name), @tagName(pr.kind), pr.p, pr.q, pr.act, pr.aut });
+    try out.appendSlice(a, "};\n");
+    try out.print(a, "pub const auts = [{d}]rt.G.Aut{{\n", .{lv.auts.len});
+    for (lv.auts) |au| {
+        try out.appendSlice(a, "    .{\n        .nodes = &[_]rt.G.ANode{\n");
+        for (au.nodes) |nd| {
+            try out.appendSlice(a, "            .{ .lits = &[_]rt.G.Lit{");
+            for (nd.lits, 0..) |l, li| {
+                if (li > 0) try out.appendSlice(a, ", ");
+                try out.print(a, ".{{ .kind = .{s}, .idx = {d}, .neg = {} }}", .{ @tagName(l.kind), l.idx, l.neg });
+            }
+            try out.appendSlice(a, "}, .succ = &[_]u32{");
+            for (nd.succ, 0..) |su, si| {
+                if (si > 0) try out.appendSlice(a, ", ");
+                try out.print(a, "{d}", .{su});
+            }
+            try out.print(a, "}}, .acc = 0x{x} }},\n", .{nd.acc});
+        }
+        try out.appendSlice(a, "        },\n        .init = &[_]u32{");
+        for (au.init, 0..) |ini, ii| {
+            if (ii > 0) try out.appendSlice(a, ", ");
+            try out.print(a, "{d}", .{ini});
+        }
+        try out.print(a, "}},\n        .nacc = {d},\n    }},\n", .{au.nacc});
+    }
     try out.appendSlice(a, "};\n\n");
     for (parts.preds, 0..) |code, i| {
         try out.print(a, "fn pred{d}(c: *rt.Ctx, s: *const State) anyerror!bool {{\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    return {s};\n}}\n\n", .{ i, code });
@@ -6516,6 +6608,16 @@ fn emitLive(c: *Compiler, out: *std.ArrayList(u8), parts: Compiler.Parts) Err!vo
     try out.appendSlice(a, "pub fn actProp(c: *rt.Ctx, s: *const State, t: *const State, k: usize, same: bool) anyerror!bool {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n    rt.touch(same);\n    switch (k) {\n");
     for (parts.acts, 0..) |code, i| try out.print(a, "        {d} => return {s},\n", .{ i, code });
     try out.appendSlice(a, "        else => unreachable,\n    }\n}\n\n");
+    try out.appendSlice(a, "pub fn atomBits(c: *rt.Ctx, s: *const State, t: *const State) anyerror!u64 {\n    @setEvalBranchQuota(10_000_000);\n    rt.touch(c);\n    rt.touch(s);\n    rt.touch(t);\n");
+    if (parts.atoms.len == 0) {
+        try out.appendSlice(a, "    return 0;\n}\n\n");
+    } else {
+        try out.appendSlice(a, "    var bits: u64 = 0;\n");
+        for (parts.atoms, 0..) |code, j| {
+            try out.print(a, "    if ({s}) bits |= @as(u64, 1) << {d};\n", .{ code, lv.fair.len + j });
+        }
+        try out.appendSlice(a, "    return bits;\n}\n\n");
+    }
 }
 
 /// Does `name` occur as a word in the generated code?

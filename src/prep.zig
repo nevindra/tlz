@@ -1195,8 +1195,6 @@ fn collectPermSets(sc: *E.Ctx, a: std.mem.Allocator, n: *const ast.Node, out: *s
 
 /// Why the compiler cannot take a prepared spec although it parses it, or null.
 pub fn notCompilable(pr: *const Prep) ?[]const u8 {
-    for (pr.live.fair) |f| if (!f.cond) return "WF/SF inside a property is checked by the interpreter only";
-    if (pr.live.auts.len > 0 or pr.live.atoms.len > 0) return "this temporal property is checked by the interpreter only";
     if (pr.p.postcondition != null) return "POSTCONDITION is checked by the interpreter only";
     return null;
 }

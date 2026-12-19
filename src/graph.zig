@@ -46,7 +46,7 @@ pub const Lit = struct { kind: LitKind, idx: u32, neg: bool };
 
 /// A generalised Büchi automaton: a run must visit a node of each acceptance
 /// set (bit j of `acc`) infinitely often.
-pub const ANode = struct { lits: []Lit, succ: []const u32, acc: u64 };
+pub const ANode = struct { lits: []const Lit, succ: []const u32, acc: u64 };
 pub const Aut = struct { nodes: []const ANode, init: []const u32, nacc: u32 };
 
 pub const max_fair = 64;

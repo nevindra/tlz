@@ -264,10 +264,18 @@ pub const Compiler = struct {
         };
         // atom literals name their edge bit now that the fairness entries are known
         const nfair: u32 = @intCast(c.fair.items.len);
-        for (c.auts.items) |au| for (au.nodes) |nd| for (nd.lits) |*l| if (l.kind == .atom) {
-            l.kind = .step;
-            l.idx += nfair;
-        };
+        for (c.auts.items) |*au| {
+            const mut_nodes = try c.p.a.dupe(G.ANode, au.nodes);
+            for (mut_nodes) |*nd| {
+                const mut_lits = try c.p.a.dupe(G.Lit, nd.lits);
+                for (mut_lits) |*l| if (l.kind == .atom) {
+                    l.kind = .step;
+                    l.idx += nfair;
+                };
+                nd.lits = mut_lits;
+            }
+            au.nodes = mut_nodes;
+        }
         var cond: u64 = 0;
         for (c.fair.items, 0..) |f, k| if (f.cond) {
             cond |= @as(u64, 1) << @intCast(k);

@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const G = @import("graph.zig");
+pub const G = @import("graph.zig");
 
 /// The tlz version, and the version of the JSON result format (`schema`).
 pub const version = "0.6.0";
@@ -4602,6 +4602,8 @@ pub fn Search(comptime S: type) type {
             // liveness graph: the states expanded, with their edges (pruned when !S.has_graph)
             rec: if (S.has_graph) G.Records else void = if (S.has_graph) .{} else {},
             succ: std.ArrayList(u64) = .empty,
+            succ_bits: std.ArrayList(u64) = .empty,
+            out_bits: u64 = 0,
             masks: std.ArrayList(u64) = .empty,
             pbits: []u64 = &.{},
             fair_k: usize = 0,
@@ -5070,9 +5072,14 @@ pub fn Search(comptime S: type) type {
                 };
                 const fp = try w.fpOf(&st, same);
                 if (comptime S.nacts > 0) if (w.cur_fp != 0) try w.checkActs(&st, fp);
+                var abits: u64 = 0;
+                if (comptime S.has_graph and S.natoms > 0) if (w.cur_fp != 0) {
+                    abits = try S.atomBits(w.ctx, w.cur, &st);
+                };
                 if (w.sh.constrained and !try w.inModel(&st)) {
                     // not stored and so never expanded, nor a step of the graph;
                     // invariants are still checked on it
+                    if (comptime S.has_graph and S.natoms > 0) w.out_bits |= abits;
                     if (try checkInv(w.ctx, &st, w.from_next, cmask)) |name| w.fail(.invariant, st, name, fp, true, w.emitKey(), 0);
                     return;
                 }
@@ -5085,7 +5092,10 @@ pub fn Search(comptime S: type) type {
                     if (w.batch_len == batch_cap) try w.flushBatch();
                     return;
                 }
-                if (comptime S.has_graph) if (w.cur_fp != 0) try w.succ.append(pa, normFp(fp));
+                if (comptime S.has_graph) if (w.cur_fp != 0) {
+                    try w.succ.append(pa, normFp(fp));
+                    if (comptime S.natoms > 0) try w.succ_bits.append(pa, abits);
+                };
                 if (!try w.insertFp(fp)) return;
                 if (try w.violates(&st, fp, cmask)) return;
                 try w.keep(&st, fp);
@@ -5149,13 +5159,41 @@ pub fn Search(comptime S: type) type {
             /// its predicates.
             fn record(w: *Worker, s: *const S.State, c: *Ctx) !void {
                 const items = w.succ.items;
-                std.mem.sort(u64, items, {}, std.sort.asc(u64));
                 var n: usize = 0;
-                for (items) |x| {
-                    if (x == w.cur_fp) continue;
-                    if (n > 0 and items[n - 1] == x) continue;
-                    items[n] = x;
-                    n += 1;
+                var merged_abits: []u64 = &.{};
+                if (comptime S.natoms > 0) {
+                    const idx = try c.a.alloc(u32, items.len);
+                    for (idx, 0..) |*x, i| x.* = @intCast(i);
+                    std.mem.sort(u32, idx, items, struct {
+                        fn lt(fps: []const u64, a: u32, b: u32) bool {
+                            return fps[a] < fps[b];
+                        }
+                    }.lt);
+                    const sorted_fp = try c.a.alloc(u64, items.len);
+                    const sorted_ab = try c.a.alloc(u64, items.len);
+                    for (idx, sorted_fp, sorted_ab) |k, *xf, *xb| {
+                        xf.* = items[k];
+                        xb.* = w.succ_bits.items[k];
+                    }
+                    merged_abits = try c.a.alloc(u64, items.len);
+                    for (sorted_fp, sorted_ab) |x, b| {
+                        if (x == w.cur_fp) continue;
+                        if (n > 0 and items[n - 1] == x) {
+                            merged_abits[n - 1] |= b;
+                            continue;
+                        }
+                        items[n] = x;
+                        merged_abits[n] = b;
+                        n += 1;
+                    }
+                } else {
+                    std.mem.sort(u64, items, {}, std.sort.asc(u64));
+                    for (items) |x| {
+                        if (x == w.cur_fp) continue;
+                        if (n > 0 and items[n - 1] == x) continue;
+                        items[n] = x;
+                        n += 1;
+                    }
                 }
                 w.succ.items.len = n;
                 try w.masks.resize(pa, n);
@@ -5164,8 +5202,28 @@ pub fn Search(comptime S: type) type {
                 w.mode = 2;
                 defer w.mode = 0;
                 for (0..S.nfair) |k| {
+                    if (comptime S.natoms > 0) {
+                        if (S.fair_fallback[k]) {
+                            const bit = @as(u64, 1) << @intCast(k);
+                            const abit = @as(u64, 1) << @intCast(S.nfair + S.fair_step_atom[k]);
+                            var any = w.out_bits;
+                            for (merged_abits[0..n]) |b| any |= b;
+                            if (any & abit != 0) w.fair_enabled |= bit;
+                            continue;
+                        }
+                    }
                     w.fair_k = k;
                     try S.fair(c, s, w, k);
+                }
+                if (comptime S.natoms > 0) {
+                    for (w.masks.items[0..n], merged_abits[0..n]) |*m, b| {
+                        m.* |= b;
+                    }
+                }
+                if (comptime S.live_stutter) {
+                    const sb: u64 = if (comptime S.natoms > 0) try S.atomBits(c, s, s) else 0;
+                    try w.succ.append(pa, w.cur_fp);
+                    try w.masks.append(pa, sb);
                 }
                 @memset(w.pbits, 0);
                 try S.predBits(c, s, w.pbits);
@@ -5264,7 +5322,13 @@ pub fn Search(comptime S: type) type {
                     return e;
                 };
                 w.cur_fp = normFp(cfp);
-                if (comptime S.has_graph) w.succ.clearRetainingCapacity();
+                if (comptime S.has_graph) {
+                    w.succ.clearRetainingCapacity();
+                    if (comptime S.natoms > 0) {
+                        w.succ_bits.clearRetainingCapacity();
+                        w.out_bits = 0;
+                    }
+                }
                 S.next(&c, s_ptr, w) catch |e| {
                     if (e == error.EvalFailed and !w.eval_failed) w.failEvalAt(Key.of(w.cur_idx, w.successors), 0);
                     return e;
@@ -5315,7 +5379,13 @@ pub fn Search(comptime S: type) type {
                 };
                 w.cur_fp = normFp(cfp);
                 if (w.sh.keyed) w.sh.level_fps[w.cur_idx] = w.cur_fp;
-                if (comptime S.has_graph) w.succ.clearRetainingCapacity();
+                if (comptime S.has_graph) {
+                    w.succ.clearRetainingCapacity();
+                    if (comptime S.natoms > 0) {
+                        w.succ_bits.clearRetainingCapacity();
+                        w.out_bits = 0;
+                    }
+                }
                 S.next(&c, &s, w) catch |e| {
                     if (e == error.EvalFailed and !w.eval_failed) w.failEvalAt(Key.of(w.cur_idx, w.successors), 0);
                     return e;
@@ -6572,6 +6642,8 @@ pub fn Search(comptime S: type) type {
                     w.sorted = .empty;
                     w.succ.deinit(pa);
                     w.succ = .empty;
+                    w.succ_bits.deinit(pa);
+                    w.succ_bits = .empty;
                     w.masks.deinit(pa);
                     w.masks = .empty;
                 }
@@ -6625,7 +6697,7 @@ pub fn Search(comptime S: type) type {
                 sh.order = .empty;
             }
             const strong: [S.nfair]bool = S.fair_strong;
-            const verdict = try G.analyze(g, &strong, &S.props, if (partial) built.expanded else null);
+            const verdict = try G.analyzeAll(g, &strong, S.live_cond_mask, &S.props, &S.auts, if (partial) built.expanded else null);
             switch (verdict) {
                 .ok => return false,
                 .bad => |b| {
