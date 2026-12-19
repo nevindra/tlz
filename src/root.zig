@@ -42,6 +42,11 @@ pub const mbt = @import("mbt.zig");
 pub const shrink = @import("shrink.zig");
 pub const testgen = @import("testgen.zig");
 pub const diff = @import("diff.zig");
+pub const toml = @import("toml.zig");
+pub const agent_json = @import("agent_json.zig");
+pub const propose = @import("propose.zig");
+pub const summary_md = @import("summary_md.zig");
+pub const codegen = @import("codegen.zig");
 
 pub const version = rt.version;
 pub const schema = rt.schema;
@@ -817,4 +822,42 @@ test "tlz business-logic quick fixes: map-lit strict-pack, for-alias, per-entity
 
 test {
     _ = daemon;
+    _ = toml;
+    _ = agent_json;
+    _ = propose;
+    _ = summary_md;
+    _ = codegen;
+    _ = @import("vm_parity_test.zig");
+}
+
+test "check.collect_all returns 1 shortest counterexample per distinct violated invariant" {
+    const io = std.testing.io;
+    const tla =
+        \\---- MODULE MultiViol ----
+        \\EXTENDS Integers
+        \\VARIABLE x
+        \\Init == x = 0
+        \\Inc == x < 5 /\ x' = x + 1
+        \\Next == Inc
+        \\InvEarly == x < 2
+        \\InvLate == x < 4
+        \\InvOk == x <= 5
+        \\====
+    ;
+    const cfg_src = "INIT Init\nNEXT Next\nINVARIANT InvEarly\nINVARIANT InvLate\nINVARIANT InvOk\nCHECK_DEADLOCK FALSE\n";
+    var sp = try Spec.loadSource(std.testing.allocator, io, tla, cfg_src, .{ .no_deadlock = true });
+    defer sp.deinit();
+    const res = try check.run(sp.program(), .{
+        .threads = 1,
+        .check_deadlock = false,
+        .io = io,
+        .collect_all = true,
+        .max_violations = 16,
+    });
+    try std.testing.expectEqual(check.Outcome.invariant, res.outcome);
+    try std.testing.expectEqualStrings("InvEarly", res.bad_invariant);
+    try std.testing.expect(res.trace != null and res.trace.?.len == 3); // x=0,1,2
+    try std.testing.expectEqual(@as(usize, 1), res.extra_violations.len);
+    try std.testing.expectEqualStrings("InvLate", res.extra_violations[0].name);
+    try std.testing.expect(res.extra_violations[0].trace != null and res.extra_violations[0].trace.?.len == 5); // x=0,1,2,3,4
 }

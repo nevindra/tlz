@@ -1,6 +1,8 @@
 //! `tlz mcp`: a Model Context Protocol server on stdin/stdout (JSON-RPC 2.0,
-//! one message per line). Each tool runs this same binary with `-json` and
-//! returns its result object, so the tools cannot drift from the command line.
+//! one message per line). Exposes 6 warm AX tools (`tlz_verify`, `tlz_propose_law`,
+//! `tlz_test`, `tlz_debug`, `tlz_diff`, `tlz_guide`) backed by `daemon.WarmEngine`
+//! when eligible and self-subprocess execution otherwise so CLI and MCP never drift.
+//! `tlz_lock` is intentionally omitted so only humans/CI can lock contracts.
 
 const std = @import("std");
 const rt = @import("rt.zig");
@@ -11,18 +13,12 @@ const protocol_version = "2025-06-18";
 
 const tools_json =
     \\[
-    \\{"name":"tlz_check","description":"Model check a TLA+ (.tla) or .tlz spec (every reachable state) with tlz. Returns tlz's JSON result: status ok | invariant | invariant-init | deadlock | liveness | law-tampered | audit-failed | error | incomplete | setup-error; a counterexample `trace`; setup errors with file, line, col and hint. Bounded by `timeout` (default 120 s).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tla or .tlz file"},"config":{"type":"string","description":"path of the .cfg file (default: the spec's name with .cfg)"},"profile":{"type":"string","description":"named `check NAME:` profile in a .tlz file"},"constants":{"type":"object","description":"override cfg CONSTANTS without editing files"},"timeout":{"type":"number","description":"seconds before stopping with status incomplete (default 120)"},"maxStates":{"type":"integer","description":"stop after about this many distinct states"},"maxDepth":{"type":"integer","description":"do not expand states deeper than this"},"maxMem":{"type":"string","description":"RSS memory ceiling before stopping with status incomplete (e.g. '4G', '512M', '75%')"},"mode":{"type":"string","enum":["auto","interp","compiled"],"description":"auto (default): interpreter first, compiled when the state space is big"},"workers":{"type":"integer"},"budget":{"type":"number","description":"interpreter seconds before compiling in auto mode (default 2)"},"seed":{"type":"integer","description":"PRNG seed for RandomElement"},"reduce":{"description":"sound safety reductions: true (all), or comma-separated subset of sym,dead,por"},"deterministic":{"type":"boolean","description":"match 1-worker violation tie-breaking across workers"},"coverage":{"type":"boolean","description":"report states per action and actions never enabled (interpreter)"},"noDeadlock":{"type":"boolean","description":"do not check for deadlock"},"requireLock":{"type":"boolean","description":"require a valid .tlz.lock file (exit 14 if missing or tampered)"},"strictPack":{"type":"boolean","description":"fail compilation if any state variable falls back to heap / boxed rt.Val"},"verdict":{"type":"boolean","description":"strict CI gate: enforce .tlz.lock, --strict-pack, witness reachability, zero dead actions, and compiled==interp cross-check"},"noWitness":{"type":"boolean","description":"skip witness reachability check on .tlz specs"}},"required":["spec"]}},
-    \\{"name":"tlz_guide","description":"Return the version-locked embedded tlz reference guide (`tlz` for .tlz v0.1 syntax & loop, `tla` for TLA+ workflow, `mbt` for conformance & Active MBT protocol, `patterns` for business-process blueprints).","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["tlz","tla","mbt","patterns"],"description":"guide topic (default: tlz)"}}}},
-    \\{"name":"tlz_audit","description":"Audit a .tlz or .tla spec for dead actions, unreachable witnesses, and (with mutate: true) weak laws via single-binary parameterized mutation testing.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"config":{"type":"string"},"profile":{"type":"string"},"constants":{"type":"object"},"mutate":{"type":"boolean","description":"run single-binary parameterized mutation testing"},"maxMutants":{"type":"integer","description":"maximum number of mutants to generate (default 32)"},"mutantMaxStates":{"type":"integer","description":"per-mutant state bound (default 100000)"},"mutantTimeout":{"type":"number","description":"per-mutant timeout in seconds (default 5)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '4G', '50%')"},"requireLock":{"type":"boolean"},"mode":{"type":"string","enum":["auto","interp"]}},"required":["spec"]}},
-    \\{"name":"tlz_explain","description":"Generate a deterministic (non-LLM) human-review summary of a .tlz spec: observable/internal variables, laws, witness reachability, lock status, and a Mermaid diagram.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"profile":{"type":"string"},"constants":{"type":"object"}},"required":["spec"]}},
-    \\{"name":"tlz_lock_status","description":"Read-only check of .tlz.lock status against a .tlz spec (modifying .tlz.lock is intentionally human-only via CLI `tlz lock`).","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"requireLock":{"type":"boolean"}},"required":["spec"]}},
-    \\{"name":"tlz_eval","description":"Evaluate a TLA+ expression of a spec with the cfg's constants. Without `state`: a constant expression's value. With `state`: a state expression's value in that state (e.g. an invariant), or for an action (Next, Send(\"a\")) the successors of the state, each with its action, params and changed variables. Pass `whyNot: true` to report the failing guard conjuncts when an action is not enabled.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"expr":{"type":"string","description":"a TLA+ expression"},"state":{"type":"string","description":"a predicate (x = 1 /\\ y = <<>>) or a JSON object of variable values, e.g. a trace step"},"whyNot":{"type":"boolean","description":"when an action has no successors, report failing guard conjuncts with file, line, expression and value"},"config":{"type":"string"},"constants":{"type":"object","description":"override cfg CONSTANTS (e.g. {\"N\":3})"}},"required":["spec","expr"]}},
-    \\{"name":"tlz_simulate","description":"Random or coverage-guided simulation of a TLA+/.tlz spec: follow behaviours and check invariants and deadlock on them. Pass guided: true for coverage-guided corpus exploration on deep state spaces. Finding no error proves nothing; PROPERTIES are not checked.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"config":{"type":"string"},"profile":{"type":"string"},"constants":{"type":"object","description":"override cfg CONSTANTS"},"num":{"type":"integer","description":"behaviours (default 1000)"},"depth":{"type":"integer","description":"steps per behaviour (default 100)"},"guided":{"type":"boolean","description":"enable coverage-guided simulation with bounded corpus queue"},"workers":{"type":"integer"},"seed":{"type":"integer"},"noDeadlock":{"type":"boolean","description":"do not check for deadlock"},"timeout":{"type":"number","description":"seconds (default 120)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '2G', '50%')"}},"required":["spec"]}},
-    \\{"name":"tlz_mbt","description":"Active Model-Based Testing against a real service via NDJSON subprocess (`cmd`) or HTTP endpoint (`http`). Live dual-checks every step against LAWS (invariants + always_step) and the spec model via O(1) direct binding, with optional coverage-guided scheduling (`guided: true`), strict coverage gates (`requireAllActions`, `requireAllFields`, `requireWitnesses`), causal shrinking (`shrink: true`), and deterministic replay (`replay`).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tlz or .tla spec"},"cmd":{"type":"string","description":"shell command for NDJSON stdin/stdout harness"},"http":{"type":"string","description":"HTTP POST URL for JSON harness endpoint"},"runs":{"type":"integer","description":"number of test episodes (default 100)"},"depth":{"type":"integer","description":"max steps per episode (default 50)"},"seed":{"type":"integer","description":"PRNG seed (default 1)"},"guided":{"type":"boolean","description":"enable coverage-guided and witness-directed action scheduler"},"shrink":{"type":"boolean","description":"run causal-aware trace shrinker with flake detection on failure"},"replay":{"type":"string","description":"path to a saved .jsonl reproducer to replay deterministically"},"noRepro":{"type":"boolean","description":"do not save .tlz-repro/<kind>_<seed>.jsonl on failure"},"requireLock":{"type":"boolean","description":"require valid .tlz.lock (exit 14 if missing or tampered)"},"requireAllActions":{"type":"boolean","description":"fail (exit 15) if any spec action was never accepted"},"requireAllFields":{"type":"boolean","description":"fail (exit 15) if any observable field was never returned"},"requireWitnesses":{"type":"boolean","description":"fail (exit 15) if any .tlz witness was never reached"},"timeout":{"type":"number","description":"seconds before stopping (default 120)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '2G', '50%')"},"config":{"type":"string"},"profile":{"type":"string"},"constants":{"type":"object"}},"required":["spec"]}},
-    \\{"name":"tlz_conform","description":"Check that a recorded run of the real system (JSON Lines, one observation per line: {\"action\":..., \"params\":..., \"state\":{...}}) is a behaviour of the spec. Supports coverage gates (`requireAllActions`, `requireAllFields`, `requireWitnesses`) and returns a `coverage` summary.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"trace":{"type":"string","description":"path of the JSON Lines log"},"config":{"type":"string"},"constants":{"type":"object","description":"override cfg CONSTANTS"},"hidden":{"type":"integer","description":"unlogged steps allowed before each observation"},"stutter":{"type":"boolean"},"behavior":{"type":"boolean","description":"include one full-state matching behaviour"},"limit":{"type":"integer","description":"stop when more than N candidate states match (default 100000)"},"noConstraints":{"type":"boolean","description":"ignore CONSTRAINT and ACTION_CONSTRAINT"},"requireAllActions":{"type":"boolean","description":"fail (exit 15) if any spec action was not observed"},"requireAllFields":{"type":"boolean","description":"fail (exit 15) if any observable field was not logged"},"requireWitnesses":{"type":"boolean","description":"fail (exit 15) if any .tlz witness was not reached"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '2G', '50%')"}},"required":["spec","trace"]}},
-    \\{"name":"tlz_testgen","description":"Generate a minimal suite of test traces covering reachable spec actions or branches, exporting JSON Lines (compatible with tlz conform) or Apalache ITF JSON.","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tla or .tlz file"},"config":{"type":"string"},"profile":{"type":"string"},"constants":{"type":"object"},"coverageTarget":{"type":"string","enum":["actions","branches"],"description":"coverage objective (default: actions)"},"maxTraces":{"type":"integer","description":"maximum number of traces to export (default: 20)"},"maxDepth":{"type":"integer","description":"maximum BFS/walk depth (default: 30)"},"maxStates":{"type":"integer","description":"maximum states explored during BFS (default: 200000)"},"seed":{"type":"integer","description":"PRNG seed (default: 1)"},"format":{"type":"string","enum":["jsonl","itf"],"description":"output trace format (default: jsonl)"},"outDir":{"type":"string","description":"directory to write trace_001.jsonl / .itf.json files"},"timeout":{"type":"number","description":"seconds before stopping (default 120)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '2G', '50%')"}},"required":["spec"]}},
-    \\{"name":"tlz_inspect","description":"Inspect a TLA+ spec and its optional cfg: returns module name, extends, constants, variables, definitions (with arity and line), assumptions, instances, and cfg directives.","inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"config":{"type":"string"},"constants":{"type":"object","description":"override cfg CONSTANTS"}},"required":["spec"]}},
-    \\{"name":"tlz_lint","description":"Run static analysis on a .tlz or TLA+ (.tla) spec without running BFS: validates syntax, finite bounds, lowering, and name resolution, and detects unprimed updates (TLA+), missing variable assignments (TLA+), unused variables/constants/definitions, and shadowed names.","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tlz or .tla file"},"config":{"type":"string"},"profile":{"type":"string","description":"named `check NAME:` profile in a .tlz file"},"constants":{"type":"object","description":"override cfg CONSTANTS"}},"required":["spec"]}}
+    \\{"name":"tlz_verify","description":"1-turn batched verification of a .tlz or TLA+ (.tla) spec. Defaults to `tlz check -json=agent` (Schema-3: static lints, lock status, shortest counterexample per violated law, witness reachability, dead actions, dynamic redundant-guard notes, and boolean/counted gate checklist). Set `staticOnly: true` for pure static lint, `mutate: true` for mutation auditing with surviving escaped traces, `verdict: true` for the strict CI gate, `sim: true` for random/guided simulation, `summaryMd: true` for a single-pass PR review Markdown summary, or `lockStatusOnly: true` for read-only `.tlz.lock` status.","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tlz or .tla file"},"config":{"type":"string","description":"path of the .cfg file (default: spec name with .cfg)"},"profile":{"type":"string","description":"named `check NAME:` profile in a .tlz file"},"constants":{"type":"object","description":"override cfg CONSTANTS without editing files"},"staticOnly":{"type":"boolean","description":"pure static lint only (no BFS)"},"mutate":{"type":"boolean","description":"run mutation audit and include surviving mutants with escaped traces"},"verdict":{"type":"boolean","description":"strict CI gate: lock + strict-pack + witnesses + dead-actions + cross-check"},"sim":{"type":"boolean","description":"run random or coverage-guided simulation (not a proof)"},"guided":{"type":"boolean","description":"enable coverage-guided simulation when sim=true"},"num":{"type":"integer","description":"simulation behaviours when sim=true"},"depth":{"type":"integer","description":"simulation depth when sim=true"},"summaryMd":{"type":"boolean","description":"return a single-pass PR review Markdown summary with bounded-scope warnings"},"lockStatusOnly":{"type":"boolean","description":"read-only check of .tlz.lock status against the spec"},"collectAll":{"type":"boolean","description":"collect at most 1 shortest counterexample per violated law (max 16)"},"requireLock":{"type":"boolean","description":"require a valid .tlz.lock file (exit 14 if missing or tampered)"},"strictPack":{"type":"boolean","description":"fail compilation if any state variable falls back to heap/boxed Val"},"noWitness":{"type":"boolean","description":"skip witness reachability check on .tlz specs"},"noDeadlock":{"type":"boolean","description":"disable deadlock checking (--no-deadlock)"},"timeout":{"type":"number","description":"seconds before stopping with status incomplete (default: 60)"},"maxStates":{"type":"integer","description":"stop after about this many distinct states (exit 98)"},"maxDepth":{"type":"integer","description":"do not expand states deeper than this (exit 98)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '4G', '512M', '70%')"},"mode":{"type":"string","enum":["auto","interp","compiled"],"description":"engine mode (default: auto)"},"workers":{"type":"integer","description":"worker threads"},"maxMutants":{"type":"integer","description":"max mutants when mutate=true (default: 32)"},"mutantMaxStates":{"type":"integer","description":"per-mutant state bound when mutate=true"},"mutantTimeout":{"type":"number","description":"per-mutant timeout seconds when mutate=true"},"seed":{"type":"integer","description":"PRNG seed"}},"required":["spec"]}},
+    \\{"name":"tlz_propose_law","description":"Read-only hypothetical verifier backed by `tlz check --propose-law`. Checks whether a candidate `law ...` holds on the model, preserves all witnesses, and kills surviving mutant(s), then returns a unified `git diff LAWS.tlz` for human review and `tlz lock`. Never modifies files on disk.","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tlz spec file"},"law":{"type":"string","description":"candidate law snippet (e.g. \"law non_neg: x >= 0\")"},"profile":{"type":"string","description":"named `check NAME:` profile"},"noDeadlock":{"type":"boolean","description":"disable deadlock checking (--no-deadlock)"},"checkMutants":{"type":"boolean","description":"compare surviving mutants before and after (default: true)"},"maxMutants":{"type":"integer","description":"maximum mutants to compare"},"timeout":{"type":"number","description":"timeout in seconds (default: 30)"}},"required":["spec","law"]}},
+    \\{"name":"tlz_test","description":"Gate 2 real-code verification backed by `tlz test -json`. Supports `mode: \"mbt\"` (active NDJSON/HTTP MBT with :err_code validation, disabled-action probing, shrinking & native repro export), `mode: \"trace\"` (streaming passive JSONL conformance), and `mode: \"gen\"` (export minimal action/branch-coverage traces).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tlz or .tla spec"},"mode":{"type":"string","enum":["mbt","trace","gen"],"description":"test mode (inferred from cmd/http/trace/outDir if omitted)"},"cmd":{"type":"string","description":"shell command for NDJSON stdin/stdout harness (mbt)"},"http":{"type":"string","description":"HTTP POST URL for JSON harness endpoint (mbt)"},"runs":{"type":"integer","description":"number of MBT episodes (default: 100)"},"depth":{"type":"integer","description":"max steps per MBT episode or tracegen walk"},"seed":{"type":"integer","description":"PRNG seed"},"guided":{"type":"boolean","description":"coverage-guided and witness-directed scheduler"},"shrink":{"type":"boolean","description":"causal-aware shrinking with flake detection"},"probeDisabled":{"type":"integer","description":"probe disabled actions per episode (mbt)"},"noProbeDisabled":{"type":"boolean","description":"disable probing of disabled actions (mbt)"},"strictErrorOrder":{"type":"boolean","description":"enforce top-to-bottom require error codes (mbt)"},"exportRepro":{"type":"string","enum":["vitest","pytest","go"],"description":"export failing counterexample as a runnable regression test"},"replay":{"type":"string","description":"replay a saved .tlz-repro/*.jsonl file deterministically"},"noRepro":{"type":"boolean","description":"do not save .tlz-repro/*.jsonl on failure"},"requireLock":{"type":"boolean","description":"require valid .tlz.lock (exit 14 if missing or tampered)"},"requireAllActions":{"type":"boolean","description":"fail (exit 15) if any spec action was never accepted/observed"},"requireAllFields":{"type":"boolean","description":"fail (exit 15) if any observable field was never returned/logged"},"requireWitnesses":{"type":"boolean","description":"fail (exit 15) if any .tlz witness was never reached"},"trace":{"type":"string","description":"path to JSON Lines log (trace mode)"},"hidden":{"type":"integer","description":"unlogged steps allowed before each observation (trace mode)"},"stutter":{"type":"boolean","description":"allow observations repeating the state (trace mode)"},"behavior":{"type":"boolean","description":"include one matching behaviour in output (trace mode)"},"limit":{"type":"integer","description":"candidate frontier limit (trace mode)"},"noConstraints":{"type":"boolean","description":"ignore CONSTRAINT and ACTION_CONSTRAINT (trace mode)"},"outDir":{"type":"string","description":"output directory for exported traces (gen mode)"},"format":{"type":"string","enum":["jsonl","itf"],"description":"trace format for gen mode (default: jsonl)"},"coverageTarget":{"type":"string","enum":["actions","branches"],"description":"coverage objective for gen mode (default: actions)"},"maxTraces":{"type":"integer","description":"maximum traces to export in gen mode"},"maxStates":{"type":"integer","description":"maximum BFS states in gen mode"},"timeout":{"type":"number","description":"timeout in seconds (default: 60)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '2G', '70%')"},"config":{"type":"string","description":"path of the .cfg file"},"profile":{"type":"string","description":"named `check NAME:` profile"},"constants":{"type":"object","description":"override cfg CONSTANTS"}},"required":["spec"]}},
+    \\{"name":"tlz_debug","description":"Interactive agent debugger backed by `tlz eval -json` (uses in-process WarmEngine for plain eval/why_not). Modes: `eval` (constant/state expr or action successors), `why_not` (failing guard conjuncts for a disabled action), `inspect_state` (all enabled + disabled actions with failing guard conjuncts in 1 call), `find_path` (shortest path from Init to a state predicate).","inputSchema":{"type":"object","properties":{"spec":{"type":"string","description":"path of the .tlz or .tla spec"},"mode":{"type":"string","enum":["eval","why_not","inspect_state","find_path"],"description":"debug mode (default: eval)"},"expr":{"type":"string","description":"TLA+ expression, action, or predicate (optional for inspect_state)"},"state":{"type":"string","description":"state predicate or JSON object (e.g. from a trace step)"},"profile":{"type":"string","description":"named `check NAME:` profile"},"config":{"type":"string","description":"path of the .cfg file"},"constants":{"type":"object","description":"override cfg CONSTANTS"},"maxStates":{"type":"integer","description":"max BFS states for find_path"},"maxDepth":{"type":"integer","description":"max BFS depth for find_path"},"timeout":{"type":"number","description":"timeout in seconds"}},"required":["spec"]}},
+    \\{"name":"tlz_diff","description":"Structural, state-space, action-coverage, and optional refinement diff between two spec versions (`tlz diff`).","inputSchema":{"type":"object","properties":{"oldSpec":{"type":"string","description":"path of the baseline OLD spec"},"newSpec":{"type":"string","description":"path of the updated NEW spec"},"checkRefinement":{"type":"boolean","description":"verify every init state and non-stuttering step of NEW is allowed by OLD"},"profile":{"type":"string","description":"named `check NAME:` profile in .tlz specs"},"configOld":{"type":"string","description":"cfg file for OLD spec"},"configNew":{"type":"string","description":"cfg file for NEW spec"},"constants":{"type":"object","description":"override cfg CONSTANTS"},"noDeadlock":{"type":"boolean","description":"disable deadlock checking"},"maxStates":{"type":"integer","description":"bound BFS distinct states"},"maxDepth":{"type":"integer","description":"bound BFS depth"},"timeout":{"type":"number","description":"timeout in seconds (default: 60)"},"maxMem":{"type":"string","description":"RSS memory ceiling (e.g. '4G', '70%')"}},"required":["oldSpec","newSpec"]}},
+    \\{"name":"tlz_guide","description":"Return the version-locked embedded tlz reference guide (`tlz` for .tlz syntax & core loop, `tla` for TLA+ workflow, `mbt` for conformance & Active MBT protocol, `patterns` for copy-ready business blueprints).","inputSchema":{"type":"object","properties":{"topic":{"type":"string","enum":["tlz","tla","mbt","patterns"],"description":"guide topic (default: tlz)"}}}}
     \\]
 ;
 
@@ -60,10 +56,45 @@ fn flag(args: std.json.ObjectMap, k: []const u8) bool {
     return v == .bool and v.bool;
 }
 
-/// The tlz command line for a tool call, or an error message.
+fn appendConstants(a: std.mem.Allocator, v: *std.ArrayList([]const u8), args: std.json.ObjectMap) !void {
+    if (args.get("constants")) |cv| if (cv == .object) {
+        var it = cv.object.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            const expr = switch (kv.value_ptr.*) {
+                .string => |s| blk: {
+                    const trimmed = std.mem.trimStart(u8, s, " \t");
+                    if (std.mem.startsWith(u8, trimmed, "<-"))
+                        break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ k, trimmed });
+                    break :blk try std.fmt.allocPrint(a, "{s}={s}", .{ k, s });
+                },
+                .integer => |n| try std.fmt.allocPrint(a, "{s}={d}", .{ k, n }),
+                .bool => |b| try std.fmt.allocPrint(a, "{s}={s}", .{ k, if (b) "TRUE" else "FALSE" }),
+                else => continue,
+            };
+            try v.appendSlice(a, &.{ "-const", expr });
+        }
+    };
+}
+
+fn appendCommonSpecOpts(a: std.mem.Allocator, v: *std.ArrayList([]const u8), args: std.json.ObjectMap) !void {
+    if (str(args, "config")) |c| try v.appendSlice(a, &.{ "-config", c });
+    if (str(args, "profile")) |pf| try v.appendSlice(a, &.{ "--profile", pf });
+    try appendConstants(a, v, args);
+}
+
+fn appendBounds(a: std.mem.Allocator, v: *std.ArrayList([]const u8), args: std.json.ObjectMap, default_timeout: f64) !void {
+    try v.appendSlice(a, &.{ "--timeout", try std.fmt.allocPrint(a, "{d}", .{num(args, "timeout") orelse default_timeout}) });
+    if (int(args, "maxStates")) |n| try v.appendSlice(a, &.{ "--max-states", try std.fmt.allocPrint(a, "{d}", .{n}) });
+    if (int(args, "maxDepth")) |n| try v.appendSlice(a, &.{ "--max-depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
+    if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "--max-mem", m });
+}
+
+/// The tlz command line for a tool call, or an error.
 fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.json.ObjectMap) ![]const []const u8 {
     var v: std.ArrayList([]const u8) = .empty;
     try v.append(a, self);
+
     if (std.mem.eql(u8, tool, "tlz_guide")) {
         try v.appendSlice(a, &.{ "guide", "-json" });
         if (str(args, "topic")) |tp| {
@@ -71,7 +102,177 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
         }
         return v.items;
     }
+
+    if (std.mem.eql(u8, tool, "tlz_diff")) {
+        const old_spec = str(args, "oldSpec") orelse return error.MissingSpec;
+        const new_spec = str(args, "newSpec") orelse return error.MissingSpec;
+        try v.appendSlice(a, &.{ "diff", "-json" });
+        if (flag(args, "checkRefinement")) try v.append(a, "--check-refinement");
+        if (str(args, "configOld")) |co| try v.appendSlice(a, &.{ "-config-old", co });
+        if (str(args, "configNew")) |cn| try v.appendSlice(a, &.{ "-config-new", cn });
+        if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
+        try appendBounds(a, &v, args, 60);
+        try appendCommonSpecOpts(a, &v, args);
+        try v.appendSlice(a, &.{ "--", old_spec, new_spec });
+        return v.items;
+    }
+
     const spec = str(args, "spec") orelse return error.MissingSpec;
+
+    // ── Consolidated 6-tool surface ──
+    if (std.mem.eql(u8, tool, "tlz_verify")) {
+        try v.append(a, "check");
+        if (flag(args, "staticOnly")) {
+            try v.appendSlice(a, &.{ "--static", "-json" });
+        } else if (flag(args, "lockStatusOnly")) {
+            try v.appendSlice(a, &.{ "--lock-status", "-json" });
+            if (flag(args, "requireLock")) try v.append(a, "--require-lock");
+        } else if (flag(args, "summaryMd")) {
+            try v.appendSlice(a, &.{ "--summary-md", "-" });
+            try appendBounds(a, &v, args, 60);
+            if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
+            if (flag(args, "noWitness")) try v.append(a, "--no-witness");
+            if (flag(args, "collectAll")) try v.append(a, "--collect-all");
+            if (int(args, "workers")) |n| try v.appendSlice(a, &.{ "--workers", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (str(args, "mode")) |mode| {
+                if (std.mem.eql(u8, mode, "interp")) try v.append(a, "--interp") else if (std.mem.eql(u8, mode, "compiled")) try v.append(a, "--compiled");
+            }
+        } else if (flag(args, "sim")) {
+            try v.append(a, "-json");
+            if (int(args, "num")) |n| {
+                try v.appendSlice(a, &.{ "--sim", try std.fmt.allocPrint(a, "num={d}", .{n}) });
+            } else {
+                try v.append(a, "--sim");
+            }
+            if (int(args, "depth")) |d| try v.appendSlice(a, &.{ "-depth", try std.fmt.allocPrint(a, "{d}", .{d}) });
+            if (flag(args, "guided")) try v.append(a, "--guided");
+            if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
+            if (int(args, "workers")) |n| try v.appendSlice(a, &.{ "--workers", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            try appendBounds(a, &v, args, 60);
+        } else if (flag(args, "verdict")) {
+            try v.appendSlice(a, &.{ "-json", "--verdict" });
+            if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
+            if (int(args, "workers")) |n| try v.appendSlice(a, &.{ "--workers", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (str(args, "mode")) |mode| {
+                if (std.mem.eql(u8, mode, "interp")) try v.append(a, "--interp") else if (std.mem.eql(u8, mode, "compiled")) try v.append(a, "--compiled");
+            }
+            try appendBounds(a, &v, args, 60);
+        } else {
+            // Default: 1-turn batched AX verdict (`-json=agent`), optionally with `--mutate`.
+            try v.append(a, "-json=agent");
+            if (flag(args, "mutate")) try v.append(a, "--mutate");
+            if (int(args, "maxMutants")) |n| try v.appendSlice(a, &.{ "--max-mutants", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (int(args, "mutantMaxStates")) |n| try v.appendSlice(a, &.{ "--mutant-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (num(args, "mutantTimeout")) |t| try v.appendSlice(a, &.{ "--mutant-timeout", try std.fmt.allocPrint(a, "{d}", .{t}) });
+            if (flag(args, "collectAll")) try v.append(a, "--collect-all");
+            if (flag(args, "requireLock")) try v.append(a, "--require-lock");
+            if (flag(args, "strictPack")) try v.append(a, "--strict-pack");
+            if (flag(args, "noWitness")) try v.append(a, "--no-witness");
+            if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
+            if (int(args, "workers")) |n| try v.appendSlice(a, &.{ "--workers", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (str(args, "mode")) |mode| {
+                if (std.mem.eql(u8, mode, "interp")) try v.append(a, "--interp") else if (std.mem.eql(u8, mode, "compiled")) try v.append(a, "--compiled");
+            }
+            try appendBounds(a, &v, args, 60);
+        }
+        try appendCommonSpecOpts(a, &v, args);
+        try v.appendSlice(a, &.{ "--", spec });
+        return v.items;
+    }
+
+    if (std.mem.eql(u8, tool, "tlz_propose_law")) {
+        const law = str(args, "law") orelse return error.MissingLaw;
+        try v.appendSlice(a, &.{ "check", "-json", "--propose-law", law });
+        if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
+        if (args.get("checkMutants")) |cm| {
+            if (cm == .bool and !cm.bool) try v.appendSlice(a, &.{ "--max-mutants", "0" });
+        }
+        if (int(args, "maxMutants")) |n| try v.appendSlice(a, &.{ "--max-mutants", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        try appendBounds(a, &v, args, 30);
+        try appendCommonSpecOpts(a, &v, args);
+        try v.appendSlice(a, &.{ "--", spec });
+        return v.items;
+    }
+
+    if (std.mem.eql(u8, tool, "tlz_test")) {
+        const mode = str(args, "mode") orelse blk: {
+            if (str(args, "trace") != null) break :blk "trace";
+            if (str(args, "outDir") != null) break :blk "gen";
+            break :blk "mbt";
+        };
+        try v.appendSlice(a, &.{ "test", "-json" });
+        if (std.mem.eql(u8, mode, "trace")) {
+            const tr = str(args, "trace") orelse return error.MissingTrace;
+            try v.appendSlice(a, &.{ "--trace", tr });
+            if (int(args, "hidden")) |n| try v.appendSlice(a, &.{ "--hidden", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (flag(args, "stutter")) try v.append(a, "--stutter");
+            if (flag(args, "behavior")) try v.append(a, "--behavior");
+            if (int(args, "limit")) |n| try v.appendSlice(a, &.{ "--limit", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (flag(args, "noConstraints")) try v.append(a, "--noconstraints");
+            if (flag(args, "requireAllActions")) try v.append(a, "--require-all-actions");
+            if (flag(args, "requireAllFields")) try v.append(a, "--require-all-fields");
+            if (flag(args, "requireWitnesses")) try v.append(a, "--require-witnesses");
+            try appendBounds(a, &v, args, 60);
+        } else if (std.mem.eql(u8, mode, "gen")) {
+            const od = str(args, "outDir") orelse "traces";
+            try v.appendSlice(a, &.{ "--gen", od });
+            if (str(args, "coverageTarget")) |ct| try v.appendSlice(a, &.{ "--coverage-target", ct });
+            if (int(args, "maxTraces")) |n| try v.appendSlice(a, &.{ "--maxtraces", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (str(args, "format")) |fm| try v.appendSlice(a, &.{ "--format", fm });
+            if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            try appendBounds(a, &v, args, 60);
+        } else {
+            // mbt mode
+            if (str(args, "cmd")) |c| try v.appendSlice(a, &.{ "--cmd", c });
+            if (str(args, "http")) |h| try v.appendSlice(a, &.{ "--http", h });
+            if (int(args, "runs")) |n| try v.appendSlice(a, &.{ "--runs", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (int(args, "depth")) |n| try v.appendSlice(a, &.{ "-depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (flag(args, "guided")) try v.append(a, "--guided");
+            if (flag(args, "shrink")) try v.append(a, "--shrink");
+            if (int(args, "probeDisabled")) |n| try v.appendSlice(a, &.{ "--probe-disabled", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (flag(args, "noProbeDisabled")) try v.append(a, "--no-probe-disabled");
+            if (flag(args, "strictErrorOrder")) try v.append(a, "--strict-error-order");
+            if (str(args, "exportRepro")) |er| try v.appendSlice(a, &.{ "--export-repro", er });
+            if (str(args, "replay")) |rp| try v.appendSlice(a, &.{ "--replay", rp });
+            if (flag(args, "noRepro")) try v.append(a, "--no-repro");
+            if (flag(args, "requireLock")) try v.append(a, "--require-lock");
+            if (flag(args, "requireAllActions")) try v.append(a, "--require-all-actions");
+            if (flag(args, "requireAllFields")) try v.append(a, "--require-all-fields");
+            if (flag(args, "requireWitnesses")) try v.append(a, "--require-witnesses");
+            try appendBounds(a, &v, args, 60);
+        }
+        try appendCommonSpecOpts(a, &v, args);
+        try v.appendSlice(a, &.{ "--", spec });
+        return v.items;
+    }
+
+    if (std.mem.eql(u8, tool, "tlz_debug")) {
+        const mode = str(args, "mode") orelse "eval";
+        try v.appendSlice(a, &.{ "eval", "-json" });
+        if (str(args, "state")) |s| try v.appendSlice(a, &.{ "-state", s });
+        if (std.mem.eql(u8, mode, "why_not")) {
+            try v.append(a, "--why-not");
+        } else if (std.mem.eql(u8, mode, "inspect_state")) {
+            try v.append(a, "--inspect-state");
+        } else if (std.mem.eql(u8, mode, "find_path")) {
+            try v.append(a, "--find-path");
+            if (int(args, "maxStates")) |n| try v.appendSlice(a, &.{ "--max-states", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (int(args, "maxDepth")) |n| try v.appendSlice(a, &.{ "--max-depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
+            if (num(args, "timeout")) |t| try v.appendSlice(a, &.{ "--timeout", try std.fmt.allocPrint(a, "{d}", .{t}) });
+        }
+        try appendCommonSpecOpts(a, &v, args);
+        try v.appendSlice(a, &.{ "--", spec });
+        if (!std.mem.eql(u8, mode, "inspect_state")) {
+            try v.append(a, str(args, "expr") orelse return error.MissingExpr);
+        } else if (str(args, "expr")) |ex| {
+            try v.append(a, ex);
+        }
+        return v.items;
+    }
+
+    // ── Silent legacy compatibility aliases (NOT advertised in tools/list) ──
     if (std.mem.eql(u8, tool, "tlz_check")) {
         try v.append(a, "-json");
         const mode = str(args, "mode") orelse "auto";
@@ -93,7 +294,7 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
         if (flag(args, "por")) try v.append(a, "-reduce=por");
         if (flag(args, "deterministic")) try v.append(a, "-deterministic");
         if (flag(args, "coverage")) try v.append(a, "-coverage");
-        if (flag(args, "noDeadlock")) try v.append(a, "-deadlock");
+        if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
         if (flag(args, "requireLock")) try v.append(a, "--require-lock");
         if (flag(args, "strictPack")) try v.append(a, "--strict-pack");
         if (flag(args, "verdict")) try v.append(a, "--verdict");
@@ -110,7 +311,7 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
     } else if (std.mem.eql(u8, tool, "tlz_explain")) {
         try v.appendSlice(a, &.{ "explain", "-json" });
     } else if (std.mem.eql(u8, tool, "tlz_lock_status")) {
-        try v.appendSlice(a, &.{ "lock-status", "-json" });
+        try v.appendSlice(a, &.{ "check", "--lock-status", "-json" });
         if (flag(args, "requireLock")) try v.append(a, "--require-lock");
     } else if (std.mem.eql(u8, tool, "tlz_eval")) {
         try v.appendSlice(a, &.{ "eval", "-json" });
@@ -123,15 +324,15 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
         if (int(args, "workers")) |n| try v.appendSlice(a, &.{ "-workers", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (flag(args, "guided")) try v.append(a, "-guided");
-        if (flag(args, "noDeadlock")) try v.append(a, "-deadlock");
+        if (flag(args, "noDeadlock")) try v.append(a, "--no-deadlock");
         if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "-maxmem", m });
     } else if (std.mem.eql(u8, tool, "tlz_mbt")) {
-        try v.appendSlice(a, &.{ "mbt", "-json" });
+        try v.appendSlice(a, &.{ "test", "-json" });
         if (str(args, "cmd")) |c| try v.appendSlice(a, &.{ "--cmd", c });
         if (str(args, "http")) |h| try v.appendSlice(a, &.{ "--http", h });
         if (int(args, "runs")) |n| try v.appendSlice(a, &.{ "--runs", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (int(args, "depth")) |n| try v.appendSlice(a, &.{ "--depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "--seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (int(args, "depth")) |n| try v.appendSlice(a, &.{ "-depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (flag(args, "guided")) try v.append(a, "--guided");
         if (flag(args, "shrink")) try v.append(a, "--shrink");
         if (str(args, "replay")) |rp| try v.appendSlice(a, &.{ "--replay", rp });
@@ -140,55 +341,36 @@ fn argvFor(a: std.mem.Allocator, self: []const u8, tool: []const u8, args: std.j
         if (flag(args, "requireAllActions")) try v.append(a, "--require-all-actions");
         if (flag(args, "requireAllFields")) try v.append(a, "--require-all-fields");
         if (flag(args, "requireWitnesses")) try v.append(a, "--require-witnesses");
-        if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "-maxmem", m });
-        try v.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d}", .{num(args, "timeout") orelse 120}) });
+        if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "--max-mem", m });
+        try v.appendSlice(a, &.{ "--timeout", try std.fmt.allocPrint(a, "{d}", .{num(args, "timeout") orelse 120}) });
     } else if (std.mem.eql(u8, tool, "tlz_conform")) {
-        try v.appendSlice(a, &.{ "conform", "-json", "-trace", str(args, "trace") orelse return error.MissingTrace });
-        if (int(args, "hidden")) |n| try v.appendSlice(a, &.{ "-hidden", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (flag(args, "stutter")) try v.append(a, "-stutter");
-        if (flag(args, "behavior")) try v.append(a, "-behavior");
-        if (int(args, "limit")) |n| try v.appendSlice(a, &.{ "-limit", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (flag(args, "noConstraints")) try v.append(a, "-noconstraints");
+        try v.appendSlice(a, &.{ "test", "-json", "--trace", str(args, "trace") orelse return error.MissingTrace });
+        if (int(args, "hidden")) |n| try v.appendSlice(a, &.{ "--hidden", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (flag(args, "stutter")) try v.append(a, "--stutter");
+        if (flag(args, "behavior")) try v.append(a, "--behavior");
+        if (int(args, "limit")) |n| try v.appendSlice(a, &.{ "--limit", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (flag(args, "noConstraints")) try v.append(a, "--noconstraints");
         if (flag(args, "requireAllActions")) try v.append(a, "--require-all-actions");
         if (flag(args, "requireAllFields")) try v.append(a, "--require-all-fields");
         if (flag(args, "requireWitnesses")) try v.append(a, "--require-witnesses");
-        if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "-maxmem", m });
+        if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "--max-mem", m });
     } else if (std.mem.eql(u8, tool, "tlz_testgen")) {
-        try v.appendSlice(a, &.{ "testgen", "-json" });
-        if (str(args, "coverageTarget")) |ct| try v.appendSlice(a, &.{ "-coverage-target", ct });
-        if (int(args, "maxTraces")) |n| try v.appendSlice(a, &.{ "-maxtraces", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (int(args, "maxDepth")) |n| try v.appendSlice(a, &.{ "-maxdepth", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (int(args, "maxStates")) |n| try v.appendSlice(a, &.{ "-maxstates", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        try v.appendSlice(a, &.{ "test", "-json", "--gen", str(args, "outDir") orelse "traces" });
+        if (str(args, "coverageTarget")) |ct| try v.appendSlice(a, &.{ "--coverage-target", ct });
+        if (int(args, "maxTraces")) |n| try v.appendSlice(a, &.{ "--maxtraces", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (int(args, "maxDepth")) |n| try v.appendSlice(a, &.{ "--max-depth", try std.fmt.allocPrint(a, "{d}", .{n}) });
+        if (int(args, "maxStates")) |n| try v.appendSlice(a, &.{ "--max-states", try std.fmt.allocPrint(a, "{d}", .{n}) });
         if (int(args, "seed")) |n| try v.appendSlice(a, &.{ "-seed", try std.fmt.allocPrint(a, "{d}", .{n}) });
-        if (str(args, "format")) |fm| try v.appendSlice(a, &.{ "-format", fm });
-        if (str(args, "outDir")) |od| try v.appendSlice(a, &.{ "-out", od });
-        if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "-maxmem", m });
-        try v.appendSlice(a, &.{ "-timeout", try std.fmt.allocPrint(a, "{d}", .{num(args, "timeout") orelse 120}) });
+        if (str(args, "format")) |fm| try v.appendSlice(a, &.{ "--format", fm });
+        if (str(args, "maxMem")) |m| try v.appendSlice(a, &.{ "--max-mem", m });
+        try v.appendSlice(a, &.{ "--timeout", try std.fmt.allocPrint(a, "{d}", .{num(args, "timeout") orelse 120}) });
     } else if (std.mem.eql(u8, tool, "tlz_inspect")) {
         try v.appendSlice(a, &.{ "inspect", "-json" });
     } else if (std.mem.eql(u8, tool, "tlz_lint")) {
-        try v.appendSlice(a, &.{ "lint", "-json" });
+        try v.appendSlice(a, &.{ "check", "--static", "-json" });
     } else return error.UnknownTool;
-    if (str(args, "config")) |c| try v.appendSlice(a, &.{ "-config", c });
-    if (str(args, "profile")) |pf| try v.appendSlice(a, &.{ "-profile", pf });
-    if (args.get("constants")) |cv| if (cv == .object) {
-        var it = cv.object.iterator();
-        while (it.next()) |kv| {
-            const k = kv.key_ptr.*;
-            const expr = switch (kv.value_ptr.*) {
-                .string => |s| blk: {
-                    const trimmed = std.mem.trimStart(u8, s, " \t");
-                    if (std.mem.startsWith(u8, trimmed, "<-"))
-                        break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ k, trimmed });
-                    break :blk try std.fmt.allocPrint(a, "{s}={s}", .{ k, s });
-                },
-                .integer => |n| try std.fmt.allocPrint(a, "{s}={d}", .{ k, n }),
-                .bool => |b| try std.fmt.allocPrint(a, "{s}={s}", .{ k, if (b) "TRUE" else "FALSE" }),
-                else => continue,
-            };
-            try v.appendSlice(a, &.{ "-const", expr });
-        }
-    };
+
+    try appendCommonSpecOpts(a, &v, args);
     // End of options: prevent user-supplied spec/expr starting with '-' from acting as flags.
     try v.append(a, "--");
     try v.append(a, spec);
@@ -290,6 +472,41 @@ fn callToolInProcess(
     const profile = str(args, "profile");
     const const_overrides = try parseConstOverrides(a, args);
 
+    if (std.mem.eql(u8, name, "tlz_verify") and flag(args, "staticOnly")) {
+        const res = try engine.execLint(a, .{
+            .spec = spec,
+            .cfg_path = cfg_path,
+            .profile = profile,
+            .const_overrides = const_overrides,
+            .json = true,
+        });
+        const last = lastNonEmptyLine(res.stdout);
+        if (last.len == 0) return null;
+        return try toolResult(a, last, null);
+    }
+
+    if (std.mem.eql(u8, name, "tlz_debug")) {
+        const mode = str(args, "mode") orelse "eval";
+        if (std.mem.eql(u8, mode, "eval") or std.mem.eql(u8, mode, "why_not")) {
+            const expr = str(args, "expr") orelse return null;
+            const res = try engine.execEval(a, .{
+                .spec = spec,
+                .expr = expr,
+                .state = str(args, "state"),
+                .cfg_path = cfg_path,
+                .profile = profile,
+                .const_overrides = const_overrides,
+                .why_not = std.mem.eql(u8, mode, "why_not"),
+                .json = true,
+            });
+            const last = lastNonEmptyLine(res.stdout);
+            if (last.len == 0) return null;
+            return try toolResult(a, last, null);
+        }
+        return null;
+    }
+
+    // Legacy in-process warm routing
     if (std.mem.eql(u8, name, "tlz_lint")) {
         const res = try engine.execLint(a, .{
             .spec = spec,
@@ -416,6 +633,7 @@ fn callTool(a: std.mem.Allocator, io: std.Io, engine: *daemon.WarmEngine, self: 
     if (callToolInProcess(a, io, engine, name, args) catch null) |res| return res;
     const argv = argvFor(a, self, name, args) catch |e| return toolResult(a, switch (e) {
         error.MissingSpec => "missing argument: spec",
+        error.MissingLaw => "missing argument: law",
         error.MissingTrace => "missing argument: trace",
         error.MissingExpr => "missing argument: expr",
         error.UnknownTool => "unknown tool",
@@ -423,6 +641,11 @@ fn callTool(a: std.mem.Allocator, io: std.Io, engine: *daemon.WarmEngine, self: 
     }, true);
     const r = std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(1 << 20) }) catch |e|
         return toolResult(a, try std.fmt.allocPrint(a, "cannot run tlz: {s}", .{@errorName(e)}), true);
+    if (std.mem.eql(u8, name, "tlz_verify") and flag(args, "summaryMd")) {
+        const md = std.mem.trimEnd(u8, r.stdout, "\r\n");
+        if (md.len > 0) return toolResult(a, md, false);
+        return toolResult(a, try std.fmt.allocPrint(a, "tlz printed no summary; stderr: {s}", .{r.stderr[0..@min(r.stderr.len, 2000)]}), true);
+    }
     // the result is the last non-empty line of stdout (progress lines come before it)
     const last = lastNonEmptyLine(r.stdout);
     if (last.len == 0) return toolResult(a, try std.fmt.allocPrint(a, "tlz printed no result; stderr: {s}", .{r.stderr[0..@min(r.stderr.len, 2000)]}), true);
@@ -470,7 +693,7 @@ pub fn run(io: std.Io) !u8 {
             var res: std.Io.Writer.Allocating = .init(a);
             try res.writer.writeAll("{\"protocolVersion\":");
             try rt.jsonStr(&res.writer, ver);
-            try res.writer.print(",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"tlz\",\"version\":\"{s}\"}},\"instructions\":\"tlz model checks TLA+ specs. Start with tlz_inspect / tlz_lint, then tlz_check (supports constants overrides and reduce), tlz_eval (with whyNot for disabled actions), tlz_simulate for random behaviours, and tlz_conform to verify recorded JSONL logs. Results are schema-{d} JSON objects.\"}}", .{ rt.version, rt.schema });
+            try res.writer.print(",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"tlz\",\"version\":\"{s}\"}},\"instructions\":\"tlz verifies .tlz and TLA+ specs. Use tlz_verify for 1-turn batched verification (-json=agent, --static, --mutate, --verdict, --summary-md, --lock-status), tlz_propose_law for read-only candidate law diffs against LAWS.tlz, tlz_test for Gate 2 MBT / trace conformance / testgen, tlz_debug for eval / why_not / inspect_state / find_path, tlz_diff for structural and refinement diffs, and tlz_guide for embedded syntax and patterns. tlz_lock is intentionally omitted (human-only).\"}}", .{rt.version});
             try writeResponse(w, id, res.written());
         } else if (std.mem.eql(u8, method, "ping")) {
             try writeResponse(w, id, "{}");

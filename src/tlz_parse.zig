@@ -284,6 +284,7 @@ pub const Stmt = struct {
 
     pub const Data = union(enum) {
         when: *Expr,
+        require_: struct { cond: *Expr, err_code: []const u8 },
         pick: struct { name: []const u8, domain: *Expr, filter: ?*Expr },
         let_: struct { name: []const u8, val: *Expr },
         with_: struct { target: *Expr, alias: []const u8, body: []const *Stmt },
@@ -375,6 +376,7 @@ const TokTag = enum {
     kw_view,
     kw_check,
     kw_when,
+    kw_require,
     kw_pick,
     kw_let,
     kw_with,
@@ -440,6 +442,7 @@ fn keywordTag(s: []const u8) TokTag {
         .{ "view", .kw_view },
         .{ "check", .kw_check },
         .{ "when", .kw_when },
+        .{ "require", .kw_require },
         .{ "pick", .kw_pick },
         .{ "let", .kw_let },
         .{ "with", .kw_with },
@@ -1366,6 +1369,14 @@ const Parser = struct {
                 const e = try p.parseExpr();
                 p.skipNewlines();
                 return p.mkStmt(t, .{ .when = e });
+            },
+            .kw_require => {
+                _ = p.adv();
+                const cond = try p.parseExpr();
+                _ = try p.expect(.kw_else, "'else'");
+                const sym_tok = try p.expect(.sym, "error code symbol (e.g. :insufficient_funds)");
+                p.skipNewlines();
+                return p.mkStmt(t, .{ .require_ = .{ .cond = cond, .err_code = sym_tok.text } });
             },
             .kw_pick => {
                 _ = p.adv();
@@ -2486,6 +2497,11 @@ fn fmtStmt(a: std.mem.Allocator, out: *std.ArrayList(u8), s: *const Stmt, ind: u
             try out.appendSlice(a, "when ");
             try fmtExpr(a, out, e);
             try out.append(a, '\n');
+        },
+        .require_ => |rq| {
+            try out.appendSlice(a, "require ");
+            try fmtExpr(a, out, rq.cond);
+            try out.print(a, " else :{s}\n", .{rq.err_code});
         },
         .pick => |pk| {
             try out.print(a, "pick {s} in ", .{pk.name});

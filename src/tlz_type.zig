@@ -329,9 +329,10 @@ const Checker = struct {
         for (stmts, 0..) |s, idx| {
             const is_last = idx + 1 == stmts.len;
             switch (s.data) {
-                .when => {
-                    if (in_step) return c.fail(c.spec_path, s.line, s.col, "move guards into the calling 'on' action", "'when' guard is not allowed inside 'step {s}' in .tlz v0.1", .{owner});
-                    if (mutated) return c.fail(c.spec_path, s.line, s.col, "move 'when' guards before state assignments (or use 'if')", "'when' guard cannot appear after a state mutation in '{s}'", .{owner});
+                .when, .require_ => {
+                    const kw = if (s.data == .when) "when" else "require";
+                    if (in_step) return c.fail(c.spec_path, s.line, s.col, "move guards into the calling 'on' action", "'{s}' guard is not allowed inside 'step {s}' in .tlz v0.1", .{ kw, owner });
+                    if (mutated) return c.fail(c.spec_path, s.line, s.col, "move guards before state assignments (or use 'if')", "'{s}' guard cannot appear after a state mutation in '{s}'", .{ kw, owner });
                 },
                 .pick => {
                     if (in_step) return c.fail(c.spec_path, s.line, s.col, null, "'pick' is not allowed inside 'step {s}'", .{owner});

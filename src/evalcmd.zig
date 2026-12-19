@@ -14,6 +14,8 @@ const V = @import("value.zig");
 const rt = @import("rt.zig");
 const conform = @import("conform.zig");
 const compile = @import("compile.zig");
+const check = @import("check.zig");
+const format = @import("format.zig");
 
 pub const expr_def = "TLZ_EVAL_EXPR__";
 pub const state_def = "TLZ_EVAL_STATE__";
@@ -24,6 +26,12 @@ pub const Opts = struct {
     expr_text: []const u8,
     has_state: bool,
     why_not: bool = false,
+    find_path: bool = false,
+    inspect_state: bool = false,
+    max_states: ?u64 = null,
+    max_depth: ?u64 = null,
+    deadline_ns: ?i96 = null,
+    max_mem_bytes: ?u64 = null,
     spath: []const u8 = "",
     out_w: ?*std.Io.Writer = null,
     err_w: ?*std.Io.Writer = null,
@@ -461,32 +469,284 @@ fn fail(io: std.Io, o: Opts, f: Failure, line_base: u32) !u8 {
     return 255;
 }
 
+fn writeOut(io: std.Io, o: Opts, data: []const u8) !void {
+    if (o.out_w) |ow| {
+        try ow.writeAll(data);
+    } else {
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        try fw.interface.writeAll(data);
+        try fw.interface.flush();
+    }
+}
+
+fn runFindPath(a: std.mem.Allocator, io: std.Io, p: *E.Program, ed: *ast.Def, o: Opts, line_base: u32) !u8 {
+    // Negate predicate and check as a temporary invariant via BFS to find the shortest path.
+    const neg = try a.create(ast.Node);
+    neg.* = .{ .line = ed.body.line, .data = .{ .unop = .{ .op = .lnot, .e = ed.body } } };
+
+    const saved_invs = p.invariants;
+    const saved_names = p.invariant_names;
+    const saved_post = p.postcondition;
+    p.invariants = try a.dupe(*ast.Node, &.{neg});
+    p.invariant_names = try a.dupe([]const u8, &.{"__tlz_find_path__"});
+    p.postcondition = null;
+    defer {
+        p.invariants = saved_invs;
+        p.invariant_names = saved_names;
+        p.postcondition = saved_post;
+    }
+
+    const res = try check.run(p, .{
+        .threads = 1,
+        .check_deadlock = false,
+        .io = io,
+        .max_states = o.max_states,
+        .max_depth = o.max_depth,
+        .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
+    });
+
+    if (res.outcome == .eval_error) {
+        return fail(io, o, .{ .msg = res.err_msg, .line = res.err_line }, line_base);
+    }
+
+    var out_buf: std.Io.Writer.Allocating = .init(a);
+    const w = &out_buf.writer;
+    if (res.outcome == .invariant) {
+        const steps = if (res.trace) |tr| (if (tr.len > 0) tr.len - 1 else 0) else 0;
+        if (o.json) {
+            try w.writeAll("{\"status\":\"ok\",\"found\":true");
+            try w.print(",\"steps\":{d},\"generated\":{d},\"distinct\":{d}", .{ steps, res.generated, res.distinct });
+            if (res.trace) |tr| try format.writeTrace(a, w, p, tr, res.trace_labels);
+            try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+        } else {
+            try w.print("Found path in {d} step(s) (explored {d} distinct state(s)):\n", .{ steps, res.distinct });
+            if (res.trace) |tr| {
+                try format.printTraceText(a, w, p, tr, res.trace_labels);
+            } else if (res.bad_state) |bs| {
+                try printState(w, p, bs);
+            }
+        }
+        try writeOut(io, o, out_buf.written());
+        return 0;
+    }
+
+    if (res.outcome == .bound) {
+        const reason = @tagName(res.bound);
+        if (o.json) {
+            try w.print("{{\"status\":\"incomplete\",\"found\":false,\"reason\":\"{s}\",\"generated\":{d},\"distinct\":{d},\"depth\":{d},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ reason, res.generated, res.distinct, res.depth, rt.version, rt.schema });
+        } else {
+            try w.print("No path found before bound ({s}): explored {d} distinct state(s).\n", .{ reason, res.distinct });
+        }
+        try writeOut(io, o, out_buf.written());
+        return 98;
+    }
+
+    if (o.json) {
+        try w.print("{{\"status\":\"ok\",\"found\":false,\"generated\":{d},\"distinct\":{d},\"depth\":{d},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ res.generated, res.distinct, res.depth, rt.version, rt.schema });
+    } else {
+        try w.print("No reachable state satisfies the expression (explored {d} distinct state(s)).\n", .{res.distinct});
+    }
+    try writeOut(io, o, out_buf.written());
+    return 0;
+}
+
+const TopAction = struct {
+    name: []const u8,
+    node: *ast.Node,
+};
+
+fn collectTopActions(a: std.mem.Allocator, node: *ast.Node, out: *std.ArrayList(TopAction), depth: u32) !void {
+    if (depth > 8 or out.items.len >= 128) return;
+    switch (node.data) {
+        .disj => |xs| {
+            for (xs) |x| try collectTopActions(a, x, out, depth + 1);
+        },
+        .ident => |id| {
+            if (id.ref == .op and id.ref.op.params.len == 0 and id.ref.op.fn_binds == null) {
+                if (std.mem.startsWith(u8, id.name, "__tlz_")) return;
+                if (id.ref.op.body.data == .disj and depth < 2) {
+                    try collectTopActions(a, id.ref.op.body, out, depth + 1);
+                    return;
+                }
+                try out.append(a, .{ .name = id.name, .node = node });
+            } else {
+                try out.append(a, .{ .name = id.name, .node = node });
+            }
+        },
+        .app => |ap| {
+            if (std.mem.startsWith(u8, ap.name, "__tlz_")) return;
+            try out.append(a, .{ .name = ap.name, .node = node });
+        },
+        .exists => |q| {
+            if (q.body.data == .app) {
+                if (std.mem.startsWith(u8, q.body.data.app.name, "__tlz_")) return;
+                try out.append(a, .{ .name = q.body.data.app.name, .node = node });
+            } else {
+                try out.append(a, .{ .name = try renderNodeExpr(a, node), .node = node });
+            }
+        },
+        else => {
+            try out.append(a, .{ .name = try renderNodeExpr(a, node), .node = node });
+        },
+    }
+}
+
+fn runInspectState(a: std.mem.Allocator, io: std.Io, p: *E.Program, states: []const []const V.Value, o: Opts, line_base: u32) !u8 {
+    var top_actions: std.ArrayList(TopAction) = .empty;
+    try collectTopActions(a, p.next, &top_actions, 0);
+
+    var out_buf: std.Io.Writer.Allocating = .init(a);
+    const w = &out_buf.writer;
+    const nvars = p.m.variables.len;
+
+    const max_states: usize = @min(states.len, 16);
+    if (o.json) {
+        try w.writeAll("{\"status\":\"ok\",\"states\":[");
+    }
+    for (states[0..max_states], 0..) |st, si| {
+        const Enabled = struct { name: []const u8, count: usize, samples: []const []const V.Value };
+        const Disabled = struct { name: []const u8, guards: []const FailedGuard };
+        var enabled_list: std.ArrayList(Enabled) = .empty;
+        var disabled_list: std.ArrayList(Disabled) = .empty;
+
+        for (top_actions.items) |ta| {
+            var col = Collect{ .a = a };
+            const next = try a.alloc(?V.Value, nvars);
+            @memset(next, null);
+            const trail = try a.alloc(u32, nvars + 1);
+            const same = try a.alloc(bool, nvars);
+            var c = E.Ctx{ .p = p, .a = a, .cur = st, .next = next, .trail = trail, .same = same, .cov_on = true, .cov_root = null };
+            c.act(ta.node, null, null, .{ .ctx = &col, .emit = Collect.emit }) catch |e| {
+                if (e != error.EvalFailed) return e;
+            };
+            if (col.states.items.len > 0) {
+                var samples: std.ArrayList([]const V.Value) = .empty;
+                for (col.params.items) |prm| {
+                    if (prm.len == 0) continue;
+                    if (samples.items.len >= 5) break;
+                    try samples.append(a, prm);
+                }
+                try enabled_list.append(a, .{
+                    .name = ta.name,
+                    .count = col.states.items.len,
+                    .samples = samples.items,
+                });
+            } else {
+                var fgs: std.ArrayList(FailedGuard) = .empty;
+                try collectFailedGuards(a, p, o.spath, line_base, st, ta.node, null, ta.name, 0, &fgs);
+                try disabled_list.append(a, .{ .name = ta.name, .guards = fgs.items });
+            }
+        }
+
+        if (o.json) {
+            if (si > 0) try w.writeByte(',');
+            try w.writeByte('{');
+            try writeState(w, p, st, a);
+            try w.writeAll(",\"enabledActions\":[");
+            for (enabled_list.items, 0..) |ea, ei| {
+                if (ei > 0) try w.writeByte(',');
+                try w.writeAll("{\"name\":");
+                try rt.jsonStr(w, ea.name);
+                try w.print(",\"count\":{d}", .{ea.count});
+                if (ea.samples.len > 0) {
+                    try w.writeAll(",\"samples\":[");
+                    for (ea.samples, 0..) |sp, spi| {
+                        if (spi > 0) try w.writeByte(',');
+                        try w.writeByte('[');
+                        for (sp, 0..) |pv, pvi| {
+                            if (pvi > 0) try w.writeByte(',');
+                            try conform.writeValueJson(p.intern.names.items, w, pv);
+                        }
+                        try w.writeByte(']');
+                    }
+                    try w.writeByte(']');
+                }
+                try w.writeByte('}');
+            }
+            try w.writeAll("],\"disabledActions\":[");
+            for (disabled_list.items, 0..) |da, di| {
+                if (di > 0) try w.writeByte(',');
+                try w.writeAll("{\"name\":");
+                try rt.jsonStr(w, da.name);
+                try writeFailedGuardsJson(w, p, da.guards);
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}");
+        } else {
+            if (max_states > 1) try w.print("State {d}:\n", .{si + 1});
+            try printState(w, p, st);
+            try w.print("\nEnabled actions ({d}):\n", .{enabled_list.items.len});
+            for (enabled_list.items) |ea| {
+                try w.print("  + {s} ({d} successor(s))", .{ ea.name, ea.count });
+                if (ea.samples.len > 0) {
+                    try w.writeAll(" e.g. ");
+                    for (ea.samples, 0..) |sp, spi| {
+                        if (spi > 0) try w.writeAll(", ");
+                        try w.writeByte('(');
+                        for (sp, 0..) |pv, pvi| {
+                            if (pvi > 0) try w.writeAll(", ");
+                            try V.format(pv, p.intern.names.items, w);
+                        }
+                        try w.writeByte(')');
+                    }
+                }
+                try w.writeByte('\n');
+            }
+            try w.print("\nDisabled actions ({d}):\n", .{disabled_list.items.len});
+            for (disabled_list.items) |da| {
+                try w.print("  - {s}\n", .{da.name});
+                for (da.guards) |g| {
+                    try w.print("      guard: {s} => ", .{g.expr});
+                    try V.format(g.value, p.intern.names.items, w);
+                    if (g.detail) |det| try w.print(" ({s})", .{det});
+                    try w.writeByte('\n');
+                }
+            }
+        }
+    }
+    if (o.json) {
+        try w.writeByte(']');
+        if (states.len == 1) {
+            try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+        } else {
+            try w.print(",\"truncated\":{},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ states.len > max_states, rt.version, rt.schema });
+        }
+    }
+    try writeOut(io, o, out_buf.written());
+    return 0;
+}
+
 /// Evaluates the appended expression. `line_base` is the first line of the
 /// appended definitions (errors there are in the user's expression or state).
 pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: u32) !u8 {
     const ed = p.m.findDef(expr_def).?;
     const sd = p.m.findDef(state_def).?;
     const nvars = p.m.variables.len;
+    if (o.find_path) return runFindPath(a, io, p, ed, o, line_base);
     var seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty;
     const is_action = !compile.statePred(ed.body, &seen, a);
     const reads = E.readsStateVar(ed.body);
 
     // the states to evaluate in
     var states: std.ArrayList([]const V.Value) = .empty;
-    if (o.has_state) {
+    if (o.has_state or o.inspect_state) {
+        const st_body = if (o.has_state) sd.body else p.init;
         var col = Collect{ .a = a };
         const next = try a.alloc(?V.Value, nvars);
         @memset(next, null);
         const trail = try a.alloc(u32, nvars + 1);
         const same = try a.alloc(bool, nvars);
         var c = E.Ctx{ .p = p, .a = a, .next = next, .init_mode = true, .trail = trail, .same = same };
-        c.act(sd.body, null, null, .{ .ctx = &col, .emit = Collect.emit }) catch |e| {
+        c.act(st_body, null, null, .{ .ctx = &col, .emit = Collect.emit }) catch |e| {
             if (e != error.EvalFailed) return e;
             if (col.missing) |m| return fail(io, o, .{ .msg = try std.fmt.allocPrint(a, "-state does not give a value to variable '{s}'", .{m}), .hint = "give every variable: x = 1 /\\ y = <<>>, or paste a trace step's \"stateText\"" }, 0);
             return fail(io, o, .{ .msg = try std.fmt.allocPrint(a, "in -state: {s}", .{c.err_msg}) }, 0);
         };
-        if (col.states.items.len == 0) return fail(io, o, .{ .msg = "-state is FALSE: it describes no state" }, 0);
+        if (col.states.items.len == 0) return fail(io, o, .{ .msg = if (o.has_state) "-state is FALSE: it describes no state" else "Init is FALSE: no initial state" }, 0);
         states = col.states;
+        if (o.inspect_state) return runInspectState(a, io, p, states.items, o, line_base);
     } else if (reads) {
         return fail(io, o, .{ .msg = "the expression reads state variables", .hint = "pass -state 'x = 1 /\\ y = 2' (or a trace step's \"stateText\" as JSON)" }, 0);
     }

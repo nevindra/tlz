@@ -29,6 +29,8 @@ const audit = @import("audit.zig");
 const Value = V.Value;
 const J = std.json.Value;
 
+pub const ExportReproLang = enum { vitest, pytest, go };
+
 pub const Options = struct {
     cmd: ?[]const u8 = null,
     http_url: ?[]const u8 = null,
@@ -49,9 +51,25 @@ pub const Options = struct {
     require_all_actions: bool = false,
     require_all_fields: bool = false,
     require_witnesses: bool = false,
+    probe_disabled: u32 = 0,
+    no_probe_disabled: bool = false,
+    strict_error_order: bool = false,
+    export_repro: ?ExportReproLang = null,
     verbose: bool = false,
     spec_path: []const u8 = "",
 };
+
+fn effectiveProbeDisabled(o: Options, has_guard_errors: bool) u32 {
+    if (o.no_probe_disabled) return 0;
+    if (o.probe_disabled > 0) return o.probe_disabled;
+    return if (has_guard_errors) 4 else 0;
+}
+
+fn errorCodeMatches(actual: []const u8, expected: []const u8) bool {
+    const norm_actual = if (actual.len > 0 and actual[0] == ':') actual[1..] else actual;
+    const norm_expected = if (expected.len > 0 and expected[0] == ':') expected[1..] else expected;
+    return std.mem.eql(u8, norm_actual, norm_expected);
+}
 
 const WitnessTrack = struct {
     name: []const u8,
@@ -287,11 +305,13 @@ const VarDiff = struct {
 };
 
 const DivergenceDiag = struct {
-    kind: []const u8, // "state-mismatch" | "app-rejected" | "guard-violated"
+    kind: []const u8, // "state-mismatch" | "app-rejected" | "guard-violated" | "error-code-mismatch"
     diffs: []const VarDiff = &.{},
     expected_state_json: ?[]const u8 = null,
     failed_guards_json: ?[]const u8 = null, // JSON array `[...]`
     failed_guards_text: []const []const u8 = &.{},
+    expected_errors: []const []const u8 = &.{},
+    actual_error: ?[]const u8 = null,
 };
 
 const FailureDetail = struct {
@@ -308,6 +328,8 @@ const FailureDetail = struct {
     original_steps: usize = 0,
     shrink_attempts: usize = 0,
     repro_file: ?[]const u8 = null,
+    repro_test_file: ?[]const u8 = null,
+    disabled_probe_fail: bool = false,
 };
 
 const Driver = struct {
@@ -329,6 +351,7 @@ const Driver = struct {
     trail: []u32,
     same: []bool,
     within: conform.WithinMonitor = .{},
+    probe_replay: bool = false,
 
     fn isBucketNew(d: *const Driver, bucket: u16) bool {
         return (d.cov_bitmap[bucket >> 6] & (@as(u64, 1) << @intCast(bucket & 63))) == 0;
@@ -959,9 +982,118 @@ const Driver = struct {
         };
     }
 
+    fn actionHasGuardErrors(d: *const Driver, action_name: []const u8) bool {
+        const sm = if (d.pr.surface) |*s| s else return false;
+        for (sm.guard_errors) |ge| {
+            if (std.mem.eql(u8, ge.action, action_name)) return true;
+        }
+        return false;
+    }
+
+    fn evalExpectedGuardErrors(
+        d: *const Driver,
+        sa: std.mem.Allocator,
+        cur_model: []const Value,
+        action_name: []const u8,
+        args: []const Value,
+        level: u32,
+    ) ![]const []const u8 {
+        const sm = if (d.pr.surface) |*s| s else return &.{};
+        if (sm.guard_errors.len == 0) return &.{};
+        var expected: std.ArrayList([]const u8) = .empty;
+        var ic = E.Ctx{ .p = d.p, .a = sa, .cur = cur_model, .next = &.{}, .level = level };
+        var env: E.Env = null;
+        for (args) |av| env = try ic.push(env, .{ .val = av });
+        for (sm.guard_errors) |ge| {
+            if (!std.mem.eql(u8, ge.action, action_name)) continue;
+            const def = d.p.m.findDef(ge.pred_op) orelse continue;
+            const ok = ic.evalBool(def.body, env) catch continue;
+            if (!ok) {
+                var dup = false;
+                for (expected.items) |prev| {
+                    if (std.mem.eql(u8, prev, ge.err_code)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) try expected.append(sa, ge.err_code);
+                if (d.o.strict_error_order) break;
+            }
+        }
+        return expected.items;
+    }
+
+    const DisabledProbe = struct {
+        ai: E.ActionInfo,
+        args: []const Value,
+        args_json: []const u8,
+    };
+
+    /// Samples a disabled `(action, args)` pair at `cur_model`, prioritizing
+    /// actions with `require ... else :err_code` guards.
+    fn pickDisabledAction(d: *Driver, sa: std.mem.Allocator, cur_model: []const Value, rnd: std.Random, level: u32) !?DisabledProbe {
+        if (d.action_infos.len == 0) return null;
+        const order = try sa.alloc(usize, d.action_infos.len);
+        for (order, 0..) |*slot, i| slot.* = i;
+        rnd.shuffle(usize, order);
+        // Move actions that declare `require` guard errors to the front.
+        var front: usize = 0;
+        for (0..order.len) |i| {
+            if (d.actionHasGuardErrors(d.action_infos[order[i]].name)) {
+                std.mem.swap(usize, &order[front], &order[i]);
+                front += 1;
+            }
+        }
+
+        const eval_next = try sa.alloc(?Value, d.nvars);
+        for (order) |ai_idx| {
+            const ai = d.action_infos[ai_idx];
+            if (!ai.direct_ok) continue;
+            const nparams = ai.def.params.len;
+            if (nparams == 0) {
+                const sl = d.evalStepDirect(sa, cur_model, ai, &.{}, level) catch continue;
+                if (sl.states.items.len == 0) {
+                    return .{ .ai = ai, .args = &.{}, .args_json = "{}" };
+                }
+            } else {
+                var dom_ctx = E.Ctx{ .p = d.p, .a = sa, .cur = cur_model, .next = eval_next, .level = level };
+                const args = try sa.alloc(Value, nparams);
+                var attempt: usize = 0;
+                while (attempt < 24) : (attempt += 1) {
+                    var ok = true;
+                    for (ai.param_domains, 0..) |dom_opt, pi| {
+                        const dom = dom_opt orelse {
+                            ok = false;
+                            break;
+                        };
+                        args[pi] = (sampleDomainValue(&dom_ctx, dom, rnd) catch {
+                            ok = false;
+                            break;
+                        }) orelse {
+                            ok = false;
+                            break;
+                        };
+                    }
+                    if (!ok) break;
+                    const sl = d.evalStepDirect(sa, cur_model, ai, args, level) catch continue;
+                    if (sl.states.items.len == 0) {
+                        return .{
+                            .ai = ai,
+                            .args = try sa.dupe(Value, args),
+                            .args_json = try d.formatArgsJson(sa, ai.def, args),
+                        };
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     /// Executes one `(action, args_json)` against the real harness and dual-checks:
     /// 1) Direct law check (invariants + `always_step`) on app's returned observable state.
     /// 2) Transition conformance against `model.tlz` via $O(1)$ `actDirect`.
+    /// When `probe_mode` is true and the action is disabled in the model, sends it to
+    /// the app and validates rejection + `:err_code` (set-membership or strict order).
     fn executeAndDualCheck(
         d: *Driver,
         sa: std.mem.Allocator,
@@ -973,6 +1105,7 @@ const Driver = struct {
         level: u32,
         skip_disabled: bool,
         record_cov: bool,
+        probe_mode: bool,
     ) !StepOutcome {
         const ai = d.findActionInfo(action_name) orelse return .{
             .ok = false,
@@ -1017,6 +1150,9 @@ const Driver = struct {
             const sl = try d.evalStepDirect(sa, cur_model, ai, args, level);
             if (sl.states.items.len == 0) {
                 if (skip_disabled) return .{ .ok = true, .skipped = true, .next_model = cur_model, .app_vals = prev_app };
+                if (probe_mode) {
+                    return try d.probeDisabledStep(sa, cur_model, prev_app, &ai, args, args_json, level, record_cov);
+                }
                 return .{
                     .ok = false,
                     .fail_sig = .{ .kind = .non_conforming },
@@ -1139,6 +1275,103 @@ const Driver = struct {
         };
     }
 
+    /// Sends a known-disabled `(action, args)` to the harness and checks:
+    /// - `ok: true` -> FAIL `non_conforming` / `guard-violated`
+    /// - `rejected: true` -> check non-empty `"error"` against `expected_errors`
+    ///   (all failing `require` codes, or first only if `strict_error_order`).
+    ///   If no `require` failed (only `when`), generic rejection is accepted.
+    /// - `ok: false, rejected: false` -> FAIL `harness_error`
+    fn probeDisabledStep(
+        d: *Driver,
+        sa: std.mem.Allocator,
+        cur_model: []const Value,
+        prev_app: []const Value,
+        ai: *const E.ActionInfo,
+        args: []const Value,
+        args_json: []const u8,
+        level: u32,
+        record_cov: bool,
+    ) !StepOutcome {
+        var req_buf: std.Io.Writer.Allocating = .init(sa);
+        try req_buf.writer.writeAll("{\"op\":\"action\",\"name\":");
+        try rt.jsonStr(&req_buf.writer, ai.name);
+        try req_buf.writer.writeAll(",\"args\":");
+        try req_buf.writer.writeAll(args_json);
+        try req_buf.writer.writeByte('}');
+
+        if (record_cov) if (d.covIndex(ai.name)) |ci| {
+            d.cov[ci].calls += 1;
+        };
+
+        const raw = d.transport.sendRecv(sa, req_buf.written()) catch |e| {
+            return .{
+                .ok = false,
+                .app_vals = prev_app,
+                .fail_sig = .{ .kind = .harness_error },
+                .fail_msg = try std.fmt.allocPrint(sa, "harness transport failed probing disabled '{s}': {s}", .{ ai.name, @errorName(e) }),
+            };
+        };
+        const resp = parseHarnessResp(sa, raw);
+        if (resp.ok) {
+            if (record_cov) if (d.covIndex(ai.name)) |ci| {
+                d.cov[ci].accepted += 1;
+            };
+            const app_vals = if (resp.state) |stj| (try d.overlayAppState(sa, cur_model, stj)) orelse prev_app else prev_app;
+            return .{
+                .ok = false,
+                .app_vals = app_vals,
+                .fail_sig = .{ .kind = .non_conforming, .name = "guard-violated" },
+                .fail_msg = try std.fmt.allocPrint(sa, "app accepted disabled action '{s}({s})' that violates model guards", .{ ai.name, args_json }),
+                .divergence = try d.buildGuardViolatedDiag(sa, cur_model, ai, args),
+            };
+        }
+        if (resp.rejected) {
+            if (record_cov) if (d.covIndex(ai.name)) |ci| {
+                d.cov[ci].rejected += 1;
+            };
+            const expected_errors = try d.evalExpectedGuardErrors(sa, cur_model, ai.name, args, level);
+            if (expected_errors.len > 0 and resp.err_msg.len > 0) {
+                var matched = false;
+                for (expected_errors) |exp| {
+                    if (errorCodeMatches(resp.err_msg, exp)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    var exp_buf: std.Io.Writer.Allocating = .init(sa);
+                    try exp_buf.writer.writeByte('[');
+                    for (expected_errors, 0..) |exp, i| {
+                        if (i > 0) try exp_buf.writer.writeAll(", ");
+                        try exp_buf.writer.print(":{s}", .{exp});
+                    }
+                    try exp_buf.writer.writeByte(']');
+                    return .{
+                        .ok = false,
+                        .app_vals = prev_app,
+                        .fail_sig = .{ .kind = .non_conforming, .name = "error-code-mismatch" },
+                        .fail_msg = try std.fmt.allocPrint(sa, "app rejected disabled action '{s}({s})' with error '{s}', expected one of {s}", .{ ai.name, args_json, resp.err_msg, exp_buf.written() }),
+                        .divergence = .{
+                            .kind = "error-code-mismatch",
+                            .expected_errors = expected_errors,
+                            .actual_error = resp.err_msg,
+                        },
+                    };
+                }
+            }
+            return .{ .ok = true, .skipped = true, .next_model = cur_model, .app_vals = prev_app };
+        }
+        return .{
+            .ok = false,
+            .app_vals = prev_app,
+            .fail_sig = .{ .kind = .harness_error },
+            .fail_msg = if (resp.err_msg.len > 0)
+                try std.fmt.allocPrint(sa, "harness crashed probing disabled '{s}': {s}", .{ ai.name, resp.err_msg })
+            else
+                try std.fmt.allocPrint(sa, "harness returned ok=false (not rejected) probing disabled '{s}'", .{ai.name}),
+        };
+    }
+
     /// Replayer callback for `src/shrink.zig` and `--replay`.
     fn replayForShrink(
         ctx: *anyopaque,
@@ -1162,7 +1395,7 @@ const Driver = struct {
         for (steps, 0..) |cmd, i| {
             _ = step_arena.reset(.retain_capacity);
             const sa = step_arena.allocator();
-            const out = try d.executeAndDualCheck(sa, cur_model, cur_app, cmd.action, cmd.args_json, null, @intCast(i + 1), skip_disabled, false);
+            const out = try d.executeAndDualCheck(sa, cur_model, cur_app, cmd.action, cmd.args_json, null, @intCast(i + 1), skip_disabled, false, d.probe_replay);
             if (out.skipped) continue;
             try executed.append(a, .{
                 .action = try a.dupe(u8, cmd.action),
@@ -1210,7 +1443,8 @@ const Driver = struct {
         for (steps, 0..) |cmd, i| {
             _ = step_arena.reset(.retain_capacity);
             const sa = step_arena.allocator();
-            const out = try d.executeAndDualCheck(sa, cur_model, cur_app, cmd.action, cmd.args_json, null, @intCast(i + 1), false, false);
+            const out = try d.executeAndDualCheck(sa, cur_model, cur_app, cmd.action, cmd.args_json, null, @intCast(i + 1), false, false, d.probe_replay);
+            if (out.ok and out.skipped) continue;
             try tr.append(a, .{
                 .action = try a.dupe(u8, cmd.action),
                 .args_json = try a.dupe(u8, cmd.args_json),
@@ -1233,6 +1467,373 @@ const Driver = struct {
 };
 
 // --------------------------------------------------------- repro save / load
+
+fn sanitizeTag(a: std.mem.Allocator, raw_tag: []const u8) ![]const u8 {
+    const tag = try a.alloc(u8, raw_tag.len);
+    for (raw_tag, tag) |ch, *dst| {
+        dst.* = if (std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-') ch else '_';
+    }
+    return tag;
+}
+
+fn sanitizeIdent(a: std.mem.Allocator, raw_tag: []const u8) ![]const u8 {
+    const out = try a.alloc(u8, raw_tag.len);
+    for (raw_tag, out) |ch, *dst| {
+        dst.* = if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_';
+    }
+    return out;
+}
+
+fn writeJsonStrLit(w: *std.Io.Writer, s: []const u8) !void {
+    try rt.jsonStr(w, s);
+}
+
+fn writeGoRawOrQuoted(w: *std.Io.Writer, s: []const u8) !void {
+    try rt.jsonStr(w, s);
+}
+
+fn saveReproTest(
+    a: std.mem.Allocator,
+    io: std.Io,
+    dir: []const u8,
+    lang: ExportReproLang,
+    fail: FailureDetail,
+    cmd_str: ?[]const u8,
+    http_url: ?[]const u8,
+) ![]const u8 {
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, dir);
+    const raw_tag = if (fail.sig.name.len > 0) fail.sig.name else fail.sig.kind.label();
+    const tag = try sanitizeTag(a, raw_tag);
+    const ident_tag = try sanitizeIdent(a, raw_tag);
+    const path = switch (lang) {
+        .vitest => try std.fmt.allocPrint(a, "{s}/{s}_{d}.test.ts", .{ dir, tag, fail.seed }),
+        .pytest => try std.fmt.allocPrint(a, "{s}/test_{s}_{d}.py", .{ dir, ident_tag, fail.seed }),
+        .go => try std.fmt.allocPrint(a, "{s}/{s}_{d}_test.go", .{ dir, ident_tag, fail.seed }),
+    };
+
+    const is_probe = fail.disabled_probe_fail;
+    const expected_errs: []const []const u8 = if (fail.divergence) |dv| dv.expected_errors else &.{};
+    var buf: std.Io.Writer.Allocating = .init(a);
+    const w = &buf.writer;
+
+    switch (lang) {
+        .vitest => {
+            try w.writeAll(
+                \\// Auto-generated regression test by `tlz mbt --export-repro vitest`.
+                \\import { describe, it, expect } from "vitest";
+                \\
+            );
+            if (cmd_str != null) {
+                try w.writeAll("import { spawnSync } from \"node:child_process\";\n\n");
+            } else {
+                try w.writeByte('\n');
+            }
+            try w.writeAll("const SEED = ");
+            try w.print("{d};\n", .{fail.seed});
+            try w.writeAll("const COMMANDS = [\n");
+            for (fail.cmds) |cmd| {
+                try w.writeAll("  { op: \"action\", name: ");
+                try writeJsonStrLit(w, cmd.action);
+                try w.writeAll(", args: ");
+                try w.writeAll(cmd.args_json);
+                try w.writeAll(" },\n");
+            }
+            try w.writeAll("] as const;\n");
+            try w.print("const IS_DISABLED_PROBE = {};\n", .{is_probe});
+            try w.writeAll("const EXPECTED_ERRORS: readonly string[] = [");
+            for (expected_errs, 0..) |e, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeJsonStrLit(w, e);
+            }
+            try w.writeAll("];\n\n");
+            if (cmd_str) |cs| {
+                try w.writeAll("const CMD = ");
+                try writeJsonStrLit(w, cs);
+                try w.writeAll(
+                    \\;
+                    \\
+                    \\function sendAll(reqs: unknown[]): any[] {
+                    \\  const payload = reqs.map((r) => JSON.stringify(r)).join("\n") + "\n";
+                    \\  const res = spawnSync("/bin/sh", ["-c", CMD], { input: payload, encoding: "utf8" });
+                    \\  if (res.error) throw res.error;
+                    \\  return (res.stdout || "").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+                    \\}
+                    \\
+                    \\
+                );
+            } else {
+                try w.writeAll("const HTTP_URL = ");
+                try writeJsonStrLit(w, http_url orelse "");
+                try w.writeAll(
+                    \\;
+                    \\
+                    \\async function sendAll(reqs: unknown[]): Promise<any[]> {
+                    \\  const out: any[] = [];
+                    \\  for (const r of reqs) {
+                    \\    const res = await fetch(HTTP_URL, {
+                    \\      method: "POST",
+                    \\      headers: { "content-type": "application/json" },
+                    \\      body: JSON.stringify(r),
+                    \\    });
+                    \\    expect(res.status).toBeLessThan(400);
+                    \\    out.push(await res.json());
+                    \\  }
+                    \\  return out;
+                    \\}
+                    \\
+                    \\
+                );
+            }
+            try w.writeAll("describe(\"tlz repro\", () => {\n  it(");
+            try writeJsonStrLit(w, try std.fmt.allocPrint(a, "does not reproduce {s} (seed {d})", .{ raw_tag, fail.seed }));
+            if (cmd_str != null) {
+                try w.writeAll(", () => {\n    const resps = sendAll([{ op: \"reset\", seed: SEED }, ...COMMANDS]);\n");
+            } else {
+                try w.writeAll(", async () => {\n    const resps = await sendAll([{ op: \"reset\", seed: SEED }, ...COMMANDS]);\n");
+            }
+            try w.writeAll(
+                \\    expect(resps.length).toBe(COMMANDS.length + 1);
+                \\    expect(resps[0].ok).toBe(true);
+                \\    for (let i = 1; i < resps.length; i++) {
+                \\      const r = resps[i];
+                \\      if (IS_DISABLED_PROBE && i === resps.length - 1) {
+                \\        expect(r.ok).toBe(false);
+                \\        expect(r.rejected).toBe(true);
+                \\        if (EXPECTED_ERRORS.length > 0 && typeof r.error === "string" && r.error.length > 0) {
+                \\          const norm = r.error.startsWith(":") ? r.error.slice(1) : r.error;
+                \\          expect(EXPECTED_ERRORS).toContain(norm);
+                \\        }
+                \\      } else {
+                \\        expect(r.ok).toBe(true);
+                \\      }
+                \\    }
+                \\  });
+                \\});
+                \\
+            );
+        },
+        .pytest => {
+            try w.writeAll(
+                \\# Auto-generated regression test by `tlz mbt --export-repro pytest`.
+                \\import json
+                \\
+            );
+            if (cmd_str != null) {
+                try w.writeAll("import subprocess\n\n");
+            } else {
+                try w.writeAll("import urllib.request\n\n");
+            }
+            try w.print("SEED = {d}\n", .{fail.seed});
+            try w.writeAll("COMMANDS = [\n");
+            for (fail.cmds) |cmd| {
+                try w.writeAll("    {\"op\": \"action\", \"name\": ");
+                try writeJsonStrLit(w, cmd.action);
+                try w.writeAll(", \"args\": json.loads(");
+                try writeJsonStrLit(w, cmd.args_json);
+                try w.writeAll(")},\n");
+            }
+            try w.writeAll("]\n");
+            try w.print("IS_DISABLED_PROBE = {s}\n", .{if (is_probe) "True" else "False"});
+            try w.writeAll("EXPECTED_ERRORS = [");
+            for (expected_errs, 0..) |e, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeJsonStrLit(w, e);
+            }
+            try w.writeAll("]\n\n");
+            if (cmd_str) |cs| {
+                try w.writeAll("CMD = ");
+                try writeJsonStrLit(w, cs);
+                try w.writeAll(
+                    \\
+                    \\
+                    \\def _send_all(reqs):
+                    \\    payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
+                    \\    proc = subprocess.run(["/bin/sh", "-c", CMD], input=payload, text=True, capture_output=True, check=True)
+                    \\    return [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+                    \\
+                    \\
+                );
+            } else {
+                try w.writeAll("HTTP_URL = ");
+                try writeJsonStrLit(w, http_url orelse "");
+                try w.writeAll(
+                    \\
+                    \\
+                    \\def _send_all(reqs):
+                    \\    out = []
+                    \\    for r in reqs:
+                    \\        req = urllib.request.Request(
+                    \\            HTTP_URL,
+                    \\            data=json.dumps(r).encode("utf-8"),
+                    \\            headers={"Content-Type": "application/json"},
+                    \\            method="POST",
+                    \\        )
+                    \\        with urllib.request.urlopen(req) as resp:
+                    \\            assert resp.status < 400
+                    \\            out.append(json.loads(resp.read().decode("utf-8")))
+                    \\    return out
+                    \\
+                    \\
+                );
+            }
+            try w.print("def test_repro_{s}_{d}():\n", .{ ident_tag, fail.seed });
+            try w.writeAll(
+                \\    resps = _send_all([{"op": "reset", "seed": SEED}, *COMMANDS])
+                \\    assert len(resps) == len(COMMANDS) + 1
+                \\    assert resps[0].get("ok") is True, resps[0]
+                \\    for i in range(1, len(resps)):
+                \\        r = resps[i]
+                \\        if IS_DISABLED_PROBE and i == len(resps) - 1:
+                \\            assert r.get("ok") is False, r
+                \\            assert r.get("rejected") is True, r
+                \\            err = r.get("error", "")
+                \\            if EXPECTED_ERRORS and isinstance(err, str) and err:
+                \\                norm = err[1:] if err.startswith(":") else err
+                \\                assert norm in EXPECTED_ERRORS, f"got {err!r}, expected one of {EXPECTED_ERRORS!r}"
+                \\        else:
+                \\            assert r.get("ok") is True, r
+                \\
+            );
+        },
+        .go => {
+            try w.writeAll(
+                \\// Auto-generated regression test by `tlz mbt --export-repro go`.
+                \\package tlz_repro_test
+                \\
+                \\import (
+                \\
+            );
+            if (cmd_str != null) {
+                try w.writeAll(
+                    "\t\"bufio\"\n" ++
+                        "\t\"bytes\"\n" ++
+                        "\t\"encoding/json\"\n" ++
+                        "\t\"os/exec\"\n" ++
+                        "\t\"strings\"\n" ++
+                        "\t\"testing\"\n" ++
+                        ")\n\n",
+                );
+            } else {
+                try w.writeAll(
+                    "\t\"bytes\"\n" ++
+                        "\t\"encoding/json\"\n" ++
+                        "\t\"io\"\n" ++
+                        "\t\"net/http\"\n" ++
+                        "\t\"testing\"\n" ++
+                        ")\n\n",
+                );
+            }
+            try w.print("func TestRepro_{s}_{d}(t *testing.T) {{\n", .{ ident_tag, fail.seed });
+            try w.writeAll("\treqs := []string{\n");
+            try w.print("\t\t`{{\"op\":\"reset\",\"seed\":{d}}}`,\n", .{fail.seed});
+            for (fail.cmds) |cmd| {
+                var line_buf: std.Io.Writer.Allocating = .init(a);
+                try line_buf.writer.writeAll("{\"op\":\"action\",\"name\":");
+                try rt.jsonStr(&line_buf.writer, cmd.action);
+                try line_buf.writer.writeAll(",\"args\":");
+                try line_buf.writer.writeAll(cmd.args_json);
+                try line_buf.writer.writeByte('}');
+                try w.writeAll("\t\t");
+                try writeGoRawOrQuoted(w, line_buf.written());
+                try w.writeAll(",\n");
+            }
+            try w.writeAll("\t}\n");
+            try w.print("\tisDisabledProbe := {}\n", .{is_probe});
+            try w.writeAll("\texpectedErrors := []string{");
+            for (expected_errs, 0..) |e, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeGoRawOrQuoted(w, e);
+            }
+            try w.writeAll("}\n");
+            try w.writeAll("\tvar resps []map[string]any\n");
+            if (cmd_str) |cs| {
+                try w.writeAll("\tcmd := exec.Command(\"/bin/sh\", \"-c\", ");
+                try writeGoRawOrQuoted(w, cs);
+                try w.writeAll(")\n");
+                try w.writeAll(
+                    "\tcmd.Stdin = bytes.NewBufferString(strings.Join(reqs, \"\\n\") + \"\\n\")\n" ++
+                        "\tout, err := cmd.Output()\n" ++
+                        "\tif err != nil {\n" ++
+                        "\t\tt.Fatalf(\"harness command failed: %v\", err)\n" ++
+                        "\t}\n" ++
+                        "\tsc := bufio.NewScanner(bytes.NewReader(out))\n" ++
+                        "\tfor sc.Scan() {\n" ++
+                        "\t\tline := strings.TrimSpace(sc.Text())\n" ++
+                        "\t\tif line == \"\" {\n" ++
+                        "\t\t\tcontinue\n" ++
+                        "\t\t}\n" ++
+                        "\t\tvar m map[string]any\n" ++
+                        "\t\tif err := json.Unmarshal([]byte(line), &m); err != nil {\n" ++
+                        "\t\t\tt.Fatalf(\"invalid JSON response %q: %v\", line, err)\n" ++
+                        "\t\t}\n" ++
+                        "\t\tresps = append(resps, m)\n" ++
+                        "\t}\n",
+                );
+            } else {
+                try w.writeAll("\thttpURL := ");
+                try writeGoRawOrQuoted(w, http_url orelse "");
+                try w.writeAll("\n");
+                try w.writeAll(
+                    "\tfor _, req := range reqs {\n" ++
+                        "\t\tresp, err := http.Post(httpURL, \"application/json\", bytes.NewBufferString(req))\n" ++
+                        "\t\tif err != nil {\n" ++
+                        "\t\t\tt.Fatalf(\"HTTP POST failed: %v\", err)\n" ++
+                        "\t\t}\n" ++
+                        "\t\tbody, _ := io.ReadAll(resp.Body)\n" ++
+                        "\t\tresp.Body.Close()\n" ++
+                        "\t\tif resp.StatusCode >= 400 {\n" ++
+                        "\t\t\tt.Fatalf(\"HTTP %d: %s\", resp.StatusCode, string(body))\n" ++
+                        "\t\t}\n" ++
+                        "\t\tvar m map[string]any\n" ++
+                        "\t\tif err := json.Unmarshal(body, &m); err != nil {\n" ++
+                        "\t\t\tt.Fatalf(\"invalid JSON response %q: %v\", string(body), err)\n" ++
+                        "\t\t}\n" ++
+                        "\t\tresps = append(resps, m)\n" ++
+                        "\t}\n",
+                );
+            }
+            try w.writeAll(
+                "\tif len(resps) != len(reqs) {\n" ++
+                    "\t\tt.Fatalf(\"expected %d responses, got %d\", len(reqs), len(resps))\n" ++
+                    "\t}\n" ++
+                    "\tif ok, _ := resps[0][\"ok\"].(bool); !ok {\n" ++
+                    "\t\tt.Fatalf(\"reset failed: %v\", resps[0])\n" ++
+                    "\t}\n" ++
+                    "\tfor i := 1; i < len(resps); i++ {\n" ++
+                    "\t\tr := resps[i]\n" ++
+                    "\t\tok, _ := r[\"ok\"].(bool)\n" ++
+                    "\t\tif isDisabledProbe && i == len(resps)-1 {\n" ++
+                    "\t\t\trej, _ := r[\"rejected\"].(bool)\n" ++
+                    "\t\t\tif ok || !rej {\n" ++
+                    "\t\t\t\tt.Fatalf(\"step %d: expected rejection, got %v\", i, r)\n" ++
+                    "\t\t\t}\n" ++
+                    "\t\t\tif errStr, _ := r[\"error\"].(string); len(expectedErrors) > 0 && errStr != \"\" {\n" ++
+                    "\t\t\t\tif len(errStr) > 0 && errStr[0] == ':' {\n" ++
+                    "\t\t\t\t\terrStr = errStr[1:]\n" ++
+                    "\t\t\t\t}\n" ++
+                    "\t\t\t\tmatched := false\n" ++
+                    "\t\t\t\tfor _, exp := range expectedErrors {\n" ++
+                    "\t\t\t\t\tif errStr == exp {\n" ++
+                    "\t\t\t\t\t\tmatched = true\n" ++
+                    "\t\t\t\t\t\tbreak\n" ++
+                    "\t\t\t\t\t}\n" ++
+                    "\t\t\t\t}\n" ++
+                    "\t\t\t\tif !matched {\n" ++
+                    "\t\t\t\t\tt.Fatalf(\"step %d: got error %q, expected one of %v\", i, errStr, expectedErrors)\n" ++
+                    "\t\t\t\t}\n" ++
+                    "\t\t\t}\n" ++
+                    "\t\t} else if !ok {\n" ++
+                    "\t\t\tt.Fatalf(\"step %d failed: %v\", i, r)\n" ++
+                    "\t\t}\n" ++
+                    "\t}\n" ++
+                    "}\n",
+            );
+        },
+    }
+    try cwd.writeFile(io, .{ .sub_path = path, .data = buf.written() });
+    return path;
+}
 
 fn saveRepro(
     a: std.mem.Allocator,
@@ -1596,6 +2197,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
     var timed_out = false;
     var hit_maxmem = false;
 
+    const has_guard_errors = if (pr.surface) |*sm| sm.guard_errors.len > 0 else false;
+    const probe_budget = effectiveProbeDisabled(o, has_guard_errors);
+
     if (o.replay_path) |rpath| {
         // Deterministic replay of a saved .jsonl reproducer.
         const loaded = loadRepro(a, io, rpath) catch |e| {
@@ -1691,6 +2295,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
             }
 
             var step_i: u64 = 0;
+            var probes_done: u32 = 0;
             while (step_i < o.depth) : (step_i += 1) {
                 if (drv.timedOut()) {
                     timed_out = true;
@@ -1699,6 +2304,60 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 _ = step_arena.reset(.retain_capacity);
                 const sa = step_arena.allocator();
 
+                // Active disabled-action probing (RFC-0002 Phase 3): checks that
+                // disabled actions are rejected (never accepted or 5xx) and that any
+                // returned `:err_code` matches failing `require` guard(s).
+                if (probes_done < probe_budget and o.depth > step_i) {
+                    const rem_steps = o.depth - step_i;
+                    const rem_probes: u64 = probe_budget - probes_done;
+                    if (rnd.uintLessThan(u64, rem_steps) < rem_probes) {
+                        if (try drv.pickDisabledAction(sa, cur_model, rnd, @intCast(step_i + 1))) |dp| {
+                            probes_done += 1;
+                            total_steps += 1;
+                            const daj = try ea.dupe(u8, dp.args_json);
+                            const dan = dp.ai.name;
+                            const pout = try drv.executeAndDualCheck(
+                                sa,
+                                cur_model,
+                                cur_app,
+                                dan,
+                                daj,
+                                null,
+                                @intCast(step_i + 1),
+                                false,
+                                true,
+                                true,
+                            );
+                            if (!pout.ok) {
+                                try cmds.append(ea, .{ .action = dan, .args_json = daj });
+                                try trace.append(ea, .{
+                                    .action = dan,
+                                    .args_json = daj,
+                                    .vals = try Driver.copyState(ea, if (pout.app_vals.len > 0) pout.app_vals else cur_app),
+                                });
+                                const dup_cmds = try a.alloc(shrink.StepCmd, cmds.items.len);
+                                for (cmds.items, dup_cmds) |c, *dst| dst.* = .{ .action = try a.dupe(u8, c.action), .args_json = try a.dupe(u8, c.args_json) };
+                                drv.probe_replay = true;
+                                failure = .{
+                                    .sig = .{ .kind = pout.fail_sig.kind, .name = try a.dupe(u8, pout.fail_sig.name) },
+                                    .msg = try a.dupe(u8, pout.fail_msg),
+                                    .seed = ep_seed,
+                                    .run_idx = run_idx + 1,
+                                    .step_idx = cmds.items.len,
+                                    .cmds = dup_cmds,
+                                    .trace = try dupeTrace(a, trace.items),
+                                    .divergence = if (pout.divergence) |dv| try dupeDivergence(a, dv) else null,
+                                    .original_steps = cmds.items.len,
+                                    .disabled_probe_fail = true,
+                                };
+                                break;
+                            }
+                            _ = step_arena.reset(.retain_capacity);
+                        }
+                    }
+                }
+
+                const step_a = step_arena.allocator();
                 var act_name: []const u8 = undefined;
                 var aj_copy: []const u8 = undefined;
                 var pre_succs: ?[]const []const Value = null;
@@ -1708,7 +2367,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                     const pcmd = guided_prefix[guided_pos];
                     guided_pos += 1;
                     // Verify prefix command is enabled in the current model state before sending.
-                    const probe = try drv.evalPrefixEnabled(sa, cur_model, pcmd.action, pcmd.args_json, @intCast(step_i + 1));
+                    const probe = try drv.evalPrefixEnabled(step_a, cur_model, pcmd.action, pcmd.args_json, @intCast(step_i + 1));
                     if (probe.len > 0) {
                         act_name = pcmd.action;
                         aj_copy = try ea.dupe(u8, pcmd.args_json);
@@ -1719,7 +2378,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                     }
                 }
                 if (!used_prefix) {
-                    const chosen = (try drv.pickEnabledAction(sa, cur_model, rnd, @intCast(step_i + 1))) orelse break;
+                    const chosen = (try drv.pickEnabledAction(step_a, cur_model, rnd, @intCast(step_i + 1))) orelse break;
                     act_name = chosen.ai.name;
                     aj_copy = try ea.dupe(u8, chosen.args_json);
                     pre_succs = chosen.expected_succs;
@@ -1729,7 +2388,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 total_steps += 1;
 
                 const out = try drv.executeAndDualCheck(
-                    sa,
+                    step_a,
                     cur_model,
                     cur_app,
                     act_name,
@@ -1738,6 +2397,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                     @intCast(step_i + 1),
                     false,
                     true,
+                    false,
                 );
                 try trace.append(ea, .{
                     .action = act_name,
@@ -1794,6 +2454,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         }
         if (!o.no_repro and o.replay_path == null and fail.sig.kind != .harness_error) {
             fail.repro_file = saveRepro(a, io, o.repro_dir, fail.sig, fail.seed, fail.cmds) catch null;
+            if (fail.repro_file != null) if (o.export_repro) |lang| {
+                fail.repro_test_file = saveReproTest(a, io, o.repro_dir, lang, fail.*, o.cmd, o.http_url) catch null;
+            };
         }
         if (o.dump_trace_fmt) |dfmt| if (o.dump_trace_path) |dpath| {
             try dumpMbtTrace(io, a, p, dfmt, dpath, fail.trace);
@@ -1822,6 +2485,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 try w.writeAll(",\"reproFile\":");
                 try rt.jsonStr(w, rf);
             }
+            if (fail.repro_test_file) |rtf| {
+                try w.writeAll(",\"reproTestFile\":");
+                try rt.jsonStr(w, rtf);
+            }
             if (fail.divergence) |dv| {
                 try writeDivergenceJson(w, dv);
             }
@@ -1844,6 +2511,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
                 }
                 for (dv.failed_guards_text) |gl| {
                     try w.print("  failed guard: {s}\n", .{gl});
+                }
+                if (dv.expected_errors.len > 0) {
+                    try w.writeAll("  expected errors:");
+                    for (dv.expected_errors) |ee| try w.print(" :{s}", .{ee});
+                    try w.writeByte('\n');
+                }
+                if (dv.actual_error) |ae| {
+                    try w.print("  actual error: {s}\n", .{ae});
                 }
             }
             if (fail.trace.len > 0) {
@@ -1869,6 +2544,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
             }
             if (fail.repro_file) |rf| {
                 try w.print("Saved reproducer: {s}\n", .{rf});
+                if (fail.repro_test_file) |rtf| {
+                    try w.print("Saved reproducer test: {s}\n", .{rtf});
+                }
                 if (o.cmd) |cmd_str| {
                     try w.print("Replay: tlz mbt --cmd \"{s}\" --replay {s} {s}\n", .{ cmd_str, rf, o.spec_path });
                 } else if (o.http_url) |url| {
@@ -2018,6 +2696,14 @@ fn writeDivergenceJson(w: *std.Io.Writer, dv: DivergenceDiag) !void {
         try w.writeAll(",\"failedGuards\":");
         try w.writeAll(fg);
     }
+    if (dv.expected_errors.len > 0) {
+        try w.writeAll(",\"expectedErrors\":");
+        try writeStrListJson(w, dv.expected_errors);
+    }
+    if (dv.actual_error) |ae| {
+        try w.writeAll(",\"actualError\":");
+        try rt.jsonStr(w, ae);
+    }
     try w.writeByte('}');
 }
 
@@ -2032,12 +2718,16 @@ fn dupeDivergence(a: std.mem.Allocator, dv: DivergenceDiag) !DivergenceDiag {
     }
     const fgt = try a.alloc([]const u8, dv.failed_guards_text.len);
     for (dv.failed_guards_text, fgt) |gl, *dst| dst.* = try a.dupe(u8, gl);
+    const expe = try a.alloc([]const u8, dv.expected_errors.len);
+    for (dv.expected_errors, expe) |ee, *dst| dst.* = try a.dupe(u8, ee);
     return .{
         .kind = try a.dupe(u8, dv.kind),
         .diffs = diffs,
         .expected_state_json = if (dv.expected_state_json) |es| try a.dupe(u8, es) else null,
         .failed_guards_json = if (dv.failed_guards_json) |fg| try a.dupe(u8, fg) else null,
         .failed_guards_text = fgt,
+        .expected_errors = expe,
+        .actual_error = if (dv.actual_error) |ae| try a.dupe(u8, ae) else null,
     };
 }
 
@@ -2059,4 +2749,64 @@ fn sameCmds(a_cmds: []const shrink.StepCmd, b_cmds: []const shrink.StepCmd) bool
         if (!std.mem.eql(u8, x.action, y.action) or !std.mem.eql(u8, x.args_json, y.args_json)) return false;
     }
     return true;
+}
+
+test "effectiveProbeDisabled and errorCodeMatches" {
+    try std.testing.expectEqual(@as(u32, 0), effectiveProbeDisabled(.{}, false));
+    try std.testing.expectEqual(@as(u32, 4), effectiveProbeDisabled(.{}, true));
+    try std.testing.expectEqual(@as(u32, 9), effectiveProbeDisabled(.{ .probe_disabled = 9 }, true));
+    try std.testing.expectEqual(@as(u32, 0), effectiveProbeDisabled(.{ .no_probe_disabled = true, .probe_disabled = 9 }, true));
+
+    try std.testing.expect(errorCodeMatches("not_open", "not_open"));
+    try std.testing.expect(errorCodeMatches(":not_open", "not_open"));
+    try std.testing.expect(errorCodeMatches("not_open", ":not_open"));
+    try std.testing.expect(!errorCodeMatches("other", "not_open"));
+}
+
+test "saveReproTest emits vitest, pytest, and go files" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const tmp_dir = ".zig-cache/tlz_repro_test_check";
+    defer std.Io.Dir.cwd().deleteTree(io, tmp_dir) catch {};
+
+    const cmds = [_]shrink.StepCmd{
+        .{ .action = "open_order", .args_json = "{\"id\":1,\"amt\":3}" },
+        .{ .action = "pay", .args_json = "{\"id\":1}" },
+    };
+    const fail = FailureDetail{
+        .sig = .{ .kind = .non_conforming, .name = "error-code-mismatch" },
+        .msg = "mismatch",
+        .seed = 42,
+        .run_idx = 1,
+        .step_idx = 2,
+        .cmds = &cmds,
+        .trace = &.{},
+        .divergence = .{
+            .kind = "error-code-mismatch",
+            .expected_errors = &.{ "already_settled", "zero_amount" },
+            .actual_error = "wrong_err",
+        },
+        .disabled_probe_fail = true,
+    };
+
+    const ts_path = try saveReproTest(a, io, tmp_dir, .vitest, fail, "python3 harness.py", null);
+    const py_path = try saveReproTest(a, io, tmp_dir, .pytest, fail, "python3 harness.py", null);
+    const go_path = try saveReproTest(a, io, tmp_dir, .go, fail, null, "http://127.0.0.1:8080/mbt");
+
+    const ts_src = try std.Io.Dir.cwd().readFileAlloc(io, ts_path, a, .limited(1 << 20));
+    const py_src = try std.Io.Dir.cwd().readFileAlloc(io, py_path, a, .limited(1 << 20));
+    const go_src = try std.Io.Dir.cwd().readFileAlloc(io, go_path, a, .limited(1 << 20));
+
+    try std.testing.expect(std.mem.indexOf(u8, ts_src, "EXPECTED_ERRORS") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ts_src, "\"already_settled\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ts_src, "IS_DISABLED_PROBE = true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, py_src, "def test_repro_error_code_mismatch_42():") != null);
+    try std.testing.expect(std.mem.indexOf(u8, py_src, "IS_DISABLED_PROBE = True") != null);
+    try std.testing.expect(std.mem.indexOf(u8, go_src, "func TestRepro_error_code_mismatch_42(t *testing.T)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, go_src, "isDisabledProbe := true") != null);
 }

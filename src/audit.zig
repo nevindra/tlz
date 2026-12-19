@@ -61,12 +61,34 @@ pub const MutantSpec = struct {
     node: *ast.Node,
 };
 
+pub const EscapedTrace = struct {
+    /// Shortest state path from an initial state to the first state reachable
+    /// in the mutant that was NOT reachable in the baseline spec.
+    trace: []const []const V.Value,
+    /// Action label for each step (index 0 is 0 for initial state).
+    trace_labels: []const u32,
+    /// Human-readable action names matching `trace_labels` ("" for initial state).
+    actions: []const []const u8,
+};
+
+pub const RedundantGuardReport = struct {
+    action: []const u8,
+    expr: []const u8,
+    line: u32,
+    label: []const u8,
+    profile: ?[]const u8 = null,
+    total_evals: u64 = 0,
+    false_count: u64 = 0,
+    independent_blocks: u64 = 0,
+};
+
 pub const MutantResult = struct {
     spec: MutantSpec,
     bucket: MutantBucket,
     law: []const u8 = "",
     message: []const u8 = "",
     distinct: u64 = 0,
+    escaped_trace: ?EscapedTrace = null,
 };
 
 pub const AuditOpts = struct {
@@ -74,6 +96,8 @@ pub const AuditOpts = struct {
     max_mutants: usize = 32,
     mutant_max_states: u64 = 100_000,
     mutant_timeout_s: f64 = 5.0,
+    include_escaped_trace: bool = true,
+    escaped_trace_max_states: u64 = 50_000,
     max_states: ?u64 = null,
     deadline_ns: ?i96 = null,
     max_mem_bytes: ?u64 = null,
@@ -770,6 +794,7 @@ pub fn runMutate(
     // Try single-binary compiled mutation sweep first!
     if (!opts.interp_only and cache.zigInPath(a, io, environ_map)) {
         if (try runMutateCompiled(a, io, environ_map, pr, mutants, opts, has_non_typeok)) |cres| {
+            if (opts.include_escaped_trace) try attachEscapedTraces(a, io, pr, cres, opts);
             return .{ .results = cres, .path = "compiled-single-bin" };
         }
     }
@@ -814,6 +839,8 @@ pub fn runMutate(
             .distinct = res.distinct,
         };
     }
+    pr.p.next = saved_next;
+    if (opts.include_escaped_trace) try attachEscapedTraces(a, io, pr, results, opts);
     return .{ .results = results, .path = "interp" };
 }
 
@@ -1116,6 +1143,28 @@ pub fn runAudit(
                     try w.writeAll(",\"message\":");
                     try rt.jsonStr(w, mr.message);
                 }
+                if (mr.escaped_trace) |et| {
+                    try w.writeAll(",\"escapedTrace\":[");
+                    for (et.trace, 0..) |st, si| {
+                        if (si > 0) try w.writeByte(',');
+                        try w.writeAll("{\"action\":");
+                        if (si == 0 or et.actions[si].len == 0) {
+                            try w.writeAll("null");
+                        } else {
+                            try rt.jsonStr(w, et.actions[si]);
+                        }
+                        var sb: std.Io.Writer.Allocating = .init(a);
+                        for (st, 0..) |sv, vi| {
+                            if (vi > 0) try sb.writer.writeAll(", ");
+                            try sb.writer.print("{s} = ", .{pr.p.var_names[vi]});
+                            try V.format(sv, pr.p.intern.names.items, &sb.writer);
+                        }
+                        try w.writeAll(",\"stateText\":");
+                        try rt.jsonStr(w, sb.written());
+                        try w.writeByte('}');
+                    }
+                    try w.writeByte(']');
+                }
                 try w.print(",\"distinct\":{d}}}", .{mr.distinct});
             }
             try w.writeAll("]}");
@@ -1147,8 +1196,646 @@ pub fn runAudit(
         });
         for (mut_results) |mr| if (mr.bucket == .survived) {
             try w.print("    SURVIVED #{d} ({s} line {d}): {s}\n", .{ mr.spec.id, mr.spec.action, mr.spec.line, mr.spec.desc });
+            if (mr.escaped_trace) |et| {
+                try w.print("      escaped trace ({d} state(s)):", .{et.trace.len});
+                for (et.actions, 0..) |anm, ai| {
+                    if (ai == 0) {
+                        try w.writeAll(" <init>");
+                    } else {
+                        try w.print(" -> {s}", .{if (anm.len > 0) anm else "<step>"});
+                    }
+                }
+                try w.writeByte('\n');
+            }
         };
     }
     try w.flush();
     return exit_code;
+}
+
+// ------------------------------------------------------------------- Bounded BFS Helper (Escaped Traces & Redundant Guards)
+
+const audit_fp_seed: u64 = 0x5eed_7a1a;
+const audit_var_seed: u64 = 0x7a1a_5eed;
+
+fn auditStateFp(vals: []const V.Value) u64 {
+    var fp: u64 = audit_fp_seed;
+    for (vals) |v| {
+        fp = V.mix(fp, V.hash(audit_var_seed, v));
+    }
+    return check.normFp(fp);
+}
+
+const BfsEntry = struct {
+    vals: []const V.Value,
+    parent: ?usize,
+    label: u32,
+};
+
+const BfsResult = struct {
+    entries: []BfsEntry,
+    fps: std.AutoHashMapUnmanaged(u64, void),
+    complete: bool,
+    escaped_idx: ?usize = null,
+};
+
+const BfsSink = struct {
+    a: std.mem.Allocator,
+    entries: *std.ArrayList(BfsEntry),
+    fps: *std.AutoHashMapUnmanaged(u64, void),
+    parent: ?usize,
+    max_states: u64,
+    compare_against: ?*const std.AutoHashMapUnmanaged(u64, void),
+    escaped_idx: ?usize = null,
+    capped: bool = false,
+
+    fn emit(ctx: *anyopaque, c: *E.Ctx) anyerror!void {
+        const self: *BfsSink = @ptrCast(@alignCast(ctx));
+        if (self.escaped_idx != null or self.capped) return;
+        const nv = c.next.len;
+        const vals = try c.a.alloc(V.Value, nv);
+        for (c.next, vals) |onv, *dv| dv.* = onv orelse return error.EvalFailed;
+
+        // Respect CONSTRAINT / ACTION_CONSTRAINT so out-of-model states are never stored or reported as escaped.
+        if (!c.init_mode) for (c.p.action_constraints) |an| {
+            var ic = E.Ctx{ .p = c.p, .a = c.a, .cur = c.cur, .next = c.next, .level = c.level };
+            if (!try ic.evalBool(an, null)) return;
+        };
+        for (c.p.constraints) |cn| {
+            var ic = E.Ctx{ .p = c.p, .a = c.a, .cur = vals, .next = &.{}, .level = c.level };
+            if (!try ic.evalBool(cn, null)) return;
+        }
+
+        const fp = auditStateFp(vals);
+        if (self.fps.contains(fp)) return;
+        if (self.entries.items.len >= self.max_states) {
+            self.capped = true;
+            return;
+        }
+
+        const kept = try self.a.alloc(V.Value, nv);
+        for (vals, kept) |sv, *dv| dv.* = try V.copyTo(self.a, sv);
+
+        const idx = self.entries.items.len;
+        try self.entries.append(self.a, .{
+            .vals = kept,
+            .parent = self.parent,
+            .label = if (c.init_mode) 0 else c.cov_label,
+        });
+        try self.fps.put(self.a, fp, {});
+
+        if (self.compare_against) |base_fps| {
+            if (!base_fps.contains(fp)) {
+                self.escaped_idx = idx;
+            }
+        }
+    }
+};
+
+fn runBoundedBfs(
+    a: std.mem.Allocator,
+    io: std.Io,
+    p: *const E.Program,
+    next_node: *ast.Node,
+    max_states: u64,
+    deadline_ns: ?i96,
+    max_mem_bytes: ?u64,
+    compare_against: ?*const std.AutoHashMapUnmanaged(u64, void),
+) !BfsResult {
+    var entries: std.ArrayList(BfsEntry) = .empty;
+    var fps: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    const nv = p.m.variables.len;
+    const root = E.coverageRoot(p);
+    var scratch_arena = std.heap.ArenaAllocator.init(a);
+    defer scratch_arena.deinit();
+
+    const trail = try a.alloc(u32, nv + 1);
+    const same = try a.alloc(bool, nv);
+
+    var sink = BfsSink{
+        .a = a,
+        .entries = &entries,
+        .fps = &fps,
+        .parent = null,
+        .max_states = max_states,
+        .compare_against = compare_against,
+    };
+
+    // Initial states
+    {
+        _ = scratch_arena.reset(.retain_capacity);
+        const sa = scratch_arena.allocator();
+        const next_vals = try sa.alloc(?V.Value, nv);
+        @memset(next_vals, null);
+        var c = E.Ctx{ .p = p, .a = sa, .next = next_vals, .init_mode = true, .trail = trail, .same = same, .level = 1 };
+        c.act(p.init, null, null, .{ .ctx = &sink, .emit = BfsSink.emit }) catch {};
+    }
+
+    var q: usize = 0;
+    while (q < entries.items.len and sink.escaped_idx == null and !sink.capped) : (q += 1) {
+        if (q & 63 == 0) {
+            if (deadline_ns) |dl| {
+                if (std.Io.Timestamp.now(io, .awake).nanoseconds >= dl) {
+                    sink.capped = true;
+                    break;
+                }
+            }
+            if (max_mem_bytes) |mm| {
+                if (rt.currentRssBytes() > mm) {
+                    sink.capped = true;
+                    break;
+                }
+            }
+        }
+        _ = scratch_arena.reset(.retain_capacity);
+        const sa = scratch_arena.allocator();
+        const next_vals = try sa.alloc(?V.Value, nv);
+        @memset(next_vals, null);
+        sink.parent = q;
+        var c = E.Ctx{
+            .p = p,
+            .a = sa,
+            .cur = entries.items[q].vals,
+            .next = next_vals,
+            .trail = trail,
+            .same = same,
+            .cov_on = true,
+            .cov_root = root,
+            .level = 2,
+        };
+        c.act(next_node, null, null, .{ .ctx = &sink, .emit = BfsSink.emit }) catch {};
+    }
+
+    return .{
+        .entries = entries.items,
+        .fps = fps,
+        .complete = !sink.capped,
+        .escaped_idx = sink.escaped_idx,
+    };
+}
+
+fn reconstructEscapedTrace(
+    a: std.mem.Allocator,
+    p: *const E.Program,
+    entries: []const BfsEntry,
+    end_idx: usize,
+) !EscapedTrace {
+    var rev: std.ArrayList(usize) = .empty;
+    var cur: ?usize = end_idx;
+    while (cur) |idx| {
+        try rev.append(a, idx);
+        cur = entries[idx].parent;
+    }
+    const len = rev.items.len;
+    const tr = try a.alloc([]const V.Value, len);
+    const labs = try a.alloc(u32, len);
+    const acts = try a.alloc([]const u8, len);
+    for (0..len) |i| {
+        const idx = rev.items[len - 1 - i];
+        tr[i] = entries[idx].vals;
+        labs[i] = if (i == 0) 0 else entries[idx].label;
+        acts[i] = if (i == 0) "" else E.labelName(p, labs[i], a);
+    }
+    return .{ .trace = tr, .trace_labels = labs, .actions = acts };
+}
+
+/// For each surviving mutant, finds the shortest state path reachable in the
+/// mutant that was NOT reachable in the baseline spec (capped by
+/// `opts.escaped_trace_max_states`). Skips cleanly if baseline hits the cap.
+fn attachEscapedTraces(
+    a: std.mem.Allocator,
+    io: std.Io,
+    pr: *prep.Prep,
+    results: []MutantResult,
+    opts: AuditOpts,
+) !void {
+    var any_survived = false;
+    for (results) |mr| if (mr.bucket == .survived) {
+        any_survived = true;
+        break;
+    };
+    if (!any_survived) return;
+
+    const budget = @max(opts.escaped_trace_max_states, 1);
+    const base_deadline = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(opts.mutant_timeout_s * 1e9));
+    var base = try runBoundedBfs(a, io, &pr.p, pr.p.next, budget, base_deadline, opts.max_mem_bytes, null);
+    defer base.fps.deinit(a);
+    if (!base.complete) return;
+
+    for (results) |*mr| {
+        if (mr.bucket != .survived) continue;
+        const m_deadline = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(opts.mutant_timeout_s * 1e9));
+        var mb = try runBoundedBfs(a, io, &pr.p, mr.spec.node, budget, m_deadline, opts.max_mem_bytes, &base.fps);
+        defer mb.fps.deinit(a);
+        if (mb.escaped_idx) |eidx| {
+            mr.escaped_trace = try reconstructEscapedTrace(a, &pr.p, mb.entries, eidx);
+        }
+    }
+}
+
+// ------------------------------------------------------------------- Dynamic BFS `redundant-guard` Pass
+
+const GuardSite = struct {
+    action: []const u8,
+    node: *ast.Node,
+    line: u32,
+    total_evals: u64 = 0,
+    false_count: u64 = 0,
+    independent_blocks: u64 = 0,
+};
+
+const GuardNode = struct {
+    action: []const u8,
+    kind: Kind,
+
+    const Kind = union(enum) {
+        exists: struct {
+            binds: []const ast.Bind,
+            body: *GuardNode,
+        },
+        let_: struct {
+            defs: []*ast.Def,
+            body: *GuardNode,
+        },
+        group: struct {
+            sites: []*GuardSite,
+            tail: ?*GuardNode = null,
+        },
+    };
+};
+
+fn buildTablePresenceNode(a: std.mem.Allocator, a_node: *ast.Node, b_node: *ast.Node) !*ast.Node {
+    const xs = try a.alloc(*ast.Node, 2);
+    xs[0] = a_node;
+    xs[1] = b_node;
+    const conj = try a.create(ast.Node);
+    conj.* = .{ .line = a_node.line, .data = .{ .conj = xs } };
+    return conj;
+}
+
+fn isDomainInNode(n: *const ast.Node) bool {
+    return n.data == .binop and n.data.binop.op == .in and
+        n.data.binop.r.data == .unop and n.data.binop.r.data.unop.op == .domain;
+}
+
+fn isPresentDotNode(n: *const ast.Node) bool {
+    return n.data == .dot and std.mem.eql(u8, n.data.dot.field, "__present");
+}
+
+fn buildGuardTree(
+    a: std.mem.Allocator,
+    pr: *const prep.Prep,
+    action_name: []const u8,
+    n: *ast.Node,
+    all_sites: *std.ArrayList(*GuardSite),
+    depth: u32,
+) error{OutOfMemory}!?*GuardNode {
+    if (depth > 16) return null;
+    switch (n.data) {
+        .exists => |q| {
+            const sub = (try buildGuardTree(a, pr, action_name, q.body, all_sites, depth + 1)) orelse return null;
+            const gn = try a.create(GuardNode);
+            gn.* = .{ .action = action_name, .kind = .{ .exists = .{ .binds = q.binds, .body = sub } } };
+            return gn;
+        },
+        .let => |l| {
+            const sub = (try buildGuardTree(a, pr, action_name, l.body, all_sites, depth + 1)) orelse return null;
+            const gn = try a.create(GuardNode);
+            gn.* = .{ .action = action_name, .kind = .{ .let_ = .{ .defs = l.defs, .body = sub } } };
+            return gn;
+        },
+        .ident => |id| {
+            if (id.ref == .op and id.ref.op.params.len == 0) {
+                return buildGuardTree(a, pr, action_name, id.ref.op.body, all_sites, depth + 1);
+            }
+            return null;
+        },
+        .conj => |xs| {
+            if (matchTablePresence(n) != null) {
+                const st = try a.create(GuardSite);
+                st.* = .{ .action = action_name, .node = n, .line = n.line };
+                try all_sites.append(a, st);
+                const sites = try a.alloc(*GuardSite, 1);
+                sites[0] = st;
+                const gn = try a.create(GuardNode);
+                gn.* = .{ .action = action_name, .kind = .{ .group = .{ .sites = sites, .tail = null } } };
+                return gn;
+            }
+            var sites: std.ArrayList(*GuardSite) = .empty;
+            var tail: ?*GuardNode = null;
+            var i: usize = 0;
+            while (i < xs.len) : (i += 1) {
+                const x = xs[i];
+                // Stop collecting guards at a trailing LET (e.g. `with orders[id] as o:`) so
+                // inner guards are only evaluated once all outer preconditions hold!
+                if (x.data == .let) {
+                    if (tail == null) {
+                        tail = try buildGuardTree(a, pr, action_name, x, all_sites, depth + 1);
+                    }
+                    continue;
+                }
+                // Combine flattened `k \in DOMAIN tbl` + `tbl[k].__present` into one atomic guard site.
+                if (isDomainInNode(x) and i + 1 < xs.len and isPresentDotNode(xs[i + 1])) {
+                    const combined = try buildTablePresenceNode(a, x, xs[i + 1]);
+                    i += 1;
+                    if (evalConstBool(pr, combined, 0) != null) continue;
+                    const st = try a.create(GuardSite);
+                    st.* = .{ .action = action_name, .node = combined, .line = x.line };
+                    try all_sites.append(a, st);
+                    try sites.append(a, st);
+                    continue;
+                }
+                if (isInternalFieldAccess(x)) continue;
+                if (hasPrime(x) or x.data == .boolean) continue;
+                if (evalConstBool(pr, x, 0) != null) continue;
+                // Skip non-boolean action branches (if/disj/exists) from the guard group.
+                if (x.data == .if_ or x.data == .disj or x.data == .exists) continue;
+                const st = try a.create(GuardSite);
+                st.* = .{ .action = action_name, .node = x, .line = x.line };
+                try all_sites.append(a, st);
+                try sites.append(a, st);
+            }
+            if (sites.items.len == 0) return tail;
+            const gn = try a.create(GuardNode);
+            gn.* = .{ .action = action_name, .kind = .{ .group = .{ .sites = sites.items, .tail = tail } } };
+            return gn;
+        },
+        else => {
+            if (isInternalFieldAccess(n) or hasPrime(n) or n.data == .boolean) return null;
+            if (evalConstBool(pr, n, 0) != null) return null;
+            const st = try a.create(GuardSite);
+            st.* = .{ .action = action_name, .node = n, .line = n.line };
+            try all_sites.append(a, st);
+            const sites = try a.alloc(*GuardSite, 1);
+            sites[0] = st;
+            const gn = try a.create(GuardNode);
+            gn.* = .{ .action = action_name, .kind = .{ .group = .{ .sites = sites, .tail = null } } };
+            return gn;
+        },
+    }
+}
+
+fn evalGuardBinds(
+    c: *E.Ctx,
+    binds: []const ast.Bind,
+    bi: usize,
+    env: E.Env,
+    body: *GuardNode,
+) anyerror!void {
+    if (bi >= binds.len) {
+        return evalGuardNode(c, body, env);
+    }
+    const b = binds[bi];
+    const elems = c.evalSet(b.set, env) catch return;
+    if (b.names.len == 1) {
+        for (elems) |el| {
+            var fr = E.Frame{ .b = .{ .val = el }, .next = env };
+            try evalGuardBinds(c, binds, bi + 1, &fr, body);
+        }
+    } else if (b.names.len > 1) {
+        // Multi-name bind `a, b \in S`: iterate cartesian product
+        try evalGuardMultiBind(c, elems, b.names.len, binds, bi + 1, env, body);
+    } else {
+        try evalGuardBinds(c, binds, bi + 1, env, body);
+    }
+}
+
+fn evalGuardMultiBind(
+    c: *E.Ctx,
+    elems: []const V.Value,
+    remaining: usize,
+    binds: []const ast.Bind,
+    next_bi: usize,
+    env: E.Env,
+    body: *GuardNode,
+) anyerror!void {
+    if (remaining == 0) {
+        return evalGuardBinds(c, binds, next_bi, env, body);
+    }
+    for (elems) |el| {
+        var fr = E.Frame{ .b = .{ .val = el }, .next = env };
+        try evalGuardMultiBind(c, elems, remaining - 1, binds, next_bi, &fr, body);
+    }
+}
+
+fn evalGuardNode(c: *E.Ctx, gn: *GuardNode, env: E.Env) anyerror!void {
+    switch (gn.kind) {
+        .exists => |ex| try evalGuardBinds(c, ex.binds, 0, env, ex.body),
+        .let_ => |l| {
+            const sub_env = c.letEnv(l.defs, env) catch return;
+            try evalGuardNode(c, l.body, sub_env);
+        },
+        .group => |gr| {
+            var false_cnt: usize = 0;
+            var err_cnt: usize = 0;
+            var last_false: ?*GuardSite = null;
+            for (gr.sites) |st| {
+                const ok = c.evalBool(st.node, env) catch {
+                    err_cnt += 1;
+                    continue;
+                };
+                st.total_evals += 1;
+                if (!ok) {
+                    st.false_count += 1;
+                    false_cnt += 1;
+                    last_false = st;
+                }
+            }
+            if (false_cnt == 0 and err_cnt == 0) {
+                if (gr.tail) |tail| try evalGuardNode(c, tail, env);
+            } else if (false_cnt == 1 and err_cnt == 0) {
+                last_false.?.independent_blocks += 1;
+            }
+        },
+    }
+}
+
+/// Runs a bounded BFS over reachable states and tracks, for every action's
+/// guard conjuncts, whether each conjunct ever *independently* blocked a
+/// transition (was `false` while all sibling guard conjuncts were `true`).
+/// Reports any conjunct that never independently blocked under the active profile.
+pub fn findRedundantGuards(
+    a: std.mem.Allocator,
+    io: std.Io,
+    pr: *prep.Prep,
+    surface: ?*const L.SurfaceMap,
+    opts: AuditOpts,
+) ![]RedundantGuardReport {
+    const expanded = try expandNextTop(a, pr.p.next, 0);
+    const orig_disj: []const *ast.Node = if (pr.p.next.data == .ident and pr.p.next.data.ident.ref == .op and pr.p.next.data.ident.ref.op.body.data == .disj)
+        pr.p.next.data.ident.ref.op.body.data.disj
+    else if (pr.p.next.data == .disj)
+        pr.p.next.data.disj
+    else
+        &.{};
+
+    var trees: std.ArrayList(*GuardNode) = .empty;
+    var all_sites: std.ArrayList(*GuardSite) = .empty;
+
+    if (expanded.data == .disj) {
+        for (expanded.data.disj, 0..) |branch, bi| {
+            const aname = if (bi < orig_disj.len) branchName(orig_disj[bi]) else branchName(branch);
+            if (std.mem.startsWith(u8, aname, "__tlz_")) continue;
+            if (try buildGuardTree(a, pr, aname, branch, &all_sites, 0)) |gn| {
+                try trees.append(a, gn);
+            }
+        }
+    } else {
+        const orig_root = if (pr.p.next.data == .ident and pr.p.next.data.ident.ref == .op)
+            pr.p.next.data.ident.ref.op.body
+        else
+            pr.p.next;
+        const aname = branchName(orig_root);
+        if (!std.mem.startsWith(u8, aname, "__tlz_")) {
+            if (try buildGuardTree(a, pr, aname, expanded, &all_sites, 0)) |gn| {
+                try trees.append(a, gn);
+            }
+        }
+    }
+
+    if (all_sites.items.len == 0) return &.{};
+
+    const max_states = opts.max_states orelse 50_000;
+    var bfs = try runBoundedBfs(a, io, &pr.p, pr.p.next, max_states, opts.deadline_ns, opts.max_mem_bytes, null);
+    defer bfs.fps.deinit(a);
+
+    var eval_arena = std.heap.ArenaAllocator.init(a);
+    defer eval_arena.deinit();
+    for (bfs.entries) |entry| {
+        _ = eval_arena.reset(.retain_capacity);
+        var c = E.Ctx{
+            .p = &pr.p,
+            .a = eval_arena.allocator(),
+            .cur = entry.vals,
+            .next = &.{},
+            .level = 2,
+        };
+        for (trees.items) |gn| {
+            try evalGuardNode(&c, gn, null);
+        }
+    }
+
+    const prof_opt: ?[]const u8 = if (surface) |sm| sm.profile_name else null;
+    const prof_label = prof_opt orelse "default";
+
+    var out: std.ArrayList(RedundantGuardReport) = .empty;
+    for (all_sites.items) |st| {
+        if (st.independent_blocks > 0) continue;
+        const expr_s = try shortExprStr(a, st.node);
+        const mapped_line = if (surface) |sm| (sm.actionLine(st.action) orelse st.line) else st.line;
+        try out.append(a, .{
+            .action = st.action,
+            .expr = expr_s,
+            .line = mapped_line,
+            .profile = prof_opt,
+            .label = try std.fmt.allocPrint(a, "never independently blocked under profile '{s}'", .{prof_label}),
+            .total_evals = st.total_evals,
+            .false_count = st.false_count,
+            .independent_blocks = st.independent_blocks,
+        });
+    }
+    return out.items;
+}
+
+test "findRedundantGuards detects static and dynamic redundant guard conjuncts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const src =
+        \\spec RedGuard:
+        \\  const Max = 4
+        \\  state:
+        \\    x : 0..Max = 0
+        \\  on inc:
+        \\    when x >= 0 and x <= 3 and x < 2
+        \\    x += 1
+        \\  law bounded: x <= Max
+        \\  check small: Max = 4
+        \\
+    ;
+    var pd = P.Diag{};
+    const sf = try P.parse(a, src, &pd);
+    var td = T.Diag{};
+    const cs = try T.check(a, &sf, "RedGuard.tlz", null, null, &td);
+    var ld = L.Diag{};
+    const low = try L.lower(a, &cs, "small", &ld);
+
+    var pr: prep.Prep = undefined;
+    const rep = format.Rep{ .a = a, .io = io, .json = false };
+    const code = try prep.prepareBuffers(a, io, .{ .workers = 1, .no_deadlock = true }, rep, "RedGuard.tlz", "<mem>.cfg", low.tla_src, low.cfg_src, &pr);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    pr.surface = low.surface;
+    defer pr.deinit();
+
+    const reports = try findRedundantGuards(a, io, &pr, &low.surface, .{});
+    // `x >= 0` and `x <= 3` never independently block; `x < 2` DOES block at x == 2!
+    try std.testing.expectEqual(@as(usize, 2), reports.len);
+    var saw_ge0 = false;
+    var saw_le3 = false;
+    var saw_lt2 = false;
+    for (reports) |r| {
+        try std.testing.expectEqualStrings("inc", r.action);
+        try std.testing.expectEqualStrings("never independently blocked under profile 'small'", r.label);
+        if (std.mem.indexOf(u8, r.expr, ">= 0") != null) saw_ge0 = true;
+        if (std.mem.indexOf(u8, r.expr, "<= 3") != null) saw_le3 = true;
+        if (std.mem.indexOf(u8, r.expr, "< 2") != null) saw_lt2 = true;
+    }
+    try std.testing.expect(saw_ge0);
+    try std.testing.expect(saw_le3);
+    try std.testing.expect(!saw_lt2);
+}
+
+test "runMutate attaches minimal escaped trace to surviving mutants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+
+    const src =
+        \\spec EscTrace:
+        \\  state:
+        \\    x : 0..5 = 0
+        \\  on inc:
+        \\    when x < 2
+        \\    x += 1
+        \\  law weak_bound: x <= 5
+        \\
+    ;
+    var pd = P.Diag{};
+    const sf = try P.parse(a, src, &pd);
+    var td = T.Diag{};
+    const cs = try T.check(a, &sf, "EscTrace.tlz", null, null, &td);
+    var ld = L.Diag{};
+    const low = try L.lower(a, &cs, null, &ld);
+
+    var pr: prep.Prep = undefined;
+    const rep = format.Rep{ .a = a, .io = io, .json = false };
+    const code = try prep.prepareBuffers(a, io, .{ .workers = 1, .no_deadlock = true }, rep, "EscTrace.tlz", "<mem>.cfg", low.tla_src, low.cfg_src, &pr);
+    try std.testing.expectEqual(@as(u8, 0), code);
+    pr.surface = low.surface;
+    defer pr.deinit();
+
+    var env_map = std.process.Environ.Map.init(a);
+    const mr = try runMutate(a, io, &env_map, &pr, .{
+        .mutate = true,
+        .interp_only = true,
+        .include_escaped_trace = true,
+    });
+
+    var found_escaped = false;
+    for (mr.results) |res| {
+        if (res.bucket == .survived and res.escaped_trace != null) {
+            const et = res.escaped_trace.?;
+            try std.testing.expect(et.trace.len >= 2);
+            try std.testing.expectEqual(et.trace.len, et.actions.len);
+            // Shortest escaped state for `drop guard: x < 2` is x = 3 (after 3 inc steps: 0->1->2->3).
+            const last_val = et.trace[et.trace.len - 1][0];
+            if (last_val == .int and last_val.int == 3) {
+                found_escaped = true;
+            }
+        }
+    }
+    try std.testing.expect(found_escaped);
 }

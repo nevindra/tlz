@@ -1,6 +1,6 @@
 # tlz guide --patterns — Business Process & Distributed System Blueprints
 
-Copy-ready `.tlz` v0.1 idioms that stay on `tlz`'s packed SIMD fast path (`--strict-pack`).
+Copy-ready `.tlz` v0.1 idioms that stay on `tlz`'s packed fast path (`--strict-pack`).
 
 ## 1. Ledger / Escrow Conservation (`LAWS.tlz` + `model.tlz`)
 Use `Table[K, V]` for sparse entities, `sum(...)` over `.values` for conservation laws, and `always_step` for monotonic state transitions:
@@ -34,10 +34,10 @@ laws EscrowLaws:
   witness can_release:
     any o in orders.values: o.status == :released
 ```
-Keep `LAWS.tlz` human-reviewed and lock it with `tlz lock LAWS.tlz`. Any sibling `model.tlz` in the same directory MUST declare `follows EscrowLaws` (exit `14` otherwise), and CI enforces the full gate with `tlz check --verdict model.tlz`.
+Keep `LAWS.tlz` human-reviewed and lock it with `tlz lock LAWS.tlz`. Any sibling `model.tlz` in the same directory MUST declare `follows EscrowLaws` (exit `14` otherwise), and CI enforces the full gate with `tlz check --verdict --summary-md - model.tlz`.
 
 ## 2. Multi-Actor RBAC & Separation of Duties
-Model roles, thresholds, and non-self-approval directly as `law`s:
+Model roles, thresholds, and non-self-approval directly as `law`s (with `require ... else :err_code` for Gate 2 MBT error checking):
 ```ruby
 spec Approval:
   symmetric User
@@ -53,13 +53,14 @@ spec Approval:
   fair weak all id in ReqId, u in User: approve(id, u)
 
   on submit(id in ReqId, u in User):
-    when id not in reqs
+    require id not in reqs else :duplicate_request
     reqs[id] = { author: u, status: :pending }
 
   on approve(id in ReqId, u in User):
-    when id in reqs
+    require id in reqs else :not_found
     with reqs[id] as r:
-      when r.status == :pending and u != r.author
+      require r.status == :pending else :already_decided
+      require u != r.author else :self_approval
       r.status = :approved
       approvers[id] << u
 
@@ -75,7 +76,7 @@ spec Approval:
 ```
 
 ## 3. Idempotent Webhook & Transactional Outbox (`fault` + `eventually`)
-Model at-least-once delivery, duplicate webhooks, and retries with `fault` so `tlz mbt` actively injects duplicates against your real API:
+Model at-least-once delivery, duplicate webhooks, and retries with `fault` so `tlz test --cmd` actively injects duplicates against your real API:
 ```ruby
 spec Outbox:
   const MaxEv = 2
@@ -150,15 +151,15 @@ spec BookingSaga:
 ```
 
 ## 5. Split-Action Concurrency for Active MBT (`start_*` / `finish_*`)
-To test race conditions (double-spend, concurrent checkout) in real Go/TS/Rust/Python code with `tlz mbt`, split long operations into `start_*` (acquire/submit) and `finish_*` (commit/observe) so interleavings are explored explicitly:
+To test race conditions (double-spend, concurrent checkout) in real Go/TS/Rust/Python code with `tlz test --cmd`, split long operations into `start_*` (acquire/submit) and `finish_*` (commit/observe) so interleavings are explored explicitly:
 - `on start_withdraw(req in ReqId, amt in 1..MaxAmt):` records an in-flight request in `inflight : Table[ReqId, ...]`.
 - `on finish_withdraw(req in ReqId):` commits or rejects based on current balance, removing `req` from `inflight`.
-- In your MBT harness, `start_withdraw` spawns a goroutine / Promise / task paused at a barrier, and `finish_withdraw` releases it and returns the real DB/service observable state.
+- In your MBT harness (generated via `tlz build --lang ts|py` + `tlz test --init-harness ts|py`), `start_withdraw` spawns a goroutine / Promise / task paused at a barrier, and `finish_withdraw` releases it and returns the real DB/service observable state.
 
 ## Verification Checklist
-1. `tlz lint model.tlz` — catch syntax/bound issues immediately.
-2. `tlz explain model.tlz` — human reviews summary, laws, witness reachability, and Mermaid diagram.
-3. `tlz audit --mutate model.tlz` — prove laws are strong (not vacuous).
+1. `tlz check --static model.tlz` — instant static lint (symmetry, literal-leak, tautologies).
+2. `tlz check -json=agent --mutate model.tlz` — 1-turn batched verdict + surviving mutants.
+3. `tlz check --propose-law "law ..." model.tlz` — verified read-only `git diff LAWS.tlz` if a law is missing.
 4. `tlz lock LAWS.tlz` — human locks contract into `.tlz.lock`.
-5. `tlz check --verdict model.tlz` — strict CI gate (`ALL LAWS CHECK`).
-6. `tlz mbt --cmd "./harness" --shrink --require-lock model.tlz` — verify real service code.
+5. `tlz check --verdict --summary-md - model.tlz` — strict CI gate + single-pass PR summary.
+6. `tlz build --lang ts|py model.tlz && tlz test --cmd "./harness" --shrink --probe-disabled 2 --export-repro pytest --require-lock model.tlz` — verify real service code.

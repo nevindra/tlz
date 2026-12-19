@@ -40,6 +40,9 @@ pub const Options = struct {
     progress: ?Progress = null,
     /// disable the packed-state bytecode VM and force the AST interpreter (TLZ_NO_VM=1)
     no_vm: bool = false,
+    /// collect at most 1 shortest counterexample per distinct violated invariant (up to max_violations)
+    collect_all: bool = false,
+    max_violations: usize = 16,
 };
 
 /// The counts so far, for progress reports.
@@ -61,6 +64,12 @@ pub const Outcome = enum { ok, invariant, deadlock, eval_error, budget, property
 
 /// Coverage of one action label (see eval.labelName).
 pub const CovRow = struct { label: u32, generated: u64, distinct: u64 };
+
+pub const Violation = struct {
+    name: []const u8,
+    trace: ?[]const []const Value = null,
+    labels: ?[]const u32 = null,
+};
 
 pub const Result = struct {
     outcome: Outcome = .ok,
@@ -99,6 +108,8 @@ pub const Result = struct {
     max_mem_bytes: u64 = 0,
     /// .eval_error: the state being expanded when it happened (0: an initial state)
     err_fp: u64 = 0,
+    /// additional distinct invariant violations collected when Options.collect_all is true
+    extra_violations: []const Violation = &.{},
 };
 
 // ------------------------------------------------------------ visited set
@@ -308,6 +319,12 @@ const Shared = struct {
     /// persistent worker pool synchronization across BFS levels
     level_barrier: rt.Barrier = .{},
     pool_stop: std.atomic.Value(bool) = .init(false),
+    /// collect_all mode state (single-threaded, zero contention)
+    collect_all: bool = false,
+    max_violations: usize = 16,
+    total_invs: usize = 0,
+    seen_viol: std.StringHashMapUnmanaged(void) = .empty,
+    collected: std.ArrayList(Fail) = .empty,
 
     /// An error with key `key` was found in the level.
     fn lowerFail(sh: *Shared, key: u64) void {
@@ -771,6 +788,7 @@ const Worker = struct {
         // a stored state's errors have the key it was found with, which may still go down
         const stored: u64 = if (out) 0 else normFp(fp);
         for (w.sh.p.invariants, w.sh.p.invariant_names, 0..) |inv, name, ii| {
+            if (w.sh.collect_all and w.sh.seen_viol.contains(name)) continue;
             const ok = if (ii < w.sh.inv_bc.len and w.sh.inv_bc[ii] != null)
                 guard_vm.evalBool(w.sh.inv_bc[ii].?, vals) orelse (ic.evalBool(inv, null) catch |e| {
                     return w.invFailed(&ic, stored, e);
@@ -780,21 +798,54 @@ const Worker = struct {
                     return w.invFailed(&ic, stored, e);
                 };
             if (!ok) {
+                if (w.sh.collect_all) {
+                    if (try w.recordCollected(vals, name, fp, out)) return true;
+                    continue;
+                }
                 w.fail(.invariant, vals, name, fp, out, w.emitKey(), stored);
                 return true;
             }
         }
         if (w.sh.live) |lv| for (lv.invs) |pi| {
             const pr = lv.props[pi];
+            if (w.sh.collect_all and w.sh.seen_viol.contains(pr.name)) continue;
             const pd = lv.preds[pr.p];
             const ok = ic.evalBool(pd.node, pd.env) catch |e| {
                 return w.invFailed(&ic, stored, e);
             };
             if (!ok) {
+                if (w.sh.collect_all) {
+                    if (try w.recordCollected(vals, pr.name, fp, out)) return true;
+                    continue;
+                }
                 w.fail(.invariant, vals, pr.name, fp, out, w.emitKey(), stored);
                 return true;
             }
         };
+        return false;
+    }
+
+    fn recordCollected(w: *Worker, vals: []const Value, name: []const u8, fp: u64, out: bool) !bool {
+        const pa = std.heap.page_allocator;
+        try w.sh.seen_viol.put(pa, name, {});
+        const copy: ?[]Value = blk: {
+            const c = pa.alloc(Value, vals.len) catch break :blk null;
+            for (vals, c) |v, *o| o.* = V.copyTo(pa, v) catch break :blk null;
+            break :blk c;
+        };
+        try w.sh.collected.append(pa, .{
+            .key = w.emitKey(),
+            .outcome = .invariant,
+            .name = name,
+            .bad_fp = fp,
+            .bad_parent = w.cur_fp,
+            .outside = out,
+            .state = copy,
+        });
+        if (w.sh.collected.items.len >= w.sh.max_violations or w.sh.collected.items.len >= w.sh.total_invs) {
+            w.fail(.invariant, vals, name, fp, out, w.emitKey(), if (out) 0 else normFp(fp));
+            return true;
+        }
         return false;
     }
 
@@ -1190,10 +1241,10 @@ const Worker = struct {
 };
 
 pub fn run(p: *const E.Program, opts: Options) !Result {
-    if (p.por != null and opts.live == null and !opts.coverage) {
+    if (!opts.collect_all and p.por != null and opts.live == null and !opts.coverage) {
         return runPor(p, opts);
     }
-    if (!opts.no_vm and opts.live == null and !opts.coverage and p.por == null and p.view == null and p.sym.isEmpty() and p.dead_rules.len == 0) {
+    if (!opts.collect_all and !opts.no_vm and opts.live == null and !opts.coverage and p.por == null and p.view == null and p.sym.isEmpty() and p.dead_rules.len == 0) {
         if (vm.compile(std.heap.page_allocator, p)) |prog| {
             defer prog.deinit();
             if (prog.run(opts)) |vres| {
@@ -1204,10 +1255,12 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
             }
         }
     }
-    return runOnce(p, opts, false) catch |e| switch (e) {
+    var run_opts = opts;
+    if (opts.collect_all) run_opts.threads = 1;
+    return runOnce(p, run_opts, false) catch |e| switch (e) {
         // a fairness action assigns only some variables (WF_x(A)): rare, and
         // matching its steps needs each successor's variable hashes
-        error.NeedVarHashes => runOnce(p, opts, true),
+        error.NeedVarHashes => runOnce(p, run_opts, true),
         else => e,
     };
 }
@@ -1701,6 +1754,11 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     sh.merges = reduced(p);
     sh.cov_root = E.coverageRoot(p);
     sh.workers = workers;
+    sh.collect_all = opts.collect_all;
+    sh.max_violations = opts.max_violations;
+    sh.total_invs = p.invariants.len + (if (opts.live) |lv| lv.invs.len else 0);
+    defer sh.seen_viol.deinit(pa);
+    defer sh.collected.deinit(pa);
     const npw: usize = if (opts.live) |lv| (lv.preds.len + 63) / 64 else 0;
     for (workers) |*w| w.* = .{
         .sh = &sh,
@@ -1986,6 +2044,44 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             }
         }
         res.cov = rows.items;
+    }
+    if (opts.collect_all and sh.collected.items.len > 0) {
+        const first = sh.collected.items[0];
+        res.outcome = .invariant;
+        res.bad_invariant = first.name;
+        res.bad_fp = first.bad_fp;
+        res.bad_parent = first.bad_parent;
+        res.bad_out = first.outside;
+        res.bad_state = first.state;
+        res.trace = null;
+        res.trace_labels = null;
+        if (sh.collected.items.len > 1) {
+            const extras = try pa.alloc(Violation, sh.collected.items.len - 1);
+            for (sh.collected.items[1..], 0..) |cf, idx| {
+                var tr: ?[]const []const Value = null;
+                var lb: ?[]const u32 = null;
+                var labs: []u32 = &.{};
+                if (cf.outside) {
+                    if (cf.bad_parent == 0) {
+                        if (cf.state) |st| if (pa.alloc([]const Value, 1)) |one| {
+                            one[0] = st;
+                            tr = one;
+                        } else |_| {};
+                    } else if (visited.path(pa, cf.bad_parent)) |fps| {
+                        const all = try pa.alloc(u64, fps.len + 1);
+                        @memcpy(all[0..fps.len], fps);
+                        all[fps.len] = normFp(cf.bad_fp);
+                        tr = replayLOut(p, all, pa, &labs) catch null;
+                        if (tr != null) lb = labs;
+                    } else |_| {}
+                } else if (visited.path(pa, cf.bad_fp)) |fps| {
+                    tr = replayL(p, fps, pa, &labs) catch null;
+                    if (tr != null) lb = labs;
+                } else |_| {}
+                extras[idx] = .{ .name = cf.name, .trace = tr, .labels = lb };
+            }
+            res.extra_violations = extras;
+        }
     }
     if (res.outcome == .invariant or res.outcome == .deadlock) {
         // Rebuild the counterexample: parent fingerprints back to an initial

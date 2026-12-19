@@ -33,82 +33,76 @@ const mbt = @import("mbt.zig");
 const viz = @import("viz.zig");
 const testgen = @import("testgen.zig");
 const diff = @import("diff.zig");
+const toml = @import("toml.zig");
+const agent_json = @import("agent_json.zig");
+const propose = @import("propose.zig");
+const summary_md = @import("summary_md.zig");
+const codegen = @import("codegen.zig");
 
 const Rep = format.Rep;
 const Prep = prep.Prep;
 
 const usage =
     \\Usage:
-    \\  tlz [check] [options] SPEC[.tla|.tlz]
-    \\  tlz sim [-guided] [options] SPEC
-    \\  tlz mbt --cmd CMD|--http URL [options] SPEC  active MBT against a real service
-    \\  tlz testgen [options] SPEC               export minimal action-coverage traces (JSONL/ITF)
-    \\  tlz diff [--check-refinement] [options] OLD NEW  compare two spec versions & refinement
-    \\  tlz guide [--tla | --mbt | --patterns] [-json]  embedded syntax, patterns & agent guide
-    \\  tlz lock [-json] LAWS.tlz                write .tlz.lock (human-only)
-    \\  tlz audit [--mutate] [options] SPEC      dead-action, witness & single-bin mutation audit
-    \\  tlz explain [-profile NAME] [-json] SPEC deterministic summary + Mermaid + witnesses
-    \\  tlz viz [-out FILE.html|-] [--mutate] [--repro FILE.jsonl] SPEC  single-file interactive HTML report
-    \\  tlz studio [-port 7420] [-profile NAME] SPEC  live click-to-step interactive web studio
-    \\  tlz fmt [-w] SPEC.tlz                    canonical 2-space .tlz formatter
-    \\  tlz eval [-config FILE|-] [-const K=V]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
-    \\  tlz conform -trace FILE|- [options] SPEC
-    \\  tlz inspect [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
-    \\  tlz lint [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
-    \\  tlz cache [path | size | list | clean] [-json]
-    \\  tlz daemon start|stop|status [-idle SECS] [-json]  warm local daemon (auto-used by CLI)
-    \\  tlz mcp                                  MCP server over stdio (persistent warm cache)
-    \\  tlz version                              print the version
+    \\  tlz <command> [options] [SPEC[.tlz|.tla]]
     \\
-    \\Core options:
-    \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
-    \\  -profile NAME            select named `check NAME:` profile in a .tlz spec
-    \\  -const NAME=VALUE        override CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
-    \\  -inductive TYPE_INV      inductive mode: check Init => Inv and 1-step TYPE_INV /\ Inv /\ Next => Inv' (CTI)
-    \\  -inv NAME                override INVARIANT from cfg (repeatable)
-    \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
-    \\  -workers N | auto        worker threads (default: all cores; interp stays 1-thread until >=256 frontier)
-    \\  -deadlock                do not check for deadlock
-    \\  -seed N                  PRNG seed for RandomElement
-    \\  --require-lock           require valid .tlz.lock (exit 14 if missing or tampered)
-    \\  --strict-pack            fail compilation if any state variable falls back to heap / rt.Val
-    \\  --verdict                strict CI gate: lock + strict-pack + witnesses + dead-actions + cross-check
-    \\  --no-witness             skip witness reachability check during `tlz check`
-    \\  --emit-tla -out DIR      export standard TLC-compatible .tla + .cfg from a .tlz spec
+    \\Core Commands (7):
+    \\  check [SPEC]   verify spec (default; auto-discovers tlz.toml / *.tlz)
+    \\                   --static            pure static lint only (no BFS)
+    \\                   --lock-status       read-only .tlz.lock verification
+    \\                   --propose-law LAW   read-only candidate law diff vs LAWS.tlz
+    \\                   --mutate            mutation audit + escaped traces
+    \\                   --sim               coverage-guided / random simulation
+    \\                   --verdict           strict CI gate (lock + strict-pack + witnesses + cross-check)
+    \\                   --collect-all       1 shortest counterexample per violated law (max 16)
+    \\                   --summary-md [F|-]  single-pass PR Markdown summary with scope warnings
+    \\                   --watch             re-run check on file save
+    \\                   --json=agent        Schema-3 batched AX verdict JSON
+    \\  test SPEC      Gate 2 real-app verification:
+    \\                   --cmd CMD | --http URL   active MBT + shrinking + :err_code checks
+    \\                   --probe-disabled N       probe disabled actions (default auto)
+    \\                   --no-probe-disabled      disable probing of disabled actions
+    \\                   --strict-error-order     enforce top-to-bottom require error codes
+    \\                   --export-repro LANG      export native test (vitest|pytest|go)
+    \\                   --init-harness ts|py     scaffold thin Adapter harness
+    \\                   --trace FILE|-           streaming passive conformance
+    \\                   --gen DIR                export minimal coverage traces
+    \\  build SPEC     generate typed artifacts:
+    \\                   --lang ts|py [-out FILE] overwriteable *.tlz.gen.ts|py Adapter & laws
+    \\                   --lang tla  [-out DIR]   TLC-compatible .tla + .cfg
+    \\  lock LAWS.tlz  write .tlz.lock (human-only; no read-only sub-flags)
+    \\  studio SPEC    live click-to-step web debugger (--html FILE for static HTML report)
+    \\  diff OLD NEW   structural, coverage & --check-refinement diff
+    \\  fmt SPEC.tlz   canonical 2-space formatter (-w write, --check verify)
     \\
-    \\Bounds & output:
-    \\  -maxstates N             stop after N distinct states (exit 98)
-    \\  -maxdepth N              stop at BFS depth N (exit 98)
-    \\  -timeout SECS            stop after SECS seconds (exit 98)
-    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE (e.g. 4G, 512M, 50%; env: TLZ_MAXMEM) (exit 98)
-    \\  -progress                report progress once a second
-    \\  -json[=stream]           schema-2 JSON result (with =stream, emit NDJSON progress lines first)
-    \\  -trace-diff              print only changed variables/fields in counterexample traces
-    \\  -dumpTrace itf|dot|mermaid FILE  export counterexample trace as ITF JSON, DOT, or Mermaid
-    \\  -coverage                report distinct/generated counts per action (interpreter)
+    \\Utilities:
+    \\  eval SPEC EXPR evaluate expr (--why-not, --find-path, --inspect-state, -state S)
+    \\  guide          embedded syntax, patterns & agent guide (--tla|--mbt|--patterns)
+    \\  mcp            warm in-process stdio MCP server
+    \\  cache          manage compiled checker cache (path|size|list|clean)
+    \\  daemon         warm local CLI daemon (start|stop|status)
+    \\  version        print tlz version
     \\
-    \\Engine & reduction:
-    \\  -reduce[=LIST]           sound safety reductions: all (default), or subset of sym,dead,por
-    \\  -interp                  interpreter only (do not compile)
-    \\  -compiled                compiled only (build or use cache)
-    \\  -deterministic           match 1-worker violation tie-breaking across -workers N
-    \\  -budget SECS             interpreter time before compiling (default: 2)
-    \\  --no-daemon              bypass a running local daemon (env: TLZ_NO_DAEMON=1)
-    \\  -v                       show execution path and active reductions
+    \\Common options (kebab-case + legacy TLC flags accepted):
+    \\  --timeout SECS           stop after SECS seconds (default: 60; 0 disables; exit 98)
+    \\  --max-mem SIZE|PCT       stop if RSS exceeds cap (default: 70%; 0 disables; exit 98)
+    \\  --max-states N           stop after N distinct states (exit 98)
+    \\  --max-depth N            stop at BFS depth N (exit 98)
+    \\  --workers N|auto         worker threads (default: auto)
+    \\  --no-deadlock            disable deadlock checking (legacy: -deadlock)
+    \\  --no-config              ignore tlz.toml discovery
+    \\  --profile NAME           select named `check NAME:` profile in .tlz
+    \\  --compiled | --interp    force compiled Zig or interpreter/VM engine
+    \\  --trace-diff             show changed variables only in traces
+    \\  --dump-trace FMT FILE    export counterexample trace (itf|dot|mermaid)
+    \\  --json[=stream|=agent]   structured JSON output (schema 2, or schema 3 for =agent)
+    \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads stdin)
+    \\  -const K=V               override CONSTANT or K<-Def (repeatable; alias: -D)
+    \\  -I DIR                   add module search path (repeatable; also TLA_LIBRARY)
     \\
     \\Exit codes:
-    \\  0    no error found
-    \\  10   an ASSUME is false
-    \\  11   deadlock
-    \\  12   invariant violated
-    \\  13   temporal / action property violated
-    \\  14   law-tampered (.tlz.lock missing with --require-lock or modified)
-    \\  15   audit-failed (dead action, unreachable witness, or surviving mutant)
-    \\  98   stopped at -maxstates, -maxdepth, -timeout or -maxmem (no error found so far)
-    \\  99   stopped at -budget with -interp
-    \\  150  parse / semantic error
-    \\  151  config / option error
-    \\  255  evaluation error
+    \\  0 ok   10 assumption   11 deadlock   12 invariant   13 liveness/refinement
+    \\  14 law-tampered   15 audit-failed   20-23 conform/mbt   98 incomplete   150/151 setup-error
     \\
 ;
 
@@ -304,7 +298,33 @@ const Opts = struct {
     emit_dir: ?[]const u8 = null,
     budget: ?f64 = null,
     json: bool = false,
+    json_agent: bool = false,
+    no_config: bool = false,
     no_deadlock: bool = false,
+    collect_all: bool = false,
+    static_mode: bool = false,
+    watch_mode: bool = false,
+    propose_law: ?[]const u8 = null,
+    summary_md_out: ?[]const u8 = null,
+    timeout_set: bool = false,
+    max_mem_set: bool = false,
+    workers_set: bool = false,
+    max_states_set: bool = false,
+    test_cmd: bool = false,
+    init_harness_lang: ?codegen.Lang = null,
+    test_gen_dir: ?[]const u8 = null,
+    build_mode: bool = false,
+    build_lang: ?[]const u8 = null,
+    fmt_check: bool = false,
+    eval_find_path: bool = false,
+    eval_inspect_state: bool = false,
+    mbt_probe_disabled: u32 = 0,
+    mbt_no_probe_disabled: bool = false,
+    mbt_strict_error_order: bool = false,
+    mbt_export_repro: ?mbt.ExportReproLang = null,
+    lock_status_hint: bool = false,
+    lock_propose_hint: bool = false,
+    studio_html_out: ?[]const u8 = null,
     mode: Mode = .auto,
     fast: bool = true,
     auto_symmetry: bool = false,
@@ -986,7 +1006,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement", "inductive", "inv", "no-daemon" };
+const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "no-deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "max-states", "maxdepth", "max-depth", "timeout", "maxmem", "max-mem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "sim", "guided", "num", "depth", "seed", "I", "dumpTrace", "dump-trace", "why-not", "find-path", "inspect-state", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "check", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "probe-disabled", "no-probe-disabled", "strict-error-order", "export-repro", "init-harness", "gen", "lang", "html", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement", "inductive", "inv", "no-daemon", "no-config", "collect-all", "static", "lock-status", "propose-law", "summary-md", "watch", "status", "propose" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -1020,12 +1040,40 @@ pub fn main(init: std.process.Init) !u8 {
     return realMain(init) catch |e| {
         const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
         const json = for (args) |x| {
-            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream") or std.mem.eql(u8, x, "--json=stream")) break true;
+            if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream") or std.mem.eql(u8, x, "--json=stream") or std.mem.eql(u8, x, "-json=agent") or std.mem.eql(u8, x, "--json=agent")) break true;
         } else false;
         if (!json) return e;
         const rep = Rep{ .a = init.arena.allocator(), .io = init.io, .json = true };
         return rep.failAt("internal", 255, .{ .hint = "this is a bug in tlz; please report it with the spec" }, "internal error: {s}", .{@errorName(e)});
     };
+}
+
+fn warnDeprecatedAlias(io: std.Io, old_cmd: []const u8, replacement: []const u8) void {
+    var eb: [256]u8 = undefined;
+    var ew = std.Io.File.stderr().writer(io, &eb);
+    ew.interface.print("tlz: deprecated alias '{s}' — use '{s}' instead.\n", .{ old_cmd, replacement }) catch return;
+    ew.interface.flush() catch {};
+}
+
+fn argvHasNewFlag(argv: []const []const u8) bool {
+    for (argv) |x| {
+        if (std.mem.eql(u8, x, "test") or std.mem.eql(u8, x, "build")) return true;
+        if (std.mem.eql(u8, x, "-json=agent") or std.mem.eql(u8, x, "--json=agent") or
+            std.mem.eql(u8, x, "--static") or std.mem.eql(u8, x, "--lock-status") or
+            std.mem.eql(u8, x, "--propose-law") or std.mem.eql(u8, x, "--mutate") or
+            std.mem.eql(u8, x, "--sim") or std.mem.eql(u8, x, "--summary-md") or
+            std.mem.eql(u8, x, "--watch") or std.mem.eql(u8, x, "--collect-all") or
+            std.mem.eql(u8, x, "--no-config") or std.mem.eql(u8, x, "--find-path") or
+            std.mem.eql(u8, x, "--inspect-state") or std.mem.eql(u8, x, "--no-deadlock") or
+            std.mem.eql(u8, x, "--max-states") or std.mem.eql(u8, x, "--max-depth") or
+            std.mem.eql(u8, x, "--max-mem") or std.mem.eql(u8, x, "--dump-trace") or
+            std.mem.eql(u8, x, "-max-states") or std.mem.eql(u8, x, "-max-depth") or
+            std.mem.eql(u8, x, "-max-mem") or std.mem.eql(u8, x, "-dump-trace"))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn realMain(init: std.process.Init) !u8 {
@@ -1043,29 +1091,44 @@ fn realMain(init: std.process.Init) !u8 {
         while (it.next()) |dir| if (dir.len > 0) try inc_paths.append(a, dir);
     }
     var i: usize = 1;
-    if (i < args.len and std.mem.eql(u8, args[i], "check")) i += 1 else if (i < args.len and std.mem.eql(u8, args[i], "sim")) {
+    if (i < args.len and std.mem.eql(u8, args[i], "check")) {
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "test")) {
+        o.test_cmd = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "build")) {
+        o.build_mode = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "sim")) {
+        warnDeprecatedAlias(io, "sim", "tlz check --sim");
         o.simulate = true;
         o.sim_cmd = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "conform")) {
+        warnDeprecatedAlias(io, "conform", "tlz test --trace");
         o.conform = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "eval")) {
         o.eval_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "inspect")) {
+        warnDeprecatedAlias(io, "inspect", "tlz eval --inspect-state");
         o.inspect = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "lint")) {
+        warnDeprecatedAlias(io, "lint", "tlz check --static");
         o.lint_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "audit")) {
+        warnDeprecatedAlias(io, "audit", "tlz check --mutate");
         o.audit_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "explain")) {
+        warnDeprecatedAlias(io, "explain", "tlz check --summary-md -");
         o.explain_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "viz")) {
+        warnDeprecatedAlias(io, "viz", "tlz studio --html FILE");
         o.viz_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "studio")) {
@@ -1075,15 +1138,18 @@ fn realMain(init: std.process.Init) !u8 {
         o.lock_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "lock-status")) {
+        warnDeprecatedAlias(io, "lock-status", "tlz check --lock-status");
         o.lock_status_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "fmt")) {
         o.fmt_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "mbt")) {
+        warnDeprecatedAlias(io, "mbt", "tlz test --cmd/--http");
         o.mbt_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "testgen")) {
+        warnDeprecatedAlias(io, "testgen", "tlz test --gen DIR");
         o.testgen_mode = true;
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "diff")) {
@@ -1103,7 +1169,7 @@ fn realMain(init: std.process.Init) !u8 {
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "daemon")) return daemon.runCmd(a, io, init.environ_map, args[2..]);
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "cache")) return cache.runCmd(a, io, init.environ_map, args[2..]);
-    if (args.len > 1) {
+    if (args.len > 1 and !argvHasNewFlag(args[1..])) {
         if (daemon.tryClientRun(a, io, init.environ_map, args[1..])) |dr| {
             if (dr.stdout.len > 0) {
                 var ob: [4096]u8 = undefined;
@@ -1162,6 +1228,89 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             };
             if (o.workers == 0) o.workers = 1;
+            o.workers_set = true;
+        } else if (eq(u8, name, "no-config")) {
+            o.no_config = true;
+        } else if (eq(u8, name, "collect-all")) {
+            o.collect_all = true;
+        } else if (eq(u8, name, "static")) {
+            o.static_mode = true;
+            o.lint_mode = true;
+        } else if (eq(u8, name, "lock-status")) {
+            o.lock_status_mode = true;
+        } else if (eq(u8, name, "watch")) {
+            o.watch_mode = true;
+        } else if (eq(u8, name, "propose-law")) {
+            if (o.lock_mode) {
+                o.lock_propose_hint = true;
+            } else {
+                i += 1;
+                if (i >= args.len) {
+                    bad = "--propose-law needs a law snippet (e.g. \"law non_neg: x >= 0\")";
+                    break;
+                }
+                o.propose_law = args[i];
+            }
+        } else if (o.lock_mode and eq(u8, name, "status")) {
+            o.lock_status_hint = true;
+        } else if (o.lock_mode and eq(u8, name, "propose")) {
+            o.lock_propose_hint = true;
+        } else if (eq(u8, name, "summary-md")) {
+            if (i + 1 < args.len and (eq(u8, args[i + 1], "-") or !std.mem.startsWith(u8, args[i + 1], "-"))) {
+                // Only consume next arg as FILE if it doesn't look like the sole spec argument at end
+                const next = args[i + 1];
+                if (eq(u8, next, "-") or std.mem.endsWith(u8, next, ".md") or i + 2 < args.len) {
+                    o.summary_md_out = next;
+                    i += 1;
+                } else {
+                    o.summary_md_out = "-";
+                }
+            } else {
+                o.summary_md_out = "-";
+            }
+        } else if (o.build_mode and eq(u8, name, "lang")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--lang needs ts, py, or tla";
+                break;
+            }
+            o.build_lang = args[i];
+            if (eq(u8, args[i], "tla")) o.emit_tla = true;
+        } else if (o.test_cmd and eq(u8, name, "init-harness")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--init-harness needs ts or py";
+                break;
+            }
+            if (eq(u8, args[i], "ts")) o.init_harness_lang = .ts else if (eq(u8, args[i], "py")) o.init_harness_lang = .py else {
+                bad = "--init-harness must be 'ts' or 'py'";
+                break;
+            }
+        } else if (o.test_cmd and eq(u8, name, "gen")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--gen needs an output directory";
+                break;
+            }
+            o.testgen_mode = true;
+            o.test_gen_dir = args[i];
+            o.emit_tla_out = args[i];
+        } else if (o.studio_mode and eq(u8, name, "html")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--html needs an output HTML file path (or '-')";
+                break;
+            }
+            o.studio_html_out = args[i];
+            o.emit_tla_out = args[i];
+            o.viz_mode = true;
+            o.studio_mode = false;
+        } else if (o.fmt_mode and eq(u8, name, "check")) {
+            o.fmt_check = true;
+        } else if (o.eval_mode and eq(u8, name, "find-path")) {
+            o.eval_find_path = true;
+        } else if (o.eval_mode and eq(u8, name, "inspect-state")) {
+            o.eval_inspect_state = true;
         } else if (eq(u8, name, "config")) {
             i += 1;
             if (i >= args.len) {
@@ -1274,7 +1423,7 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             try inc_paths.append(a, args[i]);
-        } else if (eq(u8, name, "dumpTrace")) {
+        } else if (eq(u8, name, "dumpTrace") or eq(u8, name, "dump-trace")) {
             if (i + 2 >= args.len) {
                 bad = "-dumpTrace needs a format (itf, dot, or mermaid) and an output file";
                 break;
@@ -1304,41 +1453,48 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             o.budget = bval;
-        } else if (eq(u8, name, "maxmem")) {
+        } else if (eq(u8, name, "maxmem") or eq(u8, name, "max-mem")) {
             i += 1;
             if (i >= args.len) {
-                bad = "-maxmem needs a size (e.g. 4G, 512M, 50%)";
+                bad = "--max-mem needs a size (e.g. 4G, 512M, 70%, or 0 to disable)";
                 break;
             }
             o.max_mem = args[i];
-        } else if ((o.conform or o.mbt_mode) and eq(u8, name, "require-all-actions")) {
+            o.max_mem_set = true;
+        } else if ((o.conform or o.mbt_mode or o.test_cmd) and eq(u8, name, "require-all-actions")) {
             o.require_all_actions = true;
-        } else if ((o.conform or o.mbt_mode) and eq(u8, name, "require-all-fields")) {
+        } else if ((o.conform or o.mbt_mode or o.test_cmd) and eq(u8, name, "require-all-fields")) {
             o.require_all_fields = true;
-        } else if ((o.conform or o.mbt_mode) and eq(u8, name, "require-witnesses")) {
+        } else if ((o.conform or o.mbt_mode or o.test_cmd) and eq(u8, name, "require-witnesses")) {
             o.require_witnesses = true;
-        } else if (eq(u8, name, "maxstates") or eq(u8, name, "maxdepth") or eq(u8, name, "timeout")) {
+        } else if (eq(u8, name, "maxstates") or eq(u8, name, "max-states") or eq(u8, name, "maxdepth") or eq(u8, name, "max-depth") or eq(u8, name, "timeout")) {
             i += 1;
             if (i >= args.len) {
-                bad = try std.fmt.allocPrint(a, "-{s} needs a value", .{name});
+                bad = try std.fmt.allocPrint(a, "--{s} needs a value", .{name});
                 break;
             }
             if (eq(u8, name, "timeout")) {
                 const tval = std.fmt.parseFloat(f64, args[i]) catch {
-                    bad = "-timeout needs a number of seconds";
+                    bad = "--timeout needs a number of seconds";
                     break;
                 };
                 if (!std.math.isFinite(tval) or tval < 0 or tval >= 1e9) {
-                    bad = "-timeout must be a non-negative finite number of seconds";
+                    bad = "--timeout must be a non-negative finite number of seconds";
                     break;
                 }
                 o.timeout = tval;
+                o.timeout_set = true;
             } else {
                 const n = std.fmt.parseInt(u64, args[i], 10) catch {
-                    bad = try std.fmt.allocPrint(a, "-{s} needs a number", .{name});
+                    bad = try std.fmt.allocPrint(a, "--{s} needs a number", .{name});
                     break;
                 };
-                if (eq(u8, name, "maxstates")) o.max_states = n else o.max_depth = n;
+                if (eq(u8, name, "maxstates") or eq(u8, name, "max-states")) {
+                    o.max_states = n;
+                    o.max_states_set = true;
+                } else {
+                    o.max_depth = n;
+                }
             }
         } else if (o.eval_mode and eq(u8, name, "why-not")) {
             o.why_not = true;
@@ -1359,7 +1515,7 @@ fn realMain(init: std.process.Init) !u8 {
                 bad = "-num needs a non-negative number";
                 break;
             };
-        } else if (eq(u8, name, "simulate")) {
+        } else if (eq(u8, name, "simulate") or eq(u8, name, "sim")) {
             o.simulate = true;
             if (i + 1 < args.len and (std.mem.startsWith(u8, args[i + 1], "num=") or std.mem.startsWith(u8, args[i + 1], "file="))) {
                 i += 1;
@@ -1427,21 +1583,23 @@ fn realMain(init: std.process.Init) !u8 {
                 bad = "-format must be 'jsonl' or 'itf'";
                 break;
             }
-        } else if (o.mbt_mode and eq(u8, name, "cmd")) {
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "cmd")) {
             i += 1;
             if (i >= args.len) {
                 bad = "--cmd needs a shell command";
                 break;
             }
             o.mbt_cmd = args[i];
-        } else if (o.mbt_mode and eq(u8, name, "http")) {
+            o.mbt_mode = true;
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "http")) {
             i += 1;
             if (i >= args.len) {
                 bad = "--http needs a URL";
                 break;
             }
             o.mbt_http = args[i];
-        } else if (o.mbt_mode and eq(u8, name, "runs")) {
+            o.mbt_mode = true;
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "runs")) {
             i += 1;
             if (i >= args.len) {
                 bad = "--runs needs a number";
@@ -1451,24 +1609,54 @@ fn realMain(init: std.process.Init) !u8 {
                 bad = "--runs needs a non-negative number";
                 break;
             };
-        } else if (o.mbt_mode and eq(u8, name, "shrink")) {
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "shrink")) {
             o.mbt_shrink = true;
-        } else if (o.mbt_mode and eq(u8, name, "replay")) {
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "replay")) {
             i += 1;
             if (i >= args.len) {
                 bad = "--replay needs a .jsonl file path";
                 break;
             }
             o.mbt_replay = args[i];
-        } else if (o.mbt_mode and eq(u8, name, "repro-dir")) {
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "repro-dir")) {
             i += 1;
             if (i >= args.len) {
                 bad = "--repro-dir needs a directory path";
                 break;
             }
             o.mbt_repro_dir = args[i];
-        } else if (o.mbt_mode and eq(u8, name, "no-repro")) {
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "no-repro")) {
             o.mbt_no_repro = true;
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "probe-disabled")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--probe-disabled needs a count N";
+                break;
+            }
+            o.mbt_probe_disabled = std.fmt.parseInt(u32, args[i], 10) catch {
+                bad = "--probe-disabled needs a non-negative integer";
+                break;
+            };
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "no-probe-disabled")) {
+            o.mbt_no_probe_disabled = true;
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "strict-error-order")) {
+            o.mbt_strict_error_order = true;
+        } else if ((o.mbt_mode or o.test_cmd) and eq(u8, name, "export-repro")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "--export-repro needs vitest, pytest, or go";
+                break;
+            }
+            if (eq(u8, args[i], "vitest")) {
+                o.mbt_export_repro = .vitest;
+            } else if (eq(u8, args[i], "pytest")) {
+                o.mbt_export_repro = .pytest;
+            } else if (eq(u8, args[i], "go")) {
+                o.mbt_export_repro = .go;
+            } else {
+                bad = "--export-repro must be 'vitest', 'pytest', or 'go'";
+                break;
+            }
         } else if (eq(u8, name, "depth")) {
             i += 1;
             if (i >= args.len) {
@@ -1496,6 +1684,9 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "json=stream")) {
             o.json = true;
             o.progress = true;
+        } else if (eq(u8, name, "json=agent")) {
+            o.json = true;
+            o.json_agent = true;
         } else if (eq(u8, name, "version")) {
             var vb: [64]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &vb);
@@ -1509,13 +1700,16 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             o.emit_dir = args[i];
-        } else if (o.conform and (eq(u8, name, "trace") or eq(u8, name, "hidden") or eq(u8, name, "limit"))) {
+        } else if ((o.conform or o.test_cmd) and (eq(u8, name, "trace") or eq(u8, name, "hidden") or eq(u8, name, "limit"))) {
             i += 1;
             if (i >= args.len) {
                 bad = try std.fmt.allocPrint(a, "-{s} needs a value", .{name});
                 break;
             }
-            if (eq(u8, name, "trace")) o.trace = args[i] else if (eq(u8, name, "hidden")) {
+            if (eq(u8, name, "trace")) {
+                o.trace = args[i];
+                o.conform = true;
+            } else if (eq(u8, name, "hidden")) {
                 o.hidden = std.fmt.parseInt(u32, args[i], 10) catch {
                     bad = "-hidden needs a number";
                     break;
@@ -1524,15 +1718,15 @@ fn realMain(init: std.process.Init) !u8 {
                 bad = "-limit needs a number";
                 break;
             };
-        } else if (o.conform and eq(u8, name, "stutter")) {
+        } else if ((o.conform or o.test_cmd) and eq(u8, name, "stutter")) {
             o.stutter = true;
-        } else if (o.conform and eq(u8, name, "behavior")) {
+        } else if ((o.conform or o.test_cmd) and eq(u8, name, "behavior")) {
             o.behavior = true;
-        } else if (o.conform and eq(u8, name, "noconstraints")) {
+        } else if ((o.conform or o.test_cmd) and eq(u8, name, "noconstraints")) {
             o.noconstraints = true;
         } else if (eq(u8, name, "json")) {
             o.json = true;
-        } else if (eq(u8, name, "deadlock")) {
+        } else if (eq(u8, name, "deadlock") or eq(u8, name, "no-deadlock")) {
             o.no_deadlock = true;
         } else if (eq(u8, name, "coverage")) {
             o.coverage = true;
@@ -1584,23 +1778,62 @@ fn realMain(init: std.process.Init) !u8 {
     o.const_overrides = const_overrides.items;
     o.inv_overrides = inv_overrides.items;
     const rep = Rep{ .a = a, .io = io, .json = o.json };
-    if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
-    if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));
+    if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz --help`" }, "{s}", .{msg});
+
+    // Load anti-tamper tlz.toml unless --no-config was passed (no config needed for lock).
+    var tcfg: toml.Config = .{};
+    if (!o.no_config and !o.lock_mode) {
+        var tdiag = toml.Diag{};
+        tcfg = toml.load(a, io, ".", &tdiag) catch |e| switch (e) {
+            error.SetupError => return rep.failAt("config", 150, .{
+                .file = tdiag.file,
+                .line = tdiag.line,
+                .col = tdiag.col,
+                .hint = tdiag.hint,
+            }, "{s}", .{tdiag.msg}),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+    // Apply safe defaults (timeout = 60s, max_mem = 70%; explicit 0 disables).
+    if (!o.timeout_set) o.timeout = tcfg.check.timeout;
+    if (o.timeout) |t| {
+        if (t > 0) o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));
+    }
     if (init.environ_map.get("TLZ_NO_VM")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) {
         o.no_vm = true;
     };
-    if (o.max_mem == null) {
-        if (init.environ_map.get("TLZ_MAXMEM")) |em| if (em.len > 0) {
-            o.max_mem = em;
-        };
+    if (!o.max_mem_set) {
+        if (init.environ_map.get("TLZ_MAXMEM")) |em| {
+            if (em.len > 0) o.max_mem = em;
+        }
+        if (o.max_mem == null) o.max_mem = tcfg.check.max_mem;
+    }
+    if (!o.workers_set) {
+        switch (tcfg.check.workers) {
+            .auto => {},
+            .count => |cnt| o.workers = cnt,
+        }
+    }
+    if (!o.max_states_set and tcfg.check.max_states != null) {
+        o.max_states = tcfg.check.max_states;
     }
     if (o.max_mem) |ms| {
-        o.max_mem_bytes = rt.parseMemLimit(io, ms) catch |e| switch (e) {
-            error.UnknownTotalMem => return rep.failAt("config", 151, .{ .hint = "specify an absolute byte size like -maxmem 4G or -maxmem 512M" }, "cannot resolve percentage -maxmem '{s}' on this platform", .{ms}),
-            error.InvalidMemLimit => return rep.failAt("config", 151, .{ .hint = "use e.g. -maxmem 4G, -maxmem 512MiB, -maxmem 2048M, or -maxmem 50%" }, "invalid -maxmem value '{s}'", .{ms}),
-        };
+        if (std.mem.eql(u8, ms, "0")) {
+            o.max_mem_bytes = null;
+        } else {
+            o.max_mem_bytes = rt.parseMemLimit(io, ms) catch |e| switch (e) {
+                error.UnknownTotalMem => return rep.failAt("config", 151, .{ .hint = "specify an absolute byte size like --max-mem 4G or --max-mem 512M" }, "cannot resolve percentage --max-mem '{s}' on this platform", .{ms}),
+                error.InvalidMemLimit => return rep.failAt("config", 151, .{ .hint = "use e.g. --max-mem 4G, --max-mem 512MiB, --max-mem 2048M, --max-mem 70%, or 0 to disable" }, "invalid --max-mem value '{s}'", .{ms}),
+            };
+        }
     }
     if (o.lock_mode) {
+        if (o.lock_status_hint) {
+            return rep.failAt("config", 151, .{ .hint = "use `tlz check --lock-status SPEC.tlz` (`tlz lock` is human-only and only writes .tlz.lock)" }, "`tlz lock` does not accept --status", .{});
+        }
+        if (o.lock_propose_hint) {
+            return rep.failAt("config", 151, .{ .hint = "use `tlz check --propose-law \"law ...\" SPEC.tlz` (`tlz lock` is human-only and only writes .tlz.lock)" }, "`tlz lock` does not accept --propose/--propose-law", .{});
+        }
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz lock LAWS.tlz" }, "no .tlz file given", .{});
         const spath = o.spec.?;
         const src = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 24)) catch
@@ -1650,6 +1883,23 @@ fn realMain(init: std.process.Init) !u8 {
         const parsed = tlz_parse.parse(a, src, &pdiag) catch
             return rep.failAt("parse", 150, .{ .file = spath, .line = pdiag.line, .col = pdiag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, pdiag.line, pdiag.col, pdiag.msg, pdiag.near });
         const formatted = try tlz_parse.formatFile(a, &parsed);
+        if (o.fmt_check) {
+            const same = std.mem.eql(u8, src, formatted);
+            if (!same and !o.json) {
+                var eb: [512]u8 = undefined;
+                var ew = std.Io.File.stderr().writer(io, &eb);
+                try ew.interface.print("{s}: needs formatting (run `tlz fmt -w {s}`)\n", .{ spath, spath });
+                try ew.interface.flush();
+            } else if (o.json) {
+                var obuf: [512]u8 = undefined;
+                var ofw = std.Io.File.stdout().writer(io, &obuf);
+                try ofw.interface.print("{{\"status\":\"{s}\",\"formatted\":{},\"file\":", .{ if (same) "ok" else "needs-format", same });
+                try rt.jsonStr(&ofw.interface, spath);
+                try ofw.interface.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+                try ofw.interface.flush();
+            }
+            return if (same) 0 else 1;
+        }
         if (o.fmt_write) {
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = spath, .data = formatted });
         } else {
@@ -1788,10 +2038,49 @@ fn realMain(init: std.process.Init) !u8 {
             .max_mem_bytes = o.max_mem_bytes,
         });
     }
+    if (o.init_harness_lang) |hlang| {
+        return runInitHarness(a, io, &o, hlang, rep);
+    }
+    if (o.build_mode) {
+        if (o.build_lang) |lang| {
+            if (!std.mem.eql(u8, lang, "tla")) {
+                return runBuild(a, io, &o, lang, rep);
+            }
+        } else if (!o.emit_tla) {
+            return rep.failAt("config", 151, .{ .hint = "tlz build --lang ts|py|tla [-out FILE|DIR] SPEC.tlz" }, "tlz build requires --lang ts|py|tla", .{});
+        }
+    }
+    if (o.propose_law) |law_text| {
+        if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz check --propose-law \"law ...\" SPEC.tlz" }, "no spec file given", .{});
+        const report = try propose.verifyProposal(a, io, init.environ_map, o.spec.?, law_text, .{
+            .profile = o.profile,
+            .search_paths = o.search_paths,
+            .max_states = o.max_states orelse 500_000,
+            .timeout_s = if (o.timeout) |t| (if (t > 0) t else 0) else 30.0,
+            .max_mem_bytes = o.max_mem_bytes,
+            .check_mutants = true,
+            .max_mutants = o.max_mutants,
+            .mutant_max_states = o.mutant_max_states,
+            .mutant_timeout_s = o.mutant_timeout,
+            .workers = o.workers,
+            .interp_only = o.mode == .interp,
+            .no_deadlock = o.no_deadlock,
+        });
+        var obuf: [4096]u8 = undefined;
+        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        if (o.json) {
+            try propose.writeJson(&ofw.interface, report);
+        } else {
+            try propose.writeText(&ofw.interface, report);
+        }
+        try ofw.interface.flush();
+        if (report.error_msg != null) return 150;
+        return if (report.holds_on_model and report.witnesses_preserved) 0 else 15;
+    }
     if (o.mbt_mode) {
         if (o.spec == null or (o.mbt_cmd == null and o.mbt_http == null)) {
-            const msg = if (o.spec == null) "no spec file given" else "tlz mbt requires --cmd CMD or --http URL";
-            if (o.json) return rep.failAt("config", 151, .{ .hint = "tlz mbt --cmd \"./harness\" [--runs N] [--depth N] [--shrink] SPEC.tlz" }, "{s}", .{msg});
+            const msg = if (o.spec == null) "no spec file given" else "tlz test requires --cmd CMD or --http URL";
+            if (o.json) return rep.failAt("config", 151, .{ .hint = "tlz test --cmd \"./harness\" [--runs N] [--depth N] [--shrink] SPEC.tlz" }, "{s}", .{msg});
             var buf: [4096]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &buf);
             try fw.interface.print("Error: {s}\n\n{s}", .{ msg, mbt_usage });
@@ -1826,6 +2115,10 @@ fn realMain(init: std.process.Init) !u8 {
             .require_all_actions = o.require_all_actions,
             .require_all_fields = o.require_all_fields,
             .require_witnesses = o.require_witnesses,
+            .probe_disabled = o.mbt_probe_disabled,
+            .no_probe_disabled = o.mbt_no_probe_disabled,
+            .strict_error_order = o.mbt_strict_error_order,
+            .export_repro = o.mbt_export_repro,
             .verbose = o.verbose,
             .spec_path = o.spec.?,
         });
@@ -1861,17 +2154,30 @@ fn realMain(init: std.process.Init) !u8 {
         });
     }
     if (o.eval_mode) {
-        if (o.spec == null or o.eval_expr == null) {
-            if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz eval [-config FILE] [-state STATE] [-json] SPEC 'EXPR'" }, "tlz eval needs a spec and an expression", .{});
+        if (o.spec == null or (!o.eval_inspect_state and o.eval_expr == null)) {
+            if (o.json) return rep.failAt("config", 2, .{ .hint = "tlz eval [-config FILE] [-state STATE] [--why-not|--find-path|--inspect-state] [-json] SPEC 'EXPR'" }, "tlz eval needs a spec and an expression", .{});
             std.debug.print("{s}", .{eval_usage});
             return 2;
         }
+        if (o.eval_inspect_state and o.eval_expr == null) o.eval_expr = "TRUE";
         if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
         const pr = try a.create(Prep);
         const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
         if (pc != 0) return pc;
         defer pr.deinit();
-        return evalcmd.run(a, io, &pr.p, .{ .json = o.json, .expr_text = o.eval_expr.?, .has_state = o.eval_state != null, .why_not = o.why_not, .spath = pr.spath }, pr.line_base);
+        return evalcmd.run(a, io, &pr.p, .{
+            .json = o.json,
+            .expr_text = o.eval_expr.?,
+            .has_state = o.eval_state != null,
+            .why_not = o.why_not,
+            .find_path = o.eval_find_path,
+            .inspect_state = o.eval_inspect_state,
+            .max_states = o.max_states,
+            .max_depth = o.max_depth,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
+            .spath = pr.spath,
+        }, pr.line_base);
     }
     if (o.inspect) {
         if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz inspect [-config FILE] [-I DIR] [-json] SPEC" }, "no spec file given", .{});
@@ -1934,7 +2240,26 @@ fn realMain(init: std.process.Init) !u8 {
         return lint.run(a, io, .{ .spec = o.spec.?, .cfg_path = o.cfg_path, .cfg_content = o.cfg_content, .profile = o.profile, .const_overrides = o.const_overrides, .search_paths = o.search_paths, .json = o.json });
     }
     if (o.spec == null) {
-        if (o.json) return rep.failAt("config", 2, .{ .hint = if (o.sim_cmd) "tlz sim [options] SPEC.tla (see tlz sim -help)" else "tlz [options] SPEC.tla (see tlz -help)" }, "no spec file given", .{});
+        // Bare `tlz` / `tlz check`: auto-discover specs from tlz.toml or ./specs/ or cwd.
+        if (!o.sim_cmd and !o.test_cmd and !o.build_mode) {
+            const found = try discoverSpecs(a, io, &tcfg);
+            if (found.len == 1) {
+                o.spec = found[0];
+                try paths.append(a, found[0]);
+            } else if (found.len > 1) {
+                var worst: u8 = 0;
+                for (found) |sp| {
+                    var sub = o;
+                    sub.spec = sp;
+                    const rc = try runSingleCheck(init, &sub, rep);
+                    if (rc != 0 and worst == 0) worst = rc;
+                }
+                return worst;
+            }
+        }
+    }
+    if (o.spec == null) {
+        if (o.json) return rep.failAt("config", 2, .{ .hint = if (o.sim_cmd) "tlz check --sim [options] SPEC" else "tlz [check] [options] SPEC (see tlz --help)" }, "no spec file given", .{});
         std.debug.print("{s}", .{if (o.sim_cmd) sim_usage else usage});
         return 2;
     }
@@ -2016,6 +2341,33 @@ fn realMain(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if (o.watch_mode) {
+        return runWatch(init, &o, rep);
+    }
+    if (o.json_agent) {
+        return runAgentCheck(init, &o, rep);
+    }
+    if (o.audit_mutate and !o.audit_mode and !o.viz_mode and !o.studio_mode and !o.verdict) {
+        const pr = try a.create(Prep);
+        const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
+        if (pc != 0) return pc;
+        defer pr.deinit();
+        return audit.runAudit(a, io, init.environ_map, pr, if (pr.surface) |*sm| sm else null, .{
+            .mutate = true,
+            .max_mutants = o.max_mutants,
+            .mutant_max_states = o.mutant_max_states,
+            .mutant_timeout_s = o.mutant_timeout,
+            .max_states = o.max_states,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
+            .workers = o.workers,
+            .interp_only = o.mode == .interp,
+            .json = o.json,
+        });
+    }
+    if (o.summary_md_out != null or o.collect_all) {
+        return runCheckWithSummary(init, &o, rep);
+    }
     if (o.verdict) {
         return runVerdict(init, &o, rep);
     }
@@ -2362,4 +2714,660 @@ fn logReductionNotes(o: *const Opts, pr: *const Prep) void {
             @popCount(pp.ample_ok),
         });
     }
+}
+
+fn collectTlzInDir(a: std.mem.Allocator, io: std.Io, dir_path: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const cwd = std.Io.Dir.cwd();
+    var dir = cwd.openDir(io, dir_path, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |ent| {
+        if (ent.kind != .file) continue;
+        if (!std.mem.endsWith(u8, ent.name, ".tlz")) continue;
+        // Skip pure law contract files when auto-discovering runnable specs.
+        if (std.mem.eql(u8, ent.name, "LAWS.tlz") or std.mem.endsWith(u8, ent.name, ".laws.tlz")) continue;
+        const full = if (std.mem.eql(u8, dir_path, "."))
+            try a.dupe(u8, ent.name)
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ std.mem.trimEnd(u8, dir_path, "/"), ent.name });
+        try out.append(a, full);
+    }
+}
+
+fn discoverSpecs(a: std.mem.Allocator, io: std.Io, tcfg: *const toml.Config) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    const cwd = std.Io.Dir.cwd();
+    if (tcfg.spec.paths.len > 0) {
+        for (tcfg.spec.paths) |p| {
+            const st = cwd.statFile(io, p, .{}) catch continue;
+            if (st.kind == .directory) {
+                try collectTlzInDir(a, io, p, &out);
+            } else if (st.kind == .file) {
+                try out.append(a, p);
+            }
+        }
+        std.mem.sort([]const u8, out.items, {}, struct {
+            fn lt(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.lt);
+        return out.items;
+    }
+    try collectTlzInDir(a, io, "specs", &out);
+    if (out.items.len == 0) try collectTlzInDir(a, io, ".", &out);
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.lt);
+    return out.items;
+}
+
+fn runSingleCheck(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
+    if (o.json_agent) return runAgentCheck(init, o, rep);
+    if (o.summary_md_out != null or o.collect_all) return runCheckWithSummary(init, o, rep);
+    if (o.verdict) return runVerdict(init, o, rep);
+    if (o.mode == .interp) {
+        const a = init.arena.allocator();
+        const io = init.io;
+        const pr = try a.create(Prep);
+        const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
+        if (pc != 0) return pc;
+        defer pr.deinit();
+        if (!o.no_witness) {
+            if (try checkWitnessGate(a, io, o, pr)) |wrc| return wrc;
+        }
+        return runInterp(a, io, o, pr, .{ .budget = o.budget });
+    }
+    return hybrid(init, o);
+}
+
+fn runBuild(a: std.mem.Allocator, io: std.Io, o: *const Opts, lang_str: []const u8, rep: Rep) !u8 {
+    if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz build --lang ts|py|tla [-out FILE|DIR] SPEC.tlz" }, "no spec file given", .{});
+    const lang: codegen.Lang = if (std.mem.eql(u8, lang_str, "ts"))
+        .ts
+    else if (std.mem.eql(u8, lang_str, "py"))
+        .py
+    else
+        return rep.failAt("config", 151, .{ .hint = "supported languages: ts, py, tla" }, "unsupported --lang '{s}'", .{lang_str});
+
+    var po = o.toPrep();
+    po.skip_lock = !o.require_lock;
+    const pr = try a.create(Prep);
+    const pc = try prep.prepare(a, io, po, rep, pr);
+    if (pc != 0) return pc;
+    defer pr.deinit();
+
+    const cs = pr.tlz_checked orelse return rep.failAt("config", 151, .{}, "tlz build --lang ts|py requires a .tlz file", .{});
+    const sm = if (pr.surface) |*s| s else return rep.failAt("semantic", 150, .{}, "missing surface map for .tlz build", .{});
+    const content = try codegen.emitBuild(a, cs, sm, lang);
+
+    const ext = if (lang == .ts) "ts" else "py";
+    const stem = std.fs.path.stem(o.spec.?);
+    const out_path = o.emit_tla_out orelse try std.fmt.allocPrint(a, "{s}.tlz.gen.{s}", .{ stem, ext });
+    if (std.mem.eql(u8, out_path, "-")) {
+        var obuf: [16 * 1024]u8 = undefined;
+        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        try ofw.interface.writeAll(content);
+        try ofw.interface.flush();
+        return 0;
+    }
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(out_path)) |parent| {
+        if (parent.len > 0) cwd.createDirPath(io, parent) catch {};
+    }
+    cwd.writeFile(io, .{ .sub_path = out_path, .data = content }) catch |e|
+        return rep.fail("semantic", 150, "cannot write '{s}': {s}", .{ out_path, @errorName(e) });
+    var obuf: [1024]u8 = undefined;
+    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    if (o.json) {
+        try ofw.interface.writeAll("{\"status\":\"ok\",\"lang\":");
+        try rt.jsonStr(&ofw.interface, lang_str);
+        try ofw.interface.writeAll(",\"out\":");
+        try rt.jsonStr(&ofw.interface, out_path);
+        try ofw.interface.print(",\"bytes\":{d},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ content.len, rt.version, rt.schema });
+    } else {
+        try ofw.interface.print("Wrote {s} ({d} bytes)\n", .{ out_path, content.len });
+    }
+    try ofw.interface.flush();
+    return 0;
+}
+
+fn runInitHarness(a: std.mem.Allocator, io: std.Io, o: *const Opts, lang: codegen.Lang, rep: Rep) !u8 {
+    if (o.spec == null) return rep.failAt("config", 2, .{ .hint = "tlz test --init-harness ts|py [-out FILE] SPEC.tlz" }, "no spec file given", .{});
+    var po = o.toPrep();
+    po.skip_lock = !o.require_lock;
+    const pr = try a.create(Prep);
+    const pc = try prep.prepare(a, io, po, rep, pr);
+    if (pc != 0) return pc;
+    defer pr.deinit();
+
+    const cs = pr.tlz_checked orelse return rep.failAt("config", 151, .{}, "tlz test --init-harness requires a .tlz file", .{});
+    const stem = std.fs.path.stem(o.spec.?);
+    const ext = if (lang == .ts) "ts" else "py";
+    const gen_import = if (lang == .ts)
+        try std.fmt.allocPrint(a, "./{s}.tlz.gen", .{stem})
+    else
+        try std.fmt.allocPrint(a, "{s}_tlz_gen", .{stem});
+    const content = try codegen.emitInitHarness(a, cs, lang, gen_import);
+    const out_path = o.emit_tla_out orelse try std.fmt.allocPrint(a, "{s}.harness.{s}", .{ stem, ext });
+    if (std.mem.eql(u8, out_path, "-")) {
+        var obuf: [16 * 1024]u8 = undefined;
+        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        try ofw.interface.writeAll(content);
+        try ofw.interface.flush();
+        return 0;
+    }
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(out_path)) |parent| {
+        if (parent.len > 0) cwd.createDirPath(io, parent) catch {};
+    }
+    cwd.writeFile(io, .{ .sub_path = out_path, .data = content }) catch |e|
+        return rep.fail("semantic", 150, "cannot write '{s}': {s}", .{ out_path, @errorName(e) });
+    var obuf: [1024]u8 = undefined;
+    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    if (o.json) {
+        try ofw.interface.writeAll("{\"status\":\"ok\",\"lang\":");
+        try rt.jsonStr(&ofw.interface, ext);
+        try ofw.interface.writeAll(",\"out\":");
+        try rt.jsonStr(&ofw.interface, out_path);
+        try ofw.interface.print(",\"bytes\":{d},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ content.len, rt.version, rt.schema });
+    } else {
+        try ofw.interface.print("Wrote starter harness {s} ({d} bytes)\n", .{ out_path, content.len });
+    }
+    try ofw.interface.flush();
+    return 0;
+}
+
+fn specMtimeSig(io: std.Io, spec_path: []const u8) u96 {
+    const cwd = std.Io.Dir.cwd();
+    var sig: u96 = 0;
+    if (cwd.statFile(io, spec_path, .{})) |st| {
+        sig ^= @bitCast(st.mtime.nanoseconds);
+    } else |_| {}
+    if (std.fs.path.dirname(spec_path)) |dir| {
+        var buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&buf, "{s}/LAWS.tlz", .{dir})) |lp| {
+            if (cwd.statFile(io, lp, .{})) |st| {
+                const ns: u96 = @bitCast(st.mtime.nanoseconds);
+                sig ^= std.math.rotl(u96, ns, 17);
+            } else |_| {}
+        } else |_| {}
+    } else {
+        if (cwd.statFile(io, "LAWS.tlz", .{})) |st| {
+            const ns: u96 = @bitCast(st.mtime.nanoseconds);
+            sig ^= std.math.rotl(u96, ns, 17);
+        } else |_| {}
+    }
+    return sig;
+}
+
+fn runWatch(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
+    const io = init.io;
+    const spath = o.spec.?;
+    var last_sig: u96 = specMtimeSig(io, spath);
+    var first = true;
+    while (true) {
+        if (first) {
+            first = false;
+        } else {
+            io.sleep(std.Io.Duration.fromMilliseconds(250), .awake) catch break;
+            const cur_sig = specMtimeSig(io, spath);
+            if (cur_sig == last_sig) continue;
+            last_sig = cur_sig;
+            std.debug.print("\ntlz --watch: change detected, re-checking {s}...\n", .{spath});
+        }
+        var sub = o.*;
+        sub.watch_mode = false;
+        _ = runSingleCheck(init, &sub, rep) catch |e| {
+            std.debug.print("tlz --watch: error: {s}\n", .{@errorName(e)});
+        };
+    }
+    return 0;
+}
+
+fn isFaultName(sm: ?*const @import("tlz_lower.zig").SurfaceMap, name: []const u8) bool {
+    const s = sm orelse return false;
+    for (s.fault_names) |fnm| if (std.mem.eql(u8, fnm, name)) return true;
+    return false;
+}
+
+fn findInvNode(p: *const E.Program, name: []const u8) ?*const ast.Node {
+    for (p.invariants, p.invariant_names) |inv, inm| {
+        if (std.mem.eql(u8, inm, name)) return inv;
+    }
+    return null;
+}
+
+fn runCheckWithSummary(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const pr = try a.create(Prep);
+    const pc = try prep.prepare(a, io, o.toPrep(), rep, pr);
+    if (pc != 0) return pc;
+    defer pr.deinit();
+
+    const sm: ?*const @import("tlz_lower.zig").SurfaceMap = if (pr.surface) |*s| s else null;
+    const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
+    const res = try check.run(&pr.p, .{
+        .threads = o.workers,
+        .check_deadlock = pr.check_deadlock,
+        .io = io,
+        .live = live,
+        .coverage = o.summary_md_out != null or o.coverage,
+        .max_states = o.max_states,
+        .max_depth = o.max_depth,
+        .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
+        .no_vm = o.no_vm,
+        .collect_all = o.collect_all,
+    });
+    const secs = format.secsSince(io, t0);
+    const code = format.exitCode(res);
+
+    if (o.summary_md_out) |md_target| {
+        var lock_state: summary_md.LockState = .unlocked;
+        var lock_path: ?[]const u8 = null;
+        var lock_reason: ?[]const u8 = null;
+        var scope_consts: []const summary_md.ScopeConst = &.{};
+        var spec_name: []const u8 = std.fs.path.stem(pr.spath);
+        var follows: ?[]const u8 = null;
+        var profile_name: ?[]const u8 = o.profile;
+        if (pr.tlz_checked) |cs| {
+            spec_name = cs.name;
+            follows = cs.spec_file.follows;
+            if (profile_name == null and cs.checks.len > 0) profile_name = cs.checks[0].name;
+            scope_consts = try summary_md.collectProfileConsts(a, cs, o.profile);
+            const lst = try lock.verify(a, io, cs, false);
+            lock_path = lst.lock_path;
+            lock_reason = lst.reason;
+            lock_state = if (!lst.locked) .unlocked else if (lst.ok) .locked else .tampered;
+        }
+
+        // Collect law statuses from this single BFS pass
+        var laws: std.ArrayList(summary_md.LawRow) = .empty;
+        for (pr.p.invariant_names) |inm| {
+            if (std.mem.eql(u8, inm, "TypeOK")) continue;
+            var failed = (res.outcome == .invariant and std.mem.eql(u8, res.bad_invariant, inm));
+            if (!failed) for (res.extra_violations) |ev| {
+                if (std.mem.eql(u8, ev.name, inm)) {
+                    failed = true;
+                    break;
+                }
+            };
+            try laws.append(a, .{
+                .name = inm,
+                .kind = "safety",
+                .passed = !failed,
+                .note = if (failed) "counterexample found" else null,
+            });
+        }
+        if (live) |lv| {
+            for (lv.props) |prp| {
+                const failed = (res.outcome == .property and std.mem.eql(u8, res.bad_invariant, prp.name));
+                try laws.append(a, .{
+                    .name = prp.name,
+                    .kind = "temporal",
+                    .passed = !failed,
+                    .note = if (failed) "violated" else null,
+                });
+            }
+        }
+
+        var wit_rows: std.ArrayList(summary_md.WitnessRow) = .empty;
+        if (!o.no_witness and sm != null and sm.?.witness_names.len > 0) {
+            const wts = try audit.checkWitnesses(a, io, pr, sm, o.max_states, o.deadline_ns, o.max_mem_bytes);
+            for (wts) |wt| {
+                try wit_rows.append(a, .{
+                    .name = wt.name,
+                    .status = switch (wt.status) {
+                        .reachable => .reachable,
+                        .unreachable_ => .unreachable_,
+                        .inconclusive => .inconclusive,
+                    },
+                    .steps = wt.steps,
+                });
+            }
+        }
+
+        const da = try audit.deadActionsFromCoverage(a, pr, sm, res.cov);
+        var act_rows: std.ArrayList(summary_md.ActionRow) = .empty;
+        for (da.rows) |row| {
+            try act_rows.append(a, .{
+                .name = row.name,
+                .is_fault = isFaultName(sm, row.name),
+                .generated = row.generated,
+                .distinct = row.distinct,
+            });
+        }
+
+        const verdict_str: []const u8 = switch (res.outcome) {
+            .ok => "ok",
+            .invariant => "invariant",
+            .deadlock => "deadlock",
+            .property => "liveness",
+            .bound, .budget => "incomplete",
+            .eval_error => "error",
+        };
+        const inc_reason: ?[]const u8 = if (res.outcome == .bound) @tagName(res.bound) else if (res.outcome == .budget) "budget" else null;
+
+        const md = try summary_md.renderAlloc(a, .{
+            .spec_name = spec_name,
+            .follows = follows,
+            .profile_name = profile_name,
+            .scope_consts = scope_consts,
+            .lock_state = lock_state,
+            .lock_path = lock_path,
+            .lock_reason = lock_reason,
+            .verdict = verdict_str,
+            .incomplete_reason = inc_reason,
+            .deadlock_check = pr.check_deadlock,
+            .generated = res.generated,
+            .distinct = res.distinct,
+            .depth = res.depth,
+            .elapsed_s = secs,
+            .engine = if (o.no_vm) "interp" else "vm",
+            .laws = laws.items,
+            .witnesses = wit_rows.items,
+            .actions = act_rows.items,
+        });
+
+        if (std.mem.eql(u8, md_target, "-")) {
+            var obuf: [8192]u8 = undefined;
+            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            try ofw.interface.writeAll(md);
+            try ofw.interface.flush();
+            return code;
+        } else {
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = md_target, .data = md }) catch |e|
+                return rep.fail("semantic", 150, "cannot write --summary-md '{s}': {s}", .{ md_target, @errorName(e) });
+        }
+    }
+
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    const w = &fw.interface;
+    if (o.json) {
+        try format.jsonResult(a, w, &pr.p, res, o.coverage, .{ .path = if (o.no_vm) "interp" else "vm", .secs = secs, .spath = pr.spath });
+    } else {
+        switch (res.outcome) {
+            .ok => try w.print("Model checking completed. No error has been found.\n", .{}),
+            .invariant => {
+                try w.print("Error: Invariant {s} is violated.\n", .{res.bad_invariant});
+                if (res.trace) |tr| {
+                    if (o.trace_diff) try format.printTraceDiff(a, w, &pr.p, tr, res.trace_labels) else try format.printTraceText(a, w, &pr.p, tr, res.trace_labels);
+                }
+                for (res.extra_violations) |ev| {
+                    try w.print("\nError: Invariant {s} is also violated.\n", .{ev.name});
+                    if (ev.trace) |etr| {
+                        if (o.trace_diff) try format.printTraceDiff(a, w, &pr.p, etr, ev.labels) else try format.printTraceText(a, w, &pr.p, etr, ev.labels);
+                    }
+                }
+            },
+            .deadlock => {
+                try w.print("Error: Deadlock reached.\n", .{});
+                if (res.trace) |tr| {
+                    if (o.trace_diff) try format.printTraceDiff(a, w, &pr.p, tr, res.trace_labels) else try format.printTraceText(a, w, &pr.p, tr, res.trace_labels);
+                }
+            },
+            .property => try w.print("Error: Property {s} is violated.\n", .{res.bad_invariant}),
+            .bound, .budget => try w.print("Search stopped early ({s}).\n", .{@tagName(res.bound)}),
+            .eval_error => try w.print("Error: {s}\n", .{res.err_msg}),
+        }
+        try w.print("{d} states generated, {d} distinct states found, depth {d}, {d:.2} s.\n", .{ res.generated, res.distinct, res.depth, secs });
+    }
+    try w.flush();
+    return code;
+}
+
+fn runAgentCheck(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
+    const a = init.arena.allocator();
+    const io = init.io;
+    const t0 = std.Io.Timestamp.now(io, .awake);
+
+    var err_buf: std.Io.Writer.Allocating = .init(a);
+    const silent_rep = Rep{ .a = a, .io = io, .json = false, .quiet = true, .err_w = &err_buf.writer };
+    var po = o.toPrep();
+    po.skip_lock = true; // inspect lock status ourselves so verdict reports lock="tampered" cleanly
+    const pr = try a.create(Prep);
+    const pc = try prep.prepare(a, io, po, silent_rep, pr);
+    if (pc != 0) {
+        const msg = std.mem.trim(u8, err_buf.written(), " \t\r\n");
+        var out_buf: [4096]u8 = undefined;
+        var ofw = std.Io.File.stdout().writer(io, &out_buf);
+        try agent_json.writeVerdictJson(a, &ofw.interface, null, .{
+            .status = "setup-error",
+            .spec = o.spec,
+            .error_message = if (msg.len > 0) msg else "failed to prepare spec",
+            .grammar_hint = agent_json.lookupGrammarHint(msg),
+            .elapsed_s = format.secsSince(io, t0),
+        });
+        try ofw.interface.flush();
+        _ = rep;
+        return pc;
+    }
+    defer pr.deinit();
+
+    const sm: ?*const @import("tlz_lower.zig").SurfaceMap = if (pr.surface) |*s| s else null;
+
+    // 1. Static lints (in-process on checked .tlz AST)
+    var lint_items: std.ArrayList(agent_json.LintItem) = .empty;
+    if (pr.tlz_checked) |cs| {
+        var diags: std.ArrayList(lint.Diagnostic) = .empty;
+        try lint.lintTlz(a, cs, &diags);
+        for (diags.items) |d| {
+            try lint_items.append(a, .{
+                .severity = d.severity,
+                .code = d.code,
+                .file = d.file,
+                .line = d.line,
+                .col = d.col,
+                .message = d.message,
+                .suggested_patch = d.suggested_patch,
+                .grammar_hint = if (agent_json.lookupGrammarHint(d.message)) |gh| gh.hint else null,
+            });
+        }
+    }
+
+    // 2. Lock status
+    var lock_state: agent_json.LockState = .unlocked;
+    if (pr.tlz_checked) |cs| {
+        const lst = try lock.verify(a, io, cs, o.require_lock);
+        lock_state = if (!lst.locked) (if (lst.ok) .unlocked else .tampered) else if (lst.ok) .ok else .tampered;
+    }
+
+    // 3. Exhaustive / bounded check with collect_all + coverage
+    const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
+    const res = try check.run(&pr.p, .{
+        .threads = 1,
+        .check_deadlock = pr.check_deadlock,
+        .io = io,
+        .live = live,
+        .coverage = true,
+        .max_states = o.max_states,
+        .max_depth = o.max_depth,
+        .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
+        .no_vm = o.no_vm,
+        .collect_all = true,
+        .max_violations = 16,
+    });
+
+    // Build failed laws list with COI causal diff traces + evalBreakdown
+    var failed_laws: std.ArrayList(agent_json.FailedLaw) = .empty;
+    if (res.outcome == .invariant) {
+        const steps0 = if (res.trace) |tr| try agent_json.fromCheckTrace(a, &pr.p, tr, res.trace_labels) else &.{};
+        try failed_laws.append(a, .{
+            .name = res.bad_invariant,
+            .kind = "invariant",
+            .steps = steps0,
+            .inv_node = findInvNode(&pr.p, res.bad_invariant),
+        });
+        for (res.extra_violations) |ev| {
+            const est = if (ev.trace) |etr| try agent_json.fromCheckTrace(a, &pr.p, etr, ev.labels) else &.{};
+            try failed_laws.append(a, .{
+                .name = ev.name,
+                .kind = "invariant",
+                .steps = est,
+                .inv_node = findInvNode(&pr.p, ev.name),
+            });
+        }
+    } else if (res.outcome == .deadlock) {
+        const steps0 = if (res.trace) |tr| try agent_json.fromCheckTrace(a, &pr.p, tr, res.trace_labels) else &.{};
+        try failed_laws.append(a, .{ .name = "no_deadlock", .kind = "deadlock", .steps = steps0 });
+    } else if (res.outcome == .property) {
+        const steps0 = if (res.trace) |tr| try agent_json.fromCheckTrace(a, &pr.p, tr, res.trace_labels) else &.{};
+        try failed_laws.append(a, .{ .name = res.bad_invariant, .kind = "liveness", .steps = steps0 });
+    }
+
+    var laws_total: usize = 0;
+    for (pr.p.invariant_names) |inm| if (!std.mem.eql(u8, inm, "TypeOK")) {
+        laws_total += 1;
+    };
+    if (live) |lv| laws_total += lv.props.len;
+    const laws_failed: usize = failed_laws.items.len;
+    const laws_passed: usize = if (laws_total >= laws_failed) laws_total - laws_failed else 0;
+
+    // 4. Witnesses
+    var wit_items: std.ArrayList(agent_json.WitnessItem) = .empty;
+    var wit_reached: usize = 0;
+    if (!o.no_witness and sm != null and sm.?.witness_names.len > 0) {
+        const wts = try audit.checkWitnesses(a, io, pr, sm, o.max_states, o.deadline_ns, o.max_mem_bytes);
+        for (wts) |wt| {
+            const reached = wt.status == .reachable;
+            if (reached) wit_reached += 1;
+            try wit_items.append(a, .{
+                .name = wt.name,
+                .reachable = reached,
+                .steps = wt.steps,
+            });
+        }
+    }
+
+    // 5. Dead actions
+    const da = try audit.deadActionsFromCoverage(a, pr, sm, res.cov);
+    var dead_items: std.ArrayList(agent_json.DeadActionItem) = .empty;
+    for (da.dead) |dn| {
+        try dead_items.append(a, .{ .name = dn });
+    }
+
+    // 6. Redundant guards (dynamic BFS pass)
+    var rg_items: std.ArrayList(agent_json.RedundantGuard) = .empty;
+    const rgs = audit.findRedundantGuards(a, io, pr, sm, .{
+        .max_states = o.max_states,
+        .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
+    }) catch &.{};
+    for (rgs) |rg| {
+        try rg_items.append(a, .{
+            .action = rg.action,
+            .guard = rg.expr,
+            .line = rg.line,
+            .profile = rg.profile orelse o.profile,
+        });
+    }
+
+    // 7. Optional mutation audit (surviving mutants with escaped traces only)
+    var mut_items: std.ArrayList(agent_json.MutantItem) = .empty;
+    if (o.audit_mutate) {
+        const mres = try audit.runMutate(a, io, init.environ_map, pr, .{
+            .mutate = true,
+            .max_mutants = o.max_mutants,
+            .mutant_max_states = o.mutant_max_states,
+            .mutant_timeout_s = o.mutant_timeout,
+            .include_escaped_trace = true,
+            .max_states = o.max_states,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
+            .workers = o.workers,
+            .interp_only = o.mode == .interp,
+        });
+        for (mres.results) |mr| {
+            if (mr.bucket != .survived) continue;
+            var steps: []const agent_json.Step = &.{};
+            if (mr.escaped_trace) |et| {
+                const st_arr = try a.alloc(agent_json.Step, et.trace.len);
+                for (et.trace, 0..) |sv, si| {
+                    st_arr[si] = .{
+                        .action = if (si == 0) null else if (si < et.actions.len and et.actions[si].len > 0) et.actions[si] else "<step>",
+                        .state = sv,
+                    };
+                }
+                steps = st_arr;
+            }
+            try mut_items.append(a, .{
+                .id = mr.spec.id,
+                .action = mr.spec.action,
+                .line = mr.spec.line,
+                .desc = mr.spec.desc,
+                .steps = steps,
+            });
+        }
+    }
+
+    const gate = agent_json.GateChecklist{
+        .lock = lock_state,
+        .laws_passed = laws_passed,
+        .laws_total = laws_total,
+        .witnesses_reached = wit_reached,
+        .witnesses_total = wit_items.items.len,
+        .dead_actions = dead_items.items.len,
+        .surviving_mutants = mut_items.items.len,
+        .redundant_guards = rg_items.items.len,
+    };
+
+    const status_str: []const u8 = if (lock_state == .tampered)
+        "law-tampered"
+    else if (res.outcome == .bound or res.outcome == .budget)
+        "incomplete"
+    else if (res.outcome == .eval_error)
+        "error"
+    else if (gate.allPassed())
+        "ok"
+    else if (failed_laws.items.len > 0)
+        "failed"
+    else
+        "audit-failed";
+
+    const exit_code: u8 = if (lock_state == .tampered)
+        14
+    else if (res.outcome == .bound or res.outcome == .budget)
+        98
+    else if (res.outcome == .eval_error)
+        255
+    else if (res.outcome == .deadlock)
+        11
+    else if (res.outcome == .invariant)
+        12
+    else if (res.outcome == .property)
+        13
+    else if (gate.allPassed())
+        0
+    else
+        15;
+
+    const secs = format.secsSince(io, t0);
+    var obuf: [8192]u8 = undefined;
+    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    try agent_json.writeVerdictJson(a, &ofw.interface, &pr.p, .{
+        .status = status_str,
+        .spec = pr.spath,
+        .profile = o.profile,
+        .gate = gate,
+        .engine = if (o.no_vm) "interp" else "vm",
+        .distinct = res.distinct,
+        .generated = res.generated,
+        .depth = res.depth,
+        .elapsed_s = secs,
+        .lints = lint_items.items,
+        .failed_laws = failed_laws.items,
+        .dead_actions = dead_items.items,
+        .witnesses = wit_items.items,
+        .surviving_mutants = mut_items.items,
+        .redundant_guards = rg_items.items,
+        .error_message = if (res.outcome == .eval_error) res.err_msg else null,
+    });
+    try ofw.interface.flush();
+    return exit_code;
 }

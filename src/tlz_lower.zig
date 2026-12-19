@@ -32,6 +32,14 @@ pub const HistMonitor = struct {
     dom_op: ?[]const u8 = null,
 };
 
+pub const GuardError = struct {
+    action: []const u8,
+    err_code: []const u8,
+    pred_op: []const u8,
+    expr_text: []const u8,
+    line: u32,
+};
+
 /// Bidirectional surface metadata connecting lowered TLA+ internals back to
 /// clean `.tlz` syntax for traces, `-trace-diff`, `tlz eval`, `tlz conform`,
 /// `tlz audit`, and `tlz explain`.
@@ -40,6 +48,7 @@ pub const SurfaceMap = struct {
     profile_name: ?[]const u8 = null,
     vars: []const SurfaceVar = &.{},
     hist_monitors: []const HistMonitor = &.{},
+    guard_errors: []const GuardError = &.{},
     law_names: []const []const u8 = &.{},
     witness_names: []const []const u8 = &.{},
     action_names: []const []const u8 = &.{},
@@ -93,6 +102,12 @@ const Lowerer = struct {
     hist_defs: std.ArrayList(HistDef) = .empty,
     hist_by_key: std.StringHashMapUnmanaged(usize) = .empty,
     hist_by_expr: std.AutoHashMapUnmanaged(*const P.Expr, usize) = .empty,
+    /// Named `require <cond> else :err_code` guards (RFC-0002 Phase 3).
+    guard_errors: std.ArrayList(GuardError) = .empty,
+    guard_error_defs: std.ArrayList([]const u8) = .empty,
+    cur_action_name: []const u8 = "",
+    cur_action_params: []const []const u8 = &.{},
+    nested_guard_depth: u32 = 0,
 
     const QuantBind = struct {
         name: []const u8,
@@ -1411,10 +1426,59 @@ const Lowerer = struct {
         env.written[vi] = true;
     }
 
+    fn lowerRequire(l: *Lowerer, env: *StateEnv, cond: *const P.Expr, err_code: []const u8, line: u32) Err!void {
+        const cond_tla = try l.lowerExpr(cond, env);
+        try env.guards.append(l.a, cond_tla);
+        if (l.cur_action_name.len == 0 or l.nested_guard_depth > 0) return;
+
+        const req_idx = l.guard_errors.items.len;
+        const pred_op = try std.fmt.allocPrint(l.a, "__tlz_req_{d}", .{req_idx});
+        var expr_buf: std.ArrayList(u8) = .empty;
+        try P.fmtExpr(l.a, &expr_buf, cond);
+
+        // Wrap accumulated env.lets from innermost to outermost so `let` bindings
+        // and `with tbl[k] as o:` work automatically inside the predicate helper.
+        var pred_body: []const u8 = cond_tla;
+        var li = env.lets.items.len;
+        while (li > 0) {
+            li -= 1;
+            const lb = env.lets.items[li];
+            pred_body = try std.fmt.allocPrint(l.a, "(LET {s} == {s} IN {s})", .{ lb.name, lb.expr, pred_body });
+        }
+
+        var def_buf: std.ArrayList(u8) = .empty;
+        try def_buf.appendSlice(l.a, pred_op);
+        if (l.cur_action_params.len > 0) {
+            try def_buf.append(l.a, '(');
+            for (l.cur_action_params, 0..) |pn, i| {
+                if (i > 0) try def_buf.appendSlice(l.a, ", ");
+                try def_buf.appendSlice(l.a, pn);
+            }
+            try def_buf.append(l.a, ')');
+        }
+        try def_buf.print(l.a, " == {s}\n", .{pred_body});
+        try l.guard_error_defs.append(l.a, def_buf.items);
+        try l.guard_errors.append(l.a, .{
+            .action = l.cur_action_name,
+            .err_code = err_code,
+            .pred_op = pred_op,
+            .expr_text = expr_buf.items,
+            .line = line,
+        });
+    }
+
     fn execInlineStmts(l: *Lowerer, env: *StateEnv, stmts: []const *P.Stmt) Err!void {
         const saved_locals = l.local_types.items.len;
         defer l.local_types.shrinkRetainingCapacity(saved_locals);
         for (stmts) |s| switch (s.data) {
+            .when => |e| {
+                if (l.cur_action_name.len == 0) return l.fail(s.line, s.col, "unsupported statement inside step helper", .{});
+                try env.guards.append(l.a, try l.lowerExpr(e, env));
+            },
+            .require_ => |rq| {
+                if (l.cur_action_name.len == 0) return l.fail(s.line, s.col, "unsupported statement inside step helper", .{});
+                try l.lowerRequire(env, rq.cond, rq.err_code, s.line);
+            },
             .let_ => |le| {
                 const lname = try l.safeLetName(le.name);
                 try env.lets.append(l.a, .{ .name = lname, .expr = try l.lowerExpr(le.val, env) });
@@ -1462,6 +1526,7 @@ const Lowerer = struct {
         for (stmts, 0..) |s, idx| {
             switch (s.data) {
                 .when => |e| try env.guards.append(l.a, try l.lowerExpr(e, env)),
+                .require_ => |rq| try l.lowerRequire(env, rq.cond, rq.err_code, s.line),
                 .let_ => |le| {
                     const lname = try l.safeLetName(le.name);
                     const is_discard = std.mem.eql(u8, le.name, "_");
@@ -1540,6 +1605,8 @@ const Lowerer = struct {
                     sub_env.guards.clearRetainingCapacity();
                     sub_env.lets.clearRetainingCapacity();
                     if (pk.filter) |flt| try sub_env.guards.append(l.a, try l.lowerExpr(flt, &sub_env));
+                    l.nested_guard_depth += 1;
+                    defer l.nested_guard_depth -= 1;
                     const rest = try l.lowerStmtList(&sub_env, stmts[idx + 1 ..]);
                     const exists_s = try std.fmt.allocPrint(l.a, "(\\E {s} \\in {s} : {s})", .{ pk.name, ds, rest });
                     return l.wrapGuardsAndLets(env, exists_s);
@@ -1578,6 +1645,8 @@ const Lowerer = struct {
                 .noop => return l.emitLeaf(env, false),
                 .reject => return l.emitLeaf(env, true),
                 .if_ => |x| {
+                    l.nested_guard_depth += 1;
+                    defer l.nested_guard_depth -= 1;
                     const cond = try l.lowerExpr(x.cond, env);
                     var t_env = try env.clone(l.a);
                     t_env.guards.clearRetainingCapacity();
@@ -1596,6 +1665,8 @@ const Lowerer = struct {
                     return l.wrapGuardsAndLets(env, branch_s);
                 },
                 .match_ => |m| {
+                    l.nested_guard_depth += 1;
+                    defer l.nested_guard_depth -= 1;
                     const sv = try l.fresh("m");
                     const scrut = try l.lowerExpr(m.scrutinee, env);
                     var branch_s: []const u8 = "FALSE";
@@ -1619,6 +1690,8 @@ const Lowerer = struct {
                     return l.wrapGuardsAndLets(env, full);
                 },
                 .either_ => |bs| {
+                    l.nested_guard_depth += 1;
+                    defer l.nested_guard_depth -= 1;
                     var disj: std.ArrayList(u8) = .empty;
                     try disj.append(l.a, '(');
                     for (bs, 0..) |b, bi| {
@@ -2170,11 +2243,17 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             try action_lines.append(a, act.line);
         }
         var env = try l.newStateEnv();
-        const body_s = try l.lowerStmtList(&env, act.body);
 
         // Emit parameterized action operator `act(p1, p2) == ...`
         var flat_params: std.ArrayList([]const u8) = .empty;
         for (act.params) |bp| for (bp.names) |pn| try flat_params.append(a, pn);
+
+        l.cur_action_name = act.name;
+        l.cur_action_params = flat_params.items;
+        l.nested_guard_depth = 0;
+        const body_s = try l.lowerStmtList(&env, act.body);
+        l.cur_action_name = "";
+        l.cur_action_params = &.{};
 
         try defs.print(a, "{s}", .{act.name});
         if (flat_params.items.len > 0) {
@@ -2232,6 +2311,13 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
         try defs.appendSlice(a, "  FALSE\n\n");
     } else {
         for (next_disj.items) |nd| try defs.print(a, "  \\/ {s}\n", .{nd});
+        try defs.append(a, '\n');
+    }
+
+    // Unreferenced predicate helpers for `require <cond> else :err_code` (RFC-0002 Phase 3).
+    // Ignored by TLC / BFS; evaluated by `tlz mbt` when probing disabled actions.
+    if (l.guard_error_defs.items.len > 0) {
+        for (l.guard_error_defs.items) |gd| try defs.appendSlice(a, gd);
         try defs.append(a, '\n');
     }
 
@@ -2463,6 +2549,7 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             .profile_name = if (active_check) |ch| ch.name else null,
             .vars = svars,
             .hist_monitors = hmons,
+            .guard_errors = l.guard_errors.items,
             .law_names = law_names.items,
             .witness_names = witness_names.items,
             .action_names = action_names.items,

@@ -38,6 +38,7 @@ pub const Diagnostic = struct {
     line: u32,
     col: u32 = 1,
     message: []const u8,
+    suggested_patch: ?[]const u8 = null,
 };
 
 const Linter = struct {
@@ -775,6 +776,7 @@ const TlzLinter = struct {
     fn checkStmtsShadow(self: *TlzLinter, stmts: []const *tlz_parse.Stmt) anyerror!void {
         for (stmts) |s| switch (s.data) {
             .when => |e| try self.checkExprShadow(e),
+            .require_ => |rq| try self.checkExprShadow(rq.cond),
             .pick => |pk| {
                 try self.checkExprShadow(pk.domain);
                 try self.checkShadow("pick binding", pk.name, s.line, s.col);
@@ -951,6 +953,7 @@ const TlzLinter = struct {
     fn markStmts(self: *TlzLinter, stmts: []const *tlz_parse.Stmt) anyerror!void {
         for (stmts) |s| switch (s.data) {
             .when => |e| try self.markExpr(e),
+            .require_ => |rq| try self.markExpr(rq.cond),
             .pick => |pk| {
                 try self.markExpr(pk.domain);
                 if (pk.filter) |f| try self.markExpr(f);
@@ -1046,6 +1049,10 @@ fn writeOutputTo(w: *std.Io.Writer, spath: []const u8, diags: []const Diagnostic
             try rt.jsonStr(w, d.file);
             try w.print(",\"line\":{d},\"col\":{d},\"message\":", .{ d.line, d.col });
             try rt.jsonStr(w, d.message);
+            if (d.suggested_patch) |sp| {
+                try w.writeAll(",\"suggestedPatch\":");
+                try rt.jsonStr(w, sp);
+            }
             try w.writeByte('}');
         }
         try w.writeByte(']');
@@ -1057,6 +1064,9 @@ fn writeOutputTo(w: *std.Io.Writer, spath: []const u8, diags: []const Diagnostic
         } else {
             for (diags) |d| {
                 try w.print("{s}:{d}:{d}: {s} [{s}]: {s}\n", .{ d.file, d.line, d.col, d.severity, d.code, d.message });
+                if (d.suggested_patch) |sp| {
+                    try w.print("  suggestion: {s}\n", .{sp});
+                }
             }
             try w.print("{d} warning(s) found.\n", .{diags.len});
         }
@@ -1088,6 +1098,7 @@ fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []c
 
     var lf_ptr: ?*tlz_parse.File = null;
     var lf_path: ?[]const u8 = null;
+    var cs_opt: ?tlz_type.CheckedSpec = null;
 
     if (sf_ptr.kind == .laws) {
         var tdiag = tlz_type.Diag{};
@@ -1115,6 +1126,7 @@ fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []c
             error.TypeFailed => return rep.failAt("semantic", 150, .{ .file = tdiag.file, .line = tdiag.line, .col = tdiag.col, .hint = tdiag.hint }, "{s}:{d}:{d}: {s}", .{ tdiag.file, tdiag.line, tdiag.col, tdiag.msg }),
             else => return e,
         };
+        cs_opt = cs;
 
         var low_diag = tlz_lower.Diag{};
         const lowered = tlz_lower.lower(a, &cs, o.profile, &low_diag) catch |e| switch (e) {
@@ -1203,6 +1215,11 @@ fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []c
         if (!tl.used.contains(st.name)) {
             try tl.emit("unused-def", st.line, st.col, try std.fmt.allocPrint(a, "step helper '{s}' is never referenced", .{st.name}));
         }
+    }
+
+    // 4. Smart static `.tlz` lints (symmetry-undeclared, symmetric-literal-leak, tautology-bound)
+    if (cs_opt) |*cs| {
+        try lintTlz(a, cs, &tl.diags);
     }
 
     try writeOutput(io, o.out_w, spath, tl.diags.items, o.json);
@@ -1374,4 +1391,709 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
     // Output
     try writeOutput(io, o.out_w, spath, linter.diags.items, o.json);
     return 0;
+}
+
+// ------------------------------------------------------------------- Smart `.tlz` Static Lints
+
+const RangeBound = struct {
+    lo_expr: ?*const tlz_parse.Expr = null,
+    lo_int: ?i64 = null,
+    hi_expr: ?*const tlz_parse.Expr = null,
+    hi_int: ?i64 = null,
+};
+
+fn emitSmartDiag(
+    a: std.mem.Allocator,
+    diags: *std.ArrayList(Diagnostic),
+    code: []const u8,
+    file: []const u8,
+    line: u32,
+    col: u32,
+    msg: []const u8,
+    suggested_patch: ?[]const u8,
+) !void {
+    const c = if (col == 0) 1 else col;
+    for (diags.items) |d| {
+        if (d.line == line and std.mem.eql(u8, d.code, code) and std.mem.eql(u8, d.file, file) and std.mem.eql(u8, d.message, msg)) return;
+    }
+    try diags.append(a, .{
+        .code = code,
+        .severity = "warning",
+        .file = file,
+        .line = line,
+        .col = c,
+        .message = msg,
+        .suggested_patch = suggested_patch,
+    });
+}
+
+fn evalConstInt(e: *const tlz_parse.Expr, const_ints: *const std.StringHashMapUnmanaged(i64), depth: u32) ?i64 {
+    if (depth > 8) return null;
+    return switch (e.data) {
+        .num => |v| v,
+        .ident => |nm| const_ints.get(nm),
+        .unop => |u| if (u.op == .neg) blk: {
+            const v = evalConstInt(u.e, const_ints, depth + 1) orelse break :blk null;
+            break :blk -v;
+        } else null,
+        else => null,
+    };
+}
+
+fn boundFromExpr(e: *const tlz_parse.Expr, const_ints: *const std.StringHashMapUnmanaged(i64)) ?RangeBound {
+    if (e.data == .binop and e.data.binop.op == .dotdot) {
+        const b = e.data.binop;
+        return .{
+            .lo_expr = b.l,
+            .lo_int = evalConstInt(b.l, const_ints, 0),
+            .hi_expr = b.r,
+            .hi_int = evalConstInt(b.r, const_ints, 0),
+        };
+    }
+    return null;
+}
+
+fn boundFromType(
+    ty0: *const tlz_parse.TypeExpr,
+    type_map: *const std.StringHashMapUnmanaged(*tlz_parse.TypeExpr),
+    const_ints: *const std.StringHashMapUnmanaged(i64),
+    depth: u32,
+) ?RangeBound {
+    if (depth > 16) return null;
+    return switch (ty0.data) {
+        .named => |nm| if (type_map.get(nm)) |res| boundFromType(res, type_map, const_ints, depth + 1) else null,
+        .range => |rg| .{
+            .lo_expr = rg.lo,
+            .lo_int = evalConstInt(rg.lo, const_ints, 0),
+            .hi_expr = rg.hi,
+            .hi_int = evalConstInt(rg.hi, const_ints, 0),
+        },
+        .nat_ => .{ .lo_int = 0 },
+        else => null,
+    };
+}
+
+fn exprMatchesBound(a: *const tlz_parse.Expr, b: *const tlz_parse.Expr, const_ints: *const std.StringHashMapUnmanaged(i64)) bool {
+    if (a.data == .num and b.data == .num) return a.data.num == b.data.num;
+    if (a.data == .ident and b.data == .ident and std.mem.eql(u8, a.data.ident, b.data.ident)) return true;
+    const ai = evalConstInt(a, const_ints, 0);
+    const bi = evalConstInt(b, const_ints, 0);
+    if (ai != null and bi != null) return ai.? == bi.?;
+    return false;
+}
+
+fn fmtExprShortTlz(a: std.mem.Allocator, e: *const tlz_parse.Expr) ![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try tlz_parse.fmtExpr(a, &buf, e);
+    return buf.items;
+}
+
+fn collectSymRefsExpr(
+    a: std.mem.Allocator,
+    e: *const tlz_parse.Expr,
+    refs: *std.StringHashMapUnmanaged(void),
+    leak_map: ?*const std.StringHashMapUnmanaged([]const u8),
+    file: []const u8,
+    diags: ?*std.ArrayList(Diagnostic),
+) anyerror!void {
+    switch (e.data) {
+        .num, .boolean, .str, .ident => {},
+        .sym => |s| {
+            try refs.put(a, s, {});
+            if (leak_map) |lm| if (lm.get(s)) |set_name| {
+                if (diags) |ds| {
+                    try emitSmartDiag(
+                        a,
+                        ds,
+                        "symmetric-literal-leak",
+                        file,
+                        e.line,
+                        e.col,
+                        try std.fmt.allocPrint(a, "explicit reference to ':{s}' from symmetric set '{s}' breaks symmetry; symmetry reduction may be unsound", .{ s, set_name }),
+                        try std.fmt.allocPrint(a, "replace 'symmetric {s}' with 'const {s}' or quantify over {s}", .{ set_name, set_name, set_name }),
+                    );
+                }
+            };
+        },
+        .prime => |inner| try collectSymRefsExpr(a, inner, refs, leak_map, file, diags),
+        .unop => |u| try collectSymRefsExpr(a, u.e, refs, leak_map, file, diags),
+        .binop => |b| {
+            try collectSymRefsExpr(a, b.l, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, b.r, refs, leak_map, file, diags);
+        },
+        .if_then_else => |x| {
+            try collectSymRefsExpr(a, x.c, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, x.t, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, x.e, refs, leak_map, file, diags);
+        },
+        .let_expr => |le| {
+            try collectSymRefsExpr(a, le.val, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, le.body, refs, leak_map, file, diags);
+        },
+        .quant => |q| {
+            for (q.binds) |bp| try collectSymRefsExpr(a, bp.domain, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, q.body, refs, leak_map, file, diags);
+        },
+        .agg => |ag| {
+            if (ag.direct) |d| try collectSymRefsExpr(a, d, refs, leak_map, file, diags);
+            for (ag.binds) |bp| try collectSymRefsExpr(a, bp.domain, refs, leak_map, file, diags);
+            if (ag.filter) |f| try collectSymRefsExpr(a, f, refs, leak_map, file, diags);
+            if (ag.expr) |ex| try collectSymRefsExpr(a, ex, refs, leak_map, file, diags);
+        },
+        .set_lit, .seq_lit, .tuple_lit => |xs| for (xs) |x| try collectSymRefsExpr(a, x, refs, leak_map, file, diags),
+        .set_comp => |sc| {
+            for (sc.binds) |bp| try collectSymRefsExpr(a, bp.domain, refs, leak_map, file, diags);
+            if (sc.filter) |f| try collectSymRefsExpr(a, f, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, sc.expr, refs, leak_map, file, diags);
+        },
+        .map_lit => |ms| for (ms) |m| {
+            try collectSymRefsExpr(a, m.key, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, m.val, refs, leak_map, file, diags);
+        },
+        .map_comp => |mc| {
+            for (mc.binds) |bp| try collectSymRefsExpr(a, bp.domain, refs, leak_map, file, diags);
+            if (mc.filter) |f| try collectSymRefsExpr(a, f, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, mc.key, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, mc.val, refs, leak_map, file, diags);
+        },
+        .rec_lit => |rc| {
+            if (rc.spread) |sp| try collectSymRefsExpr(a, sp, refs, leak_map, file, diags);
+            for (rc.fields) |f| try collectSymRefsExpr(a, f.val, refs, leak_map, file, diags);
+        },
+        .call => |cl| {
+            try collectSymRefsExpr(a, cl.callee, refs, leak_map, file, diags);
+            for (cl.args) |arg| try collectSymRefsExpr(a, arg.val, refs, leak_map, file, diags);
+        },
+        .field => |fd| try collectSymRefsExpr(a, fd.target, refs, leak_map, file, diags),
+        .index => |ix| {
+            try collectSymRefsExpr(a, ix.target, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, ix.idx, refs, leak_map, file, diags);
+        },
+        .match_expr => |me| {
+            try collectSymRefsExpr(a, me.scrutinee, refs, leak_map, file, diags);
+            for (me.arms) |arm| {
+                if (arm.pat == .sym) {
+                    const s = arm.pat.sym;
+                    try refs.put(a, s, {});
+                    if (leak_map) |lm| if (lm.get(s)) |set_name| {
+                        if (diags) |ds| {
+                            try emitSmartDiag(
+                                a,
+                                ds,
+                                "symmetric-literal-leak",
+                                file,
+                                arm.line,
+                                1,
+                                try std.fmt.allocPrint(a, "match pattern ':{s}' references element of symmetric set '{s}'; symmetry reduction may be unsound", .{ s, set_name }),
+                                try std.fmt.allocPrint(a, "replace 'symmetric {s}' with 'const {s}'", .{ set_name, set_name }),
+                            );
+                        }
+                    };
+                }
+                if (arm.guard) |g| try collectSymRefsExpr(a, g, refs, leak_map, file, diags);
+                try collectSymRefsExpr(a, arm.body, refs, leak_map, file, diags);
+            }
+        },
+        .within => |w| try collectSymRefsExpr(a, w.body, refs, leak_map, file, diags),
+    }
+}
+
+fn collectSymRefsStmts(
+    a: std.mem.Allocator,
+    stmts: []const *tlz_parse.Stmt,
+    refs: *std.StringHashMapUnmanaged(void),
+    leak_map: ?*const std.StringHashMapUnmanaged([]const u8),
+    file: []const u8,
+    diags: ?*std.ArrayList(Diagnostic),
+) anyerror!void {
+    for (stmts) |st| switch (st.data) {
+        .when => |e| try collectSymRefsExpr(a, e, refs, leak_map, file, diags),
+        .require_ => |rq| try collectSymRefsExpr(a, rq.cond, refs, leak_map, file, diags),
+        .pick => |pk| {
+            try collectSymRefsExpr(a, pk.domain, refs, leak_map, file, diags);
+            if (pk.filter) |f| try collectSymRefsExpr(a, f, refs, leak_map, file, diags);
+        },
+        .let_ => |le| try collectSymRefsExpr(a, le.val, refs, leak_map, file, diags),
+        .with_ => |w| {
+            try collectSymRefsExpr(a, w.target, refs, leak_map, file, diags);
+            try collectSymRefsStmts(a, w.body, refs, leak_map, file, diags);
+        },
+        .if_ => |x| {
+            try collectSymRefsExpr(a, x.cond, refs, leak_map, file, diags);
+            try collectSymRefsStmts(a, x.then_body, refs, leak_map, file, diags);
+            if (x.else_body) |eb| try collectSymRefsStmts(a, eb, refs, leak_map, file, diags);
+        },
+        .match_ => |m| {
+            try collectSymRefsExpr(a, m.scrutinee, refs, leak_map, file, diags);
+            for (m.arms) |arm| {
+                if (arm.pat == .sym) {
+                    const s = arm.pat.sym;
+                    try refs.put(a, s, {});
+                    if (leak_map) |lm| if (lm.get(s)) |set_name| {
+                        if (diags) |ds| {
+                            try emitSmartDiag(
+                                a,
+                                ds,
+                                "symmetric-literal-leak",
+                                file,
+                                arm.line,
+                                1,
+                                try std.fmt.allocPrint(a, "match pattern ':{s}' references element of symmetric set '{s}'; symmetry reduction may be unsound", .{ s, set_name }),
+                                try std.fmt.allocPrint(a, "replace 'symmetric {s}' with 'const {s}'", .{ set_name, set_name }),
+                            );
+                        }
+                    };
+                }
+                if (arm.guard) |g| try collectSymRefsExpr(a, g, refs, leak_map, file, diags);
+                try collectSymRefsStmts(a, arm.body, refs, leak_map, file, diags);
+            }
+        },
+        .either_ => |bs| for (bs) |b| try collectSymRefsStmts(a, b, refs, leak_map, file, diags),
+        .for_where => |fw| {
+            try collectSymRefsExpr(a, fw.iter, refs, leak_map, file, diags);
+            if (fw.filter) |f| try collectSymRefsExpr(a, f, refs, leak_map, file, diags);
+            try collectSymRefsStmts(a, fw.body, refs, leak_map, file, diags);
+        },
+        .noop, .reject => {},
+        .assign => |as| {
+            try collectSymRefsExpr(a, as.target, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, as.val, refs, leak_map, file, diags);
+        },
+        .swap => |sw| {
+            try collectSymRefsExpr(a, sw.lhs1, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, sw.lhs2, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, sw.rhs1, refs, leak_map, file, diags);
+            try collectSymRefsExpr(a, sw.rhs2, refs, leak_map, file, diags);
+        },
+        .expr_call => |cl| try collectSymRefsExpr(a, cl, refs, leak_map, file, diags),
+    };
+}
+
+fn collectSymRefsFile(
+    a: std.mem.Allocator,
+    f: *const tlz_parse.File,
+    file_path: []const u8,
+    refs: *std.StringHashMapUnmanaged(void),
+    leak_map: *const std.StringHashMapUnmanaged([]const u8),
+    diags: *std.ArrayList(Diagnostic),
+) !void {
+    for (f.states) |st| if (st.init) |e| try collectSymRefsExpr(a, e, refs, leak_map, file_path, diags);
+    for (f.internals) |it| if (it.init) |e| try collectSymRefsExpr(a, e, refs, leak_map, file_path, diags);
+    for (f.pures) |pr| try collectSymRefsExpr(a, pr.body, refs, leak_map, file_path, diags);
+    for (f.steps) |st| try collectSymRefsStmts(a, st.body, refs, leak_map, file_path, diags);
+    for (f.actions) |act| {
+        for (act.params) |bp| try collectSymRefsExpr(a, bp.domain, refs, leak_map, file_path, diags);
+        try collectSymRefsStmts(a, act.body, refs, leak_map, file_path, diags);
+    }
+    for (f.fairs) |fr| {
+        for (fr.binds) |bp| try collectSymRefsExpr(a, bp.domain, refs, leak_map, file_path, diags);
+        for (fr.calls) |cl| for (cl.args) |arg| try collectSymRefsExpr(a, arg, refs, leak_map, file_path, diags);
+    }
+    for (f.laws) |lw| try collectSymRefsExpr(a, lw.body, refs, leak_map, file_path, diags);
+    for (f.witnesses) |wt| try collectSymRefsExpr(a, wt.body, refs, leak_map, file_path, diags);
+    for (f.min_checks) |mc| try collectSymRefsExpr(a, mc, refs, leak_map, file_path, diags);
+    for (f.terminals) |tm| try collectSymRefsExpr(a, tm, refs, leak_map, file_path, diags);
+    for (f.constraints) |cn| try collectSymRefsExpr(a, cn, refs, leak_map, file_path, diags);
+    for (f.views) |vw| try collectSymRefsExpr(a, vw, refs, leak_map, file_path, diags);
+}
+
+fn checkTautologyExpr(
+    a: std.mem.Allocator,
+    file: []const u8,
+    e: *const tlz_parse.Expr,
+    bounds: *const std.StringHashMapUnmanaged(RangeBound),
+    const_ints: *const std.StringHashMapUnmanaged(i64),
+    diags: *std.ArrayList(Diagnostic),
+) anyerror!void {
+    if (e.data != .binop) return;
+    const b = e.data.binop;
+    if (b.op == .and_) {
+        try checkTautologyExpr(a, file, b.l, bounds, const_ints, diags);
+        try checkTautologyExpr(a, file, b.r, bounds, const_ints, diags);
+        return;
+    }
+
+    var var_name: []const u8 = "";
+    var rhs: *const tlz_parse.Expr = undefined;
+    var op: tlz_parse.BinOp = b.op;
+    if (b.l.data == .ident and bounds.contains(b.l.data.ident)) {
+        var_name = b.l.data.ident;
+        rhs = b.r;
+    } else if (b.r.data == .ident and bounds.contains(b.r.data.ident)) {
+        var_name = b.r.data.ident;
+        rhs = b.l;
+        op = switch (b.op) {
+            .lt => .gt,
+            .le => .ge,
+            .gt => .lt,
+            .ge => .le,
+            else => return,
+        };
+    } else {
+        return;
+    }
+
+    const rb = bounds.get(var_name) orelse return;
+    const rhs_int = evalConstInt(rhs, const_ints, 0);
+    const is_taut = switch (op) {
+        .ge => (rb.lo_expr != null and exprMatchesBound(rhs, rb.lo_expr.?, const_ints)) or
+            (rb.lo_int != null and rhs_int != null and rhs_int.? <= rb.lo_int.?),
+        .gt => rb.lo_int != null and rhs_int != null and rhs_int.? < rb.lo_int.?,
+        .le => (rb.hi_expr != null and exprMatchesBound(rhs, rb.hi_expr.?, const_ints)) or
+            (rb.hi_int != null and rhs_int != null and rhs_int.? >= rb.hi_int.?),
+        .lt => rb.hi_int != null and rhs_int != null and rhs_int.? > rb.hi_int.?,
+        else => false,
+    };
+    if (!is_taut) return;
+
+    const expr_s = try fmtExprShortTlz(a, e);
+    const lo_s = if (rb.lo_expr) |le| try fmtExprShortTlz(a, le) else if (rb.lo_int) |li| try std.fmt.allocPrint(a, "{d}", .{li}) else "-inf";
+    const hi_s = if (rb.hi_expr) |he| try fmtExprShortTlz(a, he) else if (rb.hi_int) |hi| try std.fmt.allocPrint(a, "{d}", .{hi}) else "+inf";
+    try emitSmartDiag(
+        a,
+        diags,
+        "tautology-bound",
+        file,
+        e.line,
+        e.col,
+        try std.fmt.allocPrint(a, "guard '{s}' is always true for '{s}' bounded to {s}..{s}", .{ expr_s, var_name, lo_s, hi_s }),
+        try std.fmt.allocPrint(a, "remove redundant guard '{s}'", .{expr_s}),
+    );
+}
+
+fn checkTautologyStmts(
+    a: std.mem.Allocator,
+    file: []const u8,
+    stmts: []const *tlz_parse.Stmt,
+    bounds: *std.StringHashMapUnmanaged(RangeBound),
+    type_map: *const std.StringHashMapUnmanaged(*tlz_parse.TypeExpr),
+    const_ints: *const std.StringHashMapUnmanaged(i64),
+    diags: *std.ArrayList(Diagnostic),
+) anyerror!void {
+    for (stmts) |st| switch (st.data) {
+        .when => |e| try checkTautologyExpr(a, file, e, bounds, const_ints, diags),
+        .require_ => |rq| try checkTautologyExpr(a, file, rq.cond, bounds, const_ints, diags),
+        .pick => |pk| {
+            const mb = boundFromExpr(pk.domain, const_ints) orelse
+                if (pk.domain.data == .ident)
+                    if (type_map.get(pk.domain.data.ident)) |ty| boundFromType(ty, type_map, const_ints, 0) else null
+                else
+                    null;
+            if (mb) |rb| {
+                try bounds.put(a, pk.name, rb);
+            } else {
+                _ = bounds.remove(pk.name);
+            }
+            if (pk.filter) |flt| try checkTautologyExpr(a, file, flt, bounds, const_ints, diags);
+        },
+        .let_ => |le| _ = bounds.remove(le.name),
+        .with_ => |w| {
+            var sub = try bounds.clone(a);
+            _ = sub.remove(w.alias);
+            try checkTautologyStmts(a, file, w.body, &sub, type_map, const_ints, diags);
+        },
+        .if_ => |x| {
+            var sub_t = try bounds.clone(a);
+            try checkTautologyStmts(a, file, x.then_body, &sub_t, type_map, const_ints, diags);
+            if (x.else_body) |eb| {
+                var sub_e = try bounds.clone(a);
+                try checkTautologyStmts(a, file, eb, &sub_e, type_map, const_ints, diags);
+            }
+        },
+        .match_ => |m| {
+            for (m.arms) |arm| {
+                var sub = try bounds.clone(a);
+                switch (arm.pat) {
+                    .ident => |nm| _ = sub.remove(nm),
+                    .variant => |v| for (v.fields) |fnm| {
+                        _ = sub.remove(fnm);
+                    },
+                    else => {},
+                }
+                if (arm.guard) |g| try checkTautologyExpr(a, file, g, &sub, const_ints, diags);
+                try checkTautologyStmts(a, file, arm.body, &sub, type_map, const_ints, diags);
+            }
+        },
+        .either_ => |bs| for (bs) |b| {
+            var sub = try bounds.clone(a);
+            try checkTautologyStmts(a, file, b, &sub, type_map, const_ints, diags);
+        },
+        .for_where => |fw| {
+            var sub = try bounds.clone(a);
+            _ = sub.remove(fw.key);
+            if (fw.val) |vn| _ = sub.remove(vn);
+            try checkTautologyStmts(a, file, fw.body, &sub, type_map, const_ints, diags);
+        },
+        .assign => |as| {
+            if (as.target.data == .ident) _ = bounds.remove(as.target.data.ident);
+        },
+        .swap => |sw| {
+            if (sw.lhs1.data == .ident) _ = bounds.remove(sw.lhs1.data.ident);
+            if (sw.lhs2.data == .ident) _ = bounds.remove(sw.lhs2.data.ident);
+        },
+        .noop, .reject, .expr_call => {},
+    };
+}
+
+fn isAllSymSet(e: *const tlz_parse.Expr) ?[]const *tlz_parse.Expr {
+    if (e.data != .set_lit) return null;
+    const xs = e.data.set_lit;
+    if (xs.len < 2) return null;
+    for (xs) |x| if (x.data != .sym) return null;
+    return xs;
+}
+
+/// Pure static smart lints on a type-checked `.tlz` specification:
+/// - `symmetry-undeclared`: `const` set of >= 2 `:sym` values never referenced individually
+/// - `symmetric-literal-leak`: explicit reference to a profile element of a `symmetric` set
+/// - `tautology-bound`: `when`/guard comparison guaranteed true by variable/param range type
+pub fn lintTlz(
+    a: std.mem.Allocator,
+    cs: *const tlz_type.CheckedSpec,
+    diags: *std.ArrayList(Diagnostic),
+) !void {
+    // Build map of symmetric-set literal elements -> symmetric set name (for symmetric-literal-leak).
+    var leak_map: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (cs.symmetrics) |sym| {
+        for (cs.checks) |ck| {
+            for (ck.assigns) |as| {
+                if (!std.mem.eql(u8, as.name, sym.name)) continue;
+                if (as.val.data == .set_lit) {
+                    for (as.val.data.set_lit) |el| {
+                        if (el.data == .sym) try leak_map.put(a, el.data.sym, sym.name);
+                    }
+                }
+            }
+        }
+        if (cs.findConst(sym.name)) |c| {
+            if (c.val) |cv| if (cv.data == .set_lit) {
+                for (cv.data.set_lit) |el| {
+                    if (el.data == .sym) try leak_map.put(a, el.data.sym, sym.name);
+                }
+            };
+        }
+    }
+
+    // Collect all `:sym` references across spec_file & laws_file (excluding const decls and check profiles)
+    // and emit `symmetric-literal-leak` in the same walk.
+    var sym_refs: std.StringHashMapUnmanaged(void) = .empty;
+    if (cs.laws_file) |lf| {
+        try collectSymRefsFile(a, lf, cs.laws_path orelse cs.spec_path, &sym_refs, &leak_map, diags);
+    }
+    try collectSymRefsFile(a, cs.spec_file, cs.spec_path, &sym_refs, &leak_map, diags);
+
+    // 1. symmetry-undeclared: check `const` sets of >= 2 atomic `:sym` elements.
+    var checked_consts: std.StringHashMapUnmanaged(void) = .empty;
+    for (cs.consts) |c| {
+        if (cs.isSymmetric(c.name)) continue;
+        if (checked_consts.contains(c.name)) continue;
+        var elems: ?[]const *tlz_parse.Expr = null;
+        if (c.val) |cv| elems = isAllSymSet(cv);
+        if (elems == null) {
+            // Check abstract consts bound in `check` profiles
+            for (cs.checks) |ck| {
+                for (ck.assigns) |as| {
+                    if (!std.mem.eql(u8, as.name, c.name)) continue;
+                    if (isAllSymSet(as.val)) |se| {
+                        elems = se;
+                        break;
+                    }
+                }
+                if (elems != null) break;
+            }
+        }
+        const syms = elems orelse continue;
+        try checked_consts.put(a, c.name, {});
+
+        var any_ref = false;
+        for (syms) |el| {
+            if (sym_refs.contains(el.data.sym)) {
+                any_ref = true;
+                break;
+            }
+        }
+        if (any_ref) continue;
+
+        // Determine declaration file (laws_file vs spec_file)
+        var decl_file: []const u8 = cs.spec_path;
+        if (cs.laws_file) |lf| {
+            for (lf.consts) |lc| {
+                if (std.mem.eql(u8, lc.name, c.name) and lc.line == c.line) {
+                    decl_file = cs.laws_path orelse cs.spec_path;
+                    break;
+                }
+            }
+        }
+        try emitSmartDiag(
+            a,
+            diags,
+            "symmetry-undeclared",
+            decl_file,
+            c.line,
+            c.col,
+            try std.fmt.allocPrint(a, "const set '{s}' has {d} atomic symbols never referenced individually; declare 'symmetric {s}' to enable symmetry reduction", .{ c.name, syms.len, c.name }),
+            try std.fmt.allocPrint(a, "symmetric {s}", .{c.name}),
+        );
+    }
+
+    // 3. tautology-bound: check `when`/guards against declared variable & param range bounds.
+    var type_map: std.StringHashMapUnmanaged(*tlz_parse.TypeExpr) = .empty;
+    for (cs.types) |td| try type_map.put(a, td.name, td.ty);
+
+    var const_ints: std.StringHashMapUnmanaged(i64) = .empty;
+    for (cs.consts) |c| {
+        if (c.val) |cv| {
+            if (evalConstInt(cv, &const_ints, 0)) |iv| try const_ints.put(a, c.name, iv);
+        }
+    }
+
+    var base_bounds: std.StringHashMapUnmanaged(RangeBound) = .empty;
+    for (cs.vars) |v| {
+        if (boundFromType(v.ty, &type_map, &const_ints, 0)) |rb| {
+            try base_bounds.put(a, v.name, rb);
+        }
+    }
+
+    for (cs.actions) |act| {
+        var b = try base_bounds.clone(a);
+        for (act.params) |bp| {
+            const mb = boundFromExpr(bp.domain, &const_ints) orelse
+                if (bp.domain.data == .ident)
+                    if (type_map.get(bp.domain.data.ident)) |ty| boundFromType(ty, &type_map, &const_ints, 0) else null
+                else
+                    null;
+            for (bp.names) |pn| {
+                if (mb) |rb| {
+                    try b.put(a, pn, rb);
+                } else {
+                    _ = b.remove(pn);
+                }
+            }
+        }
+        try checkTautologyStmts(a, cs.spec_path, act.body, &b, &type_map, &const_ints, diags);
+    }
+    for (cs.steps) |st| {
+        var b = try base_bounds.clone(a);
+        for (st.params) |pm| {
+            if (boundFromType(pm.ty, &type_map, &const_ints, 0)) |rb| {
+                try b.put(a, pm.name, rb);
+            } else {
+                _ = b.remove(pm.name);
+            }
+        }
+        try checkTautologyStmts(a, cs.spec_path, st.body, &b, &type_map, &const_ints, diags);
+    }
+}
+
+test "lintTlz: symmetry-undeclared, symmetric-literal-leak, tautology-bound" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. symmetry-undeclared (Merchant) vs referenced sym (Role) vs declared symmetric (User)
+    {
+        const clean_src =
+            \\spec SymUndecl:
+            \\  symmetric User
+            \\  const Merchant = {:m1, :m2}
+            \\  const Role = {:admin, :guest}
+            \\  state:
+            \\    cur : Role = :guest
+            \\    bal : Map[Merchant, 0..2] = { m => 0 for m in Merchant }
+            \\    u_ok : Map[User, Bool] = { u => true for u in User }
+            \\  on pay(m in Merchant):
+            \\    when bal[m] < 2
+            \\    bal[m] += 1
+            \\  on promote:
+            \\    cur = :admin
+            \\  check small: User = {:u1, :u2}
+            \\
+        ;
+        var pd = tlz_parse.Diag{};
+        const sf = try tlz_parse.parse(a, clean_src, &pd);
+        var td = tlz_type.Diag{};
+        const cs = try tlz_type.check(a, &sf, "SymUndecl.tlz", null, null, &td);
+        var diags: std.ArrayList(Diagnostic) = .empty;
+        try lintTlz(a, &cs, &diags);
+
+        var found_merchant = false;
+        var found_role = false;
+        var found_user = false;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.code, "symmetry-undeclared")) {
+                if (std.mem.indexOf(u8, d.message, "Merchant") != null) {
+                    found_merchant = true;
+                    try std.testing.expectEqualStrings("symmetric Merchant", d.suggested_patch.?);
+                }
+                if (std.mem.indexOf(u8, d.message, "Role") != null) found_role = true;
+                if (std.mem.indexOf(u8, d.message, "User") != null) found_user = true;
+            }
+        }
+        try std.testing.expect(found_merchant);
+        try std.testing.expect(!found_role);
+        try std.testing.expect(!found_user);
+    }
+
+    // 2. symmetric-literal-leak
+    {
+        const src =
+            \\spec SymLeak:
+            \\  symmetric Node
+            \\  state:
+            \\    leader : Node = :n1
+            \\    count : 0..2 = 0
+            \\  on bump(n in Node):
+            \\    when n == :n1 and count < 2
+            \\    count += 1
+            \\  check small: Node = {:n1, :n2}
+            \\
+        ;
+        var pd = tlz_parse.Diag{};
+        const sf = try tlz_parse.parse(a, src, &pd);
+        var td = tlz_type.Diag{};
+        const cs = try tlz_type.check(a, &sf, "SymLeak.tlz", null, null, &td);
+        var diags: std.ArrayList(Diagnostic) = .empty;
+        try lintTlz(a, &cs, &diags);
+
+        var leak_count: usize = 0;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.code, "symmetric-literal-leak")) {
+                leak_count += 1;
+                try std.testing.expect(d.suggested_patch != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), leak_count);
+    }
+
+    // 3. tautology-bound
+    {
+        const src =
+            \\spec Taut:
+            \\  const Max = 5
+            \\  state:
+            \\    x : 0..Max = 0
+            \\  on inc(d in 1..3):
+            \\    when x >= 0 and x <= Max and d >= 1 and x < Max
+            \\    x += 1
+            \\  law bound_ok:
+            \\    x >= 0 and x <= Max
+            \\
+        ;
+        var pd = tlz_parse.Diag{};
+        const sf = try tlz_parse.parse(a, src, &pd);
+        var td = tlz_type.Diag{};
+        const cs = try tlz_type.check(a, &sf, "Taut.tlz", null, null, &td);
+        var diags: std.ArrayList(Diagnostic) = .empty;
+        try lintTlz(a, &cs, &diags);
+
+        var taut_count: usize = 0;
+        for (diags.items) |d| {
+            if (std.mem.eql(u8, d.code, "tautology-bound")) {
+                taut_count += 1;
+                try std.testing.expect(d.suggested_patch != null);
+            }
+        }
+        // x >= 0, x <= Max, d >= 1 (NOT x < Max, NOT law bound_ok!)
+        try std.testing.expectEqual(@as(usize, 3), taut_count);
+    }
 }
