@@ -62,6 +62,8 @@ const usage =
     \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
     \\  -profile NAME            select named `check NAME:` profile in a .tlz spec
     \\  -const NAME=VALUE        override CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
+    \\  -inductive TYPE_INV      inductive mode: check Init => Inv and 1-step TYPE_INV /\ Inv /\ Next => Inv' (CTI)
+    \\  -inv NAME                override INVARIANT from cfg (repeatable)
     \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
     \\  -workers N | auto        worker threads (default: all cores; interp stays 1-thread until >=256 frontier)
     \\  -deadlock                do not check for deadlock
@@ -125,6 +127,8 @@ const sim_usage =
     \\  -deadlock                do not check for deadlock
     \\  -config FILE|-           cfg file (default: SPEC.cfg; '-' reads cfg from stdin)
     \\  -const NAME=VALUE        override CONSTANT or NAME<-Def from cfg (repeatable; alias: -D)
+    \\  -inductive TYPE_INV      inductive mode: check Init => Inv and 1-step TYPE_INV /\ Inv /\ Next => Inv' (CTI)
+    \\  -inv NAME                override INVARIANT from cfg (repeatable)
     \\  -I DIR                   add directory to module search path (repeatable; also TLA_LIBRARY)
     \\  -interp                  interpreter only (do not compile)
     \\  -compiled                compiled only (build or use cache)
@@ -252,20 +256,20 @@ const diff_usage =
     \\  -config FILE             cfg file applied to both specs (default: each spec's own .cfg)
     \\  -config-old FILE         cfg file for OLD_SPEC
     \\  -config-new FILE         cfg file for NEW_SPEC
-    \\  -profile NAME            select named `check NAME:` profile in .tlz
+    \\  -profile NAME            select named `check NAME:` profile in .tlz specs
     \\  -const NAME=VALUE        override CONSTANT from cfg (repeatable; alias: -D)
     \\  -I DIR                   add directory to module search path
-    \\  -workers N               worker threads
+    \\  -workers N | auto        worker threads
     \\  -deadlock                do not check for deadlock
-    \\  -maxstates N             stop exploration after N distinct states
-    \\  -maxdepth N              stop exploration after depth N
-    \\  -timeout SECS            stop after SECS seconds
-    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE or % of RAM
+    \\  -maxstates N             bound BFS exploration to N distinct states
+    \\  -maxdepth N              bound BFS exploration to depth N
+    \\  -timeout SECS            stop after SECS seconds (exit 98)
+    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE or % of RAM (exit 98)
     \\  -json                    print schema-2 JSON result
     \\
     \\Exit codes:
-    \\   0  diff succeeded (and refinement holds if --check-refinement was given)
-    \\  13  refinement violated (--check-refinement found a step/init of NEW disallowed by OLD)
+    \\  0   diff completed (and refinement holds if --check-refinement was given)
+    \\  13  refinement violated (--check-refinement)
     \\  98  stopped at a bound (-timeout, -maxstates, -maxdepth, -maxmem)
     \\
 ;
@@ -376,6 +380,8 @@ const Opts = struct {
     diff_check_refinement: bool = false,
     diff_cfg_old: ?[]const u8 = null,
     diff_cfg_new: ?[]const u8 = null,
+    inductive_type: ?[]const u8 = null,
+    inv_overrides: []const []const u8 = &.{},
 
     fn toPrep(o: *const Opts) prep.Opts {
         return .{
@@ -384,7 +390,7 @@ const Opts = struct {
             .cfg_content = o.cfg_content,
             .const_overrides = o.const_overrides,
             .workers = o.workers,
-            .no_deadlock = o.no_deadlock,
+            .no_deadlock = o.no_deadlock or o.inductive_type != null,
             .simulate = o.simulate,
             .seed = o.seed,
             .eval_mode = o.eval_mode,
@@ -397,6 +403,8 @@ const Opts = struct {
             .profile = o.profile,
             .require_lock = o.require_lock,
             .strict_pack = o.strict_pack,
+            .inductive_type = o.inductive_type,
+            .inv_overrides = o.inv_overrides,
         };
     }
 };
@@ -421,7 +429,64 @@ const InterpRunOpts = struct {
     path_note: ?[]const u8 = null,
     fallback_reason: ?[]const u8 = null,
     no_zig_budget: ?f64 = null,
+    skip_inductive_base: bool = false,
 };
+
+/// Base-case check for `-inductive`: verifies `Init => Inv` on every initial state
+/// of `orig_init`. Returns `null` if base case holds, or an exit code if violated/errored.
+fn checkInductiveBase(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep) !?u8 {
+    if (!pr.inductive) return null;
+    const orig_init = pr.orig_init orelse return null;
+    const saved_init = pr.p.init;
+    pr.p.init = orig_init;
+    defer pr.p.init = saved_init;
+
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const res = check.run(&pr.p, .{
+        .threads = o.workers,
+        .check_deadlock = false,
+        .io = io,
+        .max_depth = 1,
+        .max_states = o.max_states,
+        .deadline_ns = o.deadline_ns,
+        .max_mem_bytes = o.max_mem_bytes,
+    }) catch |e| {
+        const rep = Rep{ .a = a, .io = io, .json = o.json };
+        return rep.fail("semantic", 255, "{s}", .{@errorName(e)});
+    };
+    if (res.outcome == .ok or (res.outcome == .bound and res.bound == .maxdepth)) return null;
+
+    const secs = format.secsSince(io, t0);
+    const code = format.exitCode(res);
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    const w = &fw.interface;
+    if (o.json) {
+        try format.jsonResult(a, w, &pr.p, res, false, .{
+            .path = "interp",
+            .secs = secs,
+            .spath = pr.spath,
+            .inductive = true,
+        });
+    } else if (res.outcome == .invariant) {
+        try w.print("Error: Inductive base case failed: Invariant {s} is violated by Init.\n", .{res.bad_invariant});
+        if (res.trace) |tr| {
+            try format.printTraceText(a, w, &pr.p, tr, res.trace_labels);
+        } else if (res.bad_state) |bs| {
+            for (bs, pr.p.m.variables) |v, name| {
+                try w.print("/\\ {s} = ", .{name});
+                try V.format(v, pr.p.intern.names.items, w);
+                try w.writeByte('\n');
+            }
+        }
+    } else if (res.outcome == .eval_error) {
+        try w.print("Error: {s}\n", .{res.err_msg});
+    } else {
+        try w.print("Inductive base case check stopped early ({s}).\n", .{@tagName(res.bound)});
+    }
+    try w.flush();
+    return code;
+}
 
 fn note(o: *const Opts, comptime fmt: []const u8, args: anytype) void {
     if (!o.json or o.verbose) std.debug.print("tlz: " ++ fmt ++ "\n", args);
@@ -435,6 +500,9 @@ fn runInterp(
     ro: InterpRunOpts,
 ) !u8 {
     const t0 = std.Io.Timestamp.now(io, .awake);
+    if (!ro.skip_inductive_base and pr.inductive) {
+        if (try checkInductiveBase(a, io, o, pr)) |brc| return brc;
+    }
     const p = &pr.p;
     const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
     var eff_workers = o.workers;
@@ -457,7 +525,7 @@ fn runInterp(
         .live = live,
         .coverage = o.coverage,
         .max_states = o.max_states,
-        .max_depth = o.max_depth,
+        .max_depth = if (pr.inductive) @as(u64, 2) else o.max_depth,
         .deadline_ns = o.deadline_ns,
         .max_mem_bytes = o.max_mem_bytes,
         .progress = if (o.progress) pp.hook() else null,
@@ -471,7 +539,9 @@ fn runInterp(
         return 99;
     };
     const secs = format.secsSince(io, t0);
-    const code = format.exitCode(res);
+    const ind_ok = pr.inductive and res.outcome == .bound and res.bound == .maxdepth;
+    const is_cti = pr.inductive and res.outcome == .invariant and res.trace != null and res.trace.?.len >= 2;
+    const code: u8 = if (ind_ok) 0 else format.exitCode(res);
     var fb_reason = ro.fallback_reason;
     if (fb_reason == null) if (ro.no_zig_budget) |nb| {
         if (secs >= nb * 0.95) {
@@ -504,16 +574,23 @@ fn runInterp(
             .spath = pr.spath,
             .single_worker_reason = sw_reason,
             .fallback_reason = fb_reason,
+            .inductive = pr.inductive,
         });
         try w.flush();
         return code;
     }
     const module = &p.m;
-    switch (res.outcome) {
+    if (ind_ok) {
+        try w.print("Inductive check completed. All 1-step transitions preserve the invariant.\n", .{});
+    } else switch (res.outcome) {
         .ok => try w.print("Model checking completed. No error has been found.\n", .{}),
         .invariant, .deadlock => {
             if (res.outcome == .invariant) {
-                try w.print("Error: Invariant {s} is violated.\n", .{res.bad_invariant});
+                if (is_cti) {
+                    try w.print("Error: Inductive invariant {s} is violated (CTI).\n", .{res.bad_invariant});
+                } else {
+                    try w.print("Error: Invariant {s} is violated.\n", .{res.bad_invariant});
+                }
             } else {
                 try w.print("Error: Deadlock reached.\n", .{});
             }
@@ -594,7 +671,11 @@ fn runInterp(
 
 fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_reason: ?[]const u8) !u8 {
     const t0 = std.Io.Timestamp.now(io, .awake);
+    if (pr.inductive) {
+        if (try checkInductiveBase(a, io, o, pr)) |brc| return brc;
+    }
     const p = &pr.p;
+    const eff_depth: u64 = if (pr.inductive) 1 else o.sim_depth;
     const seed = o.seed orelse blk: {
         var b: [8]u8 = undefined;
         io.random(&b);
@@ -603,7 +684,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
     var pp = format.ProgressPrinter{ .io = io, .json = o.json, .t0 = t0 };
     const res = try sim.run(p, .{
         .num = o.sim_num,
-        .depth = o.sim_depth,
+        .depth = eff_depth,
         .seed = seed,
         .check_deadlock = pr.check_deadlock,
         .io = io,
@@ -625,10 +706,11 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
     var fw = std.Io.File.stdout().writer(io, &buf);
     const w = &fw.interface;
     if (o.json) {
+        const sim_is_cti = pr.inductive and res.outcome == .invariant and res.trace != null and res.trace.?.len >= 2;
         try w.writeAll("{\"status\":");
         try w.writeAll(switch (res.outcome) {
             .ok => "\"ok\"",
-            .invariant => if (res.trace != null and res.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\"",
+            .invariant => if (sim_is_cti) "\"cti\"" else if (res.trace != null and res.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\"",
             .deadlock => "\"deadlock\"",
             .eval_error => "\"error\"",
             .timeout => "\"incomplete\",\"reason\":\"timeout\"",
@@ -669,6 +751,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
             try w.writeAll(",\"fallbackReason\":");
             try rt.jsonStr(w, reason);
         }
+        if (pr.inductive) try w.writeAll(",\"inductive\":true");
         try w.print(",\"path\":\"interp\",\"elapsed\":{d:.3}", .{secs});
         try format.jsonTail(w);
         try w.writeAll("}\n");
@@ -688,7 +771,10 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
             var mbuf: [32]u8 = undefined;
             try w.print("Stopped at -maxmem ({s}) after {d} behaviors: no error was found (not a proof).\n", .{ rt.formatMemBytes(&mbuf, res.max_mem_bytes), res.traces });
         },
-        .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{res.name}),
+        .invariant => if (pr.inductive)
+            try w.print("Error: Inductive invariant {s} is violated (CTI).\nError: The counterexample to induction is:\n", .{res.name})
+        else
+            try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{res.name}),
         .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
         .eval_error => {
             const fl = ast.fileLine(p.src_files, pr.spath, res.err_line);
@@ -714,7 +800,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const cache_dir = try cache.cacheDir(a, io, init.environ_map);
     var fast_key: ?[32]u8 = null;
     const is_tlz = if (o.spec) |sp| std.mem.endsWith(u8, sp, ".tlz") else false;
-    if (!is_tlz and !o.strict_pack and !o.require_lock) if (o.spec) |sp| {
+    if (!is_tlz and !o.strict_pack and !o.require_lock and o.inductive_type == null and o.inv_overrides.len == 0) if (o.spec) |sp| {
         if (cache.lookupFastCache(a, io, cache_dir, sp, o.cfg_path, o.cfg_content, o.no_deadlock, o.auto_symmetry, o.auto_canonicalize, o.por, o.search_paths, o.const_overrides, &fast_key)) |hit| {
             note(o, "path=compiled (fast-cached)", .{});
             const sim_seed = o.seed orelse blk: {
@@ -746,7 +832,10 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     const pc = try prep.prepare(a, io, o.toPrep(), rep, epr);
     if (pc != 0) return pc;
     defer epr.deinit();
-    if (!o.no_witness and !o.simulate) {
+    if (epr.inductive) {
+        if (try checkInductiveBase(a, io, o, epr)) |brc| return brc;
+    }
+    if (!o.no_witness and !o.simulate and !epr.inductive) {
         if (try checkWitnessGate(a, io, o, epr)) |wrc| return wrc;
     }
     if (epr.auto_sym_orbits > 0) note(o, "auto-symmetry: {d} orbit(s)", .{epr.auto_sym_orbits});
@@ -802,6 +891,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
                 .over = &over,
                 .budget_stats = &budget_stats,
                 .path_note = "path=interp",
+                .skip_inductive_base = true,
             });
             if (!over) return code;
         }
@@ -873,22 +963,23 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .simulate = o.simulate,
         .sim_guided = o.sim_guided,
         .sim_num = o.sim_num,
-        .sim_depth = o.sim_depth,
+        .sim_depth = if (epr.inductive) 1 else o.sim_depth,
         .sim_seed = sim_seed,
         .max_states = o.max_states,
-        .max_depth = o.max_depth,
+        .max_depth = if (epr.inductive) @as(u64, 2) else o.max_depth,
         .deadline_ns = o.deadline_ns,
         .max_mem_bytes = o.max_mem_bytes,
+        .inductive = epr.inductive,
     }, bin.?, cpath, epr.spath, epr.p.src_files);
     if (rc == 97) {
         note(o, "bitset domain exceeded -> interpreter", .{});
         if (o.simulate) return runSim(a, io, o, epr, null);
-        return runInterp(a, io, o, epr, .{});
+        return runInterp(a, io, o, epr, .{ .skip_inductive_base = true });
     }
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement" };
+const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement", "inductive", "inv" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -939,6 +1030,7 @@ fn realMain(init: std.process.Init) !u8 {
     var paths: std.ArrayList([]const u8) = .empty;
     var inc_paths: std.ArrayList([]const u8) = .empty;
     var const_overrides: std.ArrayList([]const u8) = .empty;
+    var inv_overrides: std.ArrayList([]const u8) = .empty;
     if (init.environ_map.get("TLA_LIBRARY")) |lib_env| {
         var it = std.mem.splitScalar(u8, lib_env, ':');
         while (it.next()) |dir| if (dir.len > 0) try inc_paths.append(a, dir);
@@ -1134,6 +1226,20 @@ fn realMain(init: std.process.Init) !u8 {
                 break;
             }
             try const_overrides.append(a, args[i]);
+        } else if (eq(u8, name, "inductive")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-inductive needs a TypeOK predicate name";
+                break;
+            }
+            o.inductive_type = args[i];
+        } else if (eq(u8, name, "inv")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-inv needs an invariant operator name";
+                break;
+            }
+            try inv_overrides.append(a, args[i]);
         } else if (eq(u8, name, "I")) {
             i += 1;
             if (i >= args.len) {
@@ -1449,6 +1555,7 @@ fn realMain(init: std.process.Init) !u8 {
     }
     o.search_paths = inc_paths.items;
     o.const_overrides = const_overrides.items;
+    o.inv_overrides = inv_overrides.items;
     const rep = Rep{ .a = a, .io = io, .json = o.json };
     if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
     if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));

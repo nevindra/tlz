@@ -286,6 +286,7 @@ pub const RunInfo = struct {
     spath: []const u8,
     single_worker_reason: ?[]const u8 = null,
     fallback_reason: ?[]const u8 = null,
+    inductive: bool = false,
 };
 
 pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, res: check.Result, coverage: bool, info: RunInfo) !void {
@@ -294,10 +295,14 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
         one[0] = b;
         break :blk one;
     } else null;
+    const ind_ok = info.inductive and res.outcome == .bound and res.bound == .maxdepth;
+    const is_cti = info.inductive and res.outcome == .invariant and trace != null and trace.?.len >= 2;
     try w.writeAll("{\"status\":");
-    switch (res.outcome) {
+    if (ind_ok) {
+        try w.writeAll("\"ok\"");
+    } else switch (res.outcome) {
         .ok => try w.writeAll("\"ok\""),
-        .invariant => try w.writeAll(if (trace != null and trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
+        .invariant => try w.writeAll(if (is_cti) "\"cti\"" else if (trace != null and trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
         .deadlock => try w.writeAll("\"deadlock\""),
         .property => try w.writeAll(if (res.prop_kind == .action_box) "\"action-property\"" else "\"liveness\""),
         .eval_error => try w.writeAll("\"error\""),
@@ -315,7 +320,7 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
         if (res.err_line > 0) try w.print(",\"line\":{d}", .{ast.localLine(res.err_line)});
         if (res.trace != null) try w.writeAll(",\"hint\":\"the error happened while expanding the last state of the trace (computing its successors or checking them)\"");
     }
-    if (res.outcome == .budget or res.outcome == .bound) {
+    if ((res.outcome == .budget or res.outcome == .bound) and !ind_ok) {
         try w.writeAll(",\"reason\":");
         try rt.jsonStr(w, if (res.outcome == .budget) "budget" else @tagName(res.bound));
         if (res.outcome == .bound and res.bound == .maxmem) {
@@ -357,6 +362,7 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
         try w.writeAll(",\"fallbackReason\":");
         try rt.jsonStr(w, reason);
     }
+    if (info.inductive) try w.writeAll(",\"inductive\":true");
     try w.print(",\"path\":\"{s}\",\"elapsed\":{d:.3}", .{ info.path, info.secs });
     try jsonTail(w);
     try w.writeAll("}\n");

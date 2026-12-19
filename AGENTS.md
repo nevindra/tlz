@@ -15,6 +15,7 @@ tlz check -json -timeout 120 -maxmem 4G Spec.tla          # bounded BFS; read la
 tlz check -json --verdict model.tlz                       # strict .tlz CI gate (lock + strict-pack + witnesses + cross-check)
 tlz audit -json --mutate model.tlz                        # dead actions, witness reachability, single-binary mutation score
 tlz eval -json --why-not Spec.tla 'Act' -state '<state>'  # pinpoint failing guard conjuncts
+tlz check -json -inductive TypeOK [-inv Inv] Spec.tla     # inductive CTI check (Init => Inv & 1-step Next => Inv')
 tlz diff -json --check-refinement Old.tla New.tla         # structural, coverage & refinement diff between spec versions
 tlz testgen -json -out traces/ Spec.tla                   # export minimal action-coverage JSONL/ITF test traces
 tlz mbt -json --cmd "./harness" --guided --shrink --require-lock model.tlz
@@ -44,7 +45,7 @@ Trace steps contain `action` (`null` on initial state), `changed`, JSON `state`,
 | `ok` | `0` | no error (`"mode":"simulate"` = sampled only) | `generated`, `distinct`, `depth`, `path`, `elapsed` |
 | `assumption` | `10` | `ASSUME` is false | `message`, `file`, `line`, `col` |
 | `deadlock` | `11` | state has no successor | `trace` |
-| `invariant`, `invariant-init` | `12` | invariant violated | `name`, `trace` |
+| `invariant`, `invariant-init`, `cti` | `12` | invariant violated (or 2-state CTI under `-inductive`) | `name`, `trace` |
 | `liveness`, `action-property`, `refinement-violated` | `13` | temporal, `[][A]_v` / `always_step`, or `diff --check-refinement` violated | `name`, `trace`, `loopTo`, `hint` |
 | `law-tampered` | `14` | `.tlz.lock` missing/tampered or unapproved `constraint:` | `lockPath`, `tampered`, `message` |
 | `audit-failed` | `15` | dead action, unreachable witness, surviving mutant, or unmet coverage gate | `deadActions`, `witnesses`, `mutation`, `coverageSummary` |

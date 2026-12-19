@@ -797,5 +797,27 @@ printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$TGDIR/BadRef.cfg"
 jcheck "issue #59: tlz diff valid refinement" 'r["status"] == "ok" and r["refinement"] == "holds" and r["variables"]["added"] == ["y"] and r["actions"]["added"] == ["Tick"] and code == 0' "$T" diff -json --check-refinement "$TGDIR/Old.tla" "$TGDIR/GoodRef.tla"
 jcheck "issue #59: tlz diff broken refinement + newlyDead" 'r["status"] == "refinement-violated" and r["refinement"] == "violated" and r["actions"]["newlyDead"] == ["Reset"] and len(r["trace"]) == 2 and code == 13' "$T" diff -json --check-refinement "$TGDIR/Old.tla" "$TGDIR/BadRef.tla"
 
+# Issue #53: -inductive TypeOK CTI finder (interp, compiled, and -simulate)
+cat > "$TGDIR/Ind.tla" <<'EOF'
+---- MODULE Ind ----
+EXTENDS Naturals
+VARIABLES x, y
+TypeOK == x \in 0..5 /\ y \in 0..5
+Init == x = 0 /\ y = 0
+Step == x < 5 /\ x' = x + 1 /\ y' = y + 1
+Next == Step
+WeakInv == y <= 5 /\ (x = 0 => y = 0)
+StrongInv == x = y
+BadBase == x > 0
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT WeakInv\n' > "$TGDIR/Ind.cfg"
+jcheck "issue #53: -inductive CTI (interp)" 'r["status"] == "cti" and r["name"] == "WeakInv" and len(r["trace"]) == 2 and r.get("inductive") is True and code == 12' "$T" check -json -interp -inductive TypeOK "$TGDIR/Ind.tla"
+jcheck "issue #53: -inductive CTI (compiled)" 'r["status"] == "cti" and r["path"] == "compiled" and r["name"] == "WeakInv" and len(r["trace"]) == 2 and r.get("inductive") is True and code == 12' "$T" check -json -compiled -inductive TypeOK "$TGDIR/Ind.tla"
+jcheck "issue #53: -inductive CTI (simulate)" 'r["status"] == "cti" and r["mode"] == "simulate" and len(r["trace"]) == 2 and code == 12' "$T" sim -json -interp -inductive TypeOK -num 500 -seed 1 "$TGDIR/Ind.tla"
+jcheck "issue #53: -inductive StrongInv ok (interp)" 'r["status"] == "ok" and r.get("inductive") is True and code == 0' "$T" check -json -interp -inductive TypeOK -inv StrongInv "$TGDIR/Ind.tla"
+jcheck "issue #53: -inductive StrongInv ok (compiled)" 'r["status"] == "ok" and r["path"] == "compiled" and r.get("inductive") is True and code == 0' "$T" check -json -compiled -inductive TypeOK -inv StrongInv "$TGDIR/Ind.tla"
+jcheck "issue #53: -inductive BadBase fails Init => Inv" 'r["status"] == "invariant-init" and r["name"] == "BadBase" and code == 12' "$T" check -json -interp -inductive TypeOK -inv BadBase "$TGDIR/Ind.tla"
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

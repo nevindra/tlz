@@ -7289,6 +7289,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     var sim_guided = false;
     var mutant_sweep = false;
     var trace_diff = false;
+    var inductive_mode = false;
     var sim_num: u64 = 1000;
     var sim_depth: u64 = 100;
     var sim_seed: u64 = 1;
@@ -7328,6 +7329,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             trace_diff = true;
         } else if (std.mem.eql(u8, x, "-mutant-sweep") or std.mem.eql(u8, x, "--mutant-sweep")) {
             mutant_sweep = true;
+        } else if (std.mem.eql(u8, x, "-inductive") or std.mem.eql(u8, x, "--inductive")) {
+            inductive_mode = true;
         } else if (i + 1 < args.len and std.mem.eql(u8, x, "-simulate")) {
             i += 1;
             sim_mode = true;
@@ -7474,10 +7477,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             .timeout, .maxmem => 98,
         };
         if (json) {
+            const sim_is_cti = inductive_mode and sres.outcome == .invariant and sres.trace != null and sres.trace.?.len >= 2;
             try w.writeAll("{\"status\":");
             try w.writeAll(switch (sres.outcome) {
                 .ok => "\"ok\"",
-                .invariant => if (sres.trace != null and sres.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\"",
+                .invariant => if (sim_is_cti) "\"cti\"" else if (sres.trace != null and sres.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\"",
                 .deadlock => "\"deadlock\"",
                 .eval_error => "\"error\"",
                 .timeout => "\"incomplete\",\"reason\":\"timeout\"",
@@ -7558,6 +7562,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 }
                 try w.writeByte(']');
             }
+            if (inductive_mode) try w.writeAll(",\"inductive\":true");
             try w.print(",\"path\":\"compiled\",\"elapsed\":{d:.3},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ secs, version, schema });
             try w.flush();
             return scode;
@@ -7574,7 +7579,10 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
                 var mbuf: [32]u8 = undefined;
                 try w.print("Stopped at -maxmem ({s}) after {d} behaviors: no error was found (not a proof).\n", .{ formatMemBytes(&mbuf, sres.max_mem_bytes), sres.traces });
             },
-            .invariant => try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{sres.name}),
+            .invariant => if (inductive_mode)
+                try w.print("Error: Inductive invariant {s} is violated (CTI).\nError: The counterexample to induction is:\n", .{sres.name})
+            else
+                try w.print("Error: Invariant {s} is violated.\nError: The behavior up to this point is:\n", .{sres.name}),
             .deadlock => try w.print("Error: Deadlock reached.\nError: The behavior up to this point is:\n", .{}),
             .eval_error => try w.print("Error: line {d}: {s}\n", .{ sres.err_line % line_stride, sres.err_msg }),
         }
@@ -7606,7 +7614,9 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     const res = try Search(S).run(ro);
     const secs = @as(f64, @floatFromInt(t0.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) / 1e9;
 
-    var code: u8 = switch (res.outcome) {
+    const ind_ok = inductive_mode and res.outcome == .bound and res.bound == .maxdepth;
+    const is_cti = inductive_mode and res.outcome == .invariant and res.trace != null and res.trace.?.len >= 2;
+    var code: u8 = if (ind_ok) 0 else switch (res.outcome) {
         .ok => 0,
         .invariant => 12,
         .deadlock => 11,
@@ -7616,9 +7626,11 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     };
     if (json) {
         try w.writeAll("{\"status\":");
-        switch (res.outcome) {
+        if (ind_ok) {
+            try w.writeAll("\"ok\"");
+        } else switch (res.outcome) {
             .ok => try w.writeAll("\"ok\""),
-            .invariant => try w.writeAll(if (res.trace != null and res.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
+            .invariant => try w.writeAll(if (is_cti) "\"cti\"" else if (res.trace != null and res.trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
             .deadlock => try w.writeAll("\"deadlock\""),
             .eval_error => try w.writeAll("\"error\""),
             .property => try w.writeAll(if (res.prop_kind == .action_box) "\"action-property\"" else "\"liveness\""),
@@ -7639,7 +7651,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             if (res.err_line > 0) try w.print(",\"line\":{d}", .{res.err_line % line_stride});
             if (res.trace != null) try w.writeAll(",\"hint\":\"the error happened while expanding the last state of the trace (computing its successors or checking them)\"");
         }
-        if (res.outcome == .bound) {
+        if (res.outcome == .bound and !ind_ok) {
             try w.print(",\"reason\":\"{s}\"", .{@tagName(res.bound)});
             if (res.bound == .maxmem) {
                 var mbuf: [32]u8 = undefined;
@@ -7698,15 +7710,22 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             }
             try w.writeByte(']');
         }
+        if (inductive_mode) try w.writeAll(",\"inductive\":true");
         try w.print(",\"path\":\"compiled\",\"elapsed\":{d:.3},\"version\":\"{s}\",\"schema\":{d}}}\n", .{ secs, version, schema });
         try w.flush();
         return code;
     }
-    switch (res.outcome) {
+    if (ind_ok) {
+        try w.print("Inductive check completed. All 1-step transitions preserve the invariant.\n", .{});
+    } else switch (res.outcome) {
         .ok => try w.print("Model checking completed. No error has been found.\n", .{}),
         .invariant, .deadlock => {
             if (res.outcome == .invariant) {
-                try w.print("Error: Invariant {s} is violated.\n", .{res.bad_invariant});
+                if (is_cti) {
+                    try w.print("Error: Inductive invariant {s} is violated (CTI).\n", .{res.bad_invariant});
+                } else {
+                    try w.print("Error: Invariant {s} is violated.\n", .{res.bad_invariant});
+                }
             } else {
                 try w.print("Error: Deadlock reached.\n", .{});
             }

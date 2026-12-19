@@ -46,6 +46,8 @@ pub const Opts = struct {
     require_lock: bool = false,
     strict_pack: bool = false,
     skip_lock: bool = false,
+    inductive_type: ?[]const u8 = null,
+    inv_overrides: []const []const u8 = &.{},
 };
 
 /// Everything the interpreter and the compiler need, built from a spec and its cfg.
@@ -70,6 +72,8 @@ pub const Prep = struct {
     lock_status: ?lock.VerifyStatus = null,
     strict_pack: bool = false,
     strict_pack_err: bool = false,
+    inductive: bool = false,
+    orig_init: ?*ast.Node = null,
 
     pub fn deinit(pr: *Prep) void {
         pr.p.deinit();
@@ -639,6 +643,11 @@ pub fn prepareBuffers(
     p.init = init_node;
     p.next = next_node;
 
+    if (o.inv_overrides.len > 0) {
+        cfg.invariants.clearRetainingCapacity();
+        for (o.inv_overrides) |nm| try cfg.invariants.append(a, nm);
+    }
+
     const invs = try a.alloc(*ast.Node, cfg.invariants.items.len);
     for (cfg.invariants.items, invs) |name, *n| {
         n.* = try identNode(a, name);
@@ -647,6 +656,32 @@ pub fn prepareBuffers(
     p.invariants = invs;
     p.invariant_names = cfg.invariants.items;
     pr.invs = invs;
+
+    pr.inductive = false;
+    pr.orig_init = null;
+    if (o.inductive_type) |tname| {
+        if (invs.len == 0) {
+            return rep.failAt("config", 151, .{ .file = cpath, .hint = "specify an invariant via INVARIANT in .cfg or -inv NAME" }, "-inductive requires at least one invariant", .{});
+        }
+        const tnode = try identNode(a, tname);
+        r.node(tnode) catch return rep.failAt("config", 151, .{ .file = spath, .hint = p.err_hint }, "The inductive type predicate {s} is not defined in the specification ({s}).", .{ tname, p.err_msg });
+        pr.inductive = true;
+        pr.orig_init = init_node;
+        var conj_parts: std.ArrayList(*ast.Node) = .empty;
+        try conj_parts.append(a, tnode);
+        for (invs, cfg.invariants.items) |inv_n, inv_nm| {
+            if (std.mem.eql(u8, inv_nm, tname)) continue;
+            try conj_parts.append(a, inv_n);
+        }
+        if (conj_parts.items.len == 1) {
+            init_node = conj_parts.items[0];
+        } else {
+            const cn = try a.create(ast.Node);
+            cn.* = .{ .line = tnode.line, .data = .{ .conj = try conj_parts.toOwnedSlice(a) } };
+            init_node = cn;
+        }
+        p.init = init_node;
+    }
 
     const prop_nodes = try a.alloc(*ast.Node, cfg.properties.items.len);
     for (cfg.properties.items, prop_nodes) |name, *n| {
@@ -695,6 +730,7 @@ pub fn prepareBuffers(
         }
     };
 
+    if (pr.orig_init) |oi| E.markUsed(oi);
     E.markUsed(init_node);
     E.markUsed(next_node);
     for (invs) |n| E.markUsed(n);
@@ -751,7 +787,7 @@ pub fn prepareBuffers(
     if (p.postcondition) |pn| E.fold(p, pn);
 
     pr.live = .{};
-    if (prop_nodes.len > 0) {
+    if (prop_nodes.len > 0 and !pr.inductive) {
         var lc = L.Compiler{ .p = p };
         if (cfg.specification) |spec_name| {
             const sd = p.m.findDef(spec_name).?;
@@ -793,10 +829,10 @@ pub fn prepareBuffers(
         }
     }
     pr.order_dep_builtin = try findOrderDependentBuiltin(p, prop_nodes);
-    if (o.auto_canonicalize and pr.order_dep_builtin == null) {
+    if (o.auto_canonicalize and pr.order_dep_builtin == null and !pr.inductive) {
         p.dead_rules = try reduce.analyzeDeadVars(a, p, prop_nodes);
     }
-    if (o.por and pr.order_dep_builtin == null and p.dead_rules.len == 0) {
+    if (o.por and pr.order_dep_builtin == null and p.dead_rules.len == 0 and !pr.inductive) {
         p.por = try reduce.analyzePor(a, p, prop_nodes);
     }
     return 0;
