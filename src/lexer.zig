@@ -153,6 +153,7 @@ pub const Lexer = struct {
     line: u32 = 1,
     line_start: usize = 0,
     prev_tag: Tag = .eof,
+    prev_line: u32 = 0,
     err_msg: []const u8 = "",
     err_line: u32 = 0,
     err_col: u32 = 0,
@@ -223,6 +224,7 @@ pub const Lexer = struct {
             fn mk(lx: *Lexer, tag: Tag, len: usize, st: usize, ln: u32, cl: u32) Token {
                 lx.i = st + len;
                 lx.prev_tag = tag;
+                lx.prev_line = ln;
                 return .{ .tag = tag, .text = lx.src[st .. st + len], .line = ln, .col = cl };
             }
         }.mk;
@@ -237,9 +239,9 @@ pub const Lexer = struct {
             }
             return tok(l, .number, j - l.i, start, line, c0);
         }
-        // _x is an identifier, except after ] or >> ([A]_vars, <<A>>_v)
+        // _x is an identifier, except immediately after ] or >> on the same line ([A]_vars, <<A>>_v)
         const ident_us = c == '_' and l.i + 1 < s.len and isIdentChar(s[l.i + 1]) and
-            l.prev_tag != .rbrack and l.prev_tag != .rangle;
+            (l.prev_line != line or (l.prev_tag != .rbrack and l.prev_tag != .rangle));
         if (std.ascii.isAlphabetic(c) or ident_us) {
             var j = l.i;
             while (j < s.len and isIdentChar(s[j])) j += 1;

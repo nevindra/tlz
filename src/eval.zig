@@ -3089,6 +3089,7 @@ fn extractActionsRec(
             if (x.ref != .op) return;
             const d = x.ref.op;
             if (d.fn_binds != null) return;
+            if (std.mem.startsWith(u8, d.name, "__tlz_")) return;
             if (d == root) {
                 try extractActionsRec(d.body, root, binds, out, a, depth + 1);
                 return;
@@ -3102,6 +3103,7 @@ fn extractActionsRec(
             if (x.ref != .op) return;
             const d = x.ref.op;
             if (d.fn_binds != null) return;
+            if (std.mem.startsWith(u8, d.name, "__tlz_")) return;
             if (d == root) {
                 try extractActionsRec(d.body, root, binds, out, a, depth + 1);
                 return;

@@ -28,6 +28,8 @@ pub const HistMonitor = struct {
     kind: HistKind,
     p_op: []const u8,
     q_op: ?[]const u8 = null,
+    /// Non-null for per-entity quantified past-time monitors (`[dom_op -> BOOLEAN]`).
+    dom_op: ?[]const u8 = null,
 };
 
 /// Bidirectional surface metadata connecting lowered TLA+ internals back to
@@ -90,6 +92,12 @@ const Lowerer = struct {
     /// Past-time temporal monitor variables discovered in `law` blocks (#91).
     hist_defs: std.ArrayList(HistDef) = .empty,
     hist_by_key: std.StringHashMapUnmanaged(usize) = .empty,
+    hist_by_expr: std.AutoHashMapUnmanaged(*const P.Expr, usize) = .empty,
+
+    const QuantBind = struct {
+        name: []const u8,
+        dom_tla: []const u8,
+    };
 
     const HistDef = struct {
         var_name: []const u8,
@@ -98,6 +106,9 @@ const Lowerer = struct {
         q_op: ?[]const u8 = null,
         p_expr: *const P.Expr,
         q_expr: ?*const P.Expr = null,
+        param_name: ?[]const u8 = null,
+        dom_op: ?[]const u8 = null,
+        dom_tla: ?[]const u8 = null,
     };
 
     const WithAlias = struct {
@@ -524,14 +535,25 @@ const Lowerer = struct {
             .set_comp => |sc| return l.lowerSetComp(sc.expr, sc.binds, sc.filter, env),
             .map_lit => |ms| {
                 if (ms.len == 0) return "[x \\in {} |-> 0]";
-                var s: std.ArrayList(u8) = .empty;
-                try s.append(l.a, '(');
+                const kv = try l.fresh("k");
+                var dom: std.ArrayList(u8) = .empty;
+                try dom.append(l.a, '{');
+                const keys = try l.a.alloc([]const u8, ms.len);
+                const vals = try l.a.alloc([]const u8, ms.len);
                 for (ms, 0..) |m, i| {
-                    if (i > 0) try s.appendSlice(l.a, " @@ ");
-                    try s.print(l.a, "({s} :> {s})", .{ try l.lowerExpr(m.key, env), try l.lowerExpr(m.val, env) });
+                    keys[i] = try l.lowerExpr(m.key, env);
+                    vals[i] = try l.lowerExpr(m.val, env);
+                    if (i > 0) try dom.appendSlice(l.a, ", ");
+                    try dom.appendSlice(l.a, keys[i]);
                 }
-                try s.append(l.a, ')');
-                return s.items;
+                try dom.append(l.a, '}');
+                var body = vals[ms.len - 1];
+                var i: usize = ms.len - 1;
+                while (i > 0) {
+                    i -= 1;
+                    body = try std.fmt.allocPrint(l.a, "IF {s} = {s} THEN {s} ELSE {s}", .{ kv, keys[i], vals[i], body });
+                }
+                return std.fmt.allocPrint(l.a, "[{s} \\in {s} |-> {s}]", .{ kv, dom.items, body });
             },
             .map_comp => |mc| {
                 if (mc.binds.len != 1 or mc.binds[0].names.len != 1) {
@@ -630,17 +652,17 @@ const Lowerer = struct {
                         return std.fmt.allocPrint(l.a, "TLZ_RECOVERABLE({s})", .{try l.lowerExpr(cl.args[0].val, env)});
                     }
                     if ((std.mem.eql(u8, fnm, "once") or std.mem.eql(u8, fnm, "historically") or std.mem.eql(u8, fnm, "prev")) and cl.args.len == 1) {
-                        var kb: std.ArrayList(u8) = .empty;
-                        try P.fmtExpr(l.a, &kb, e);
-                        if (l.hist_by_key.get(kb.items)) |idx| {
-                            return l.hist_defs.items[idx].var_name;
+                        if (l.hist_by_expr.get(e)) |idx| {
+                            const hd = l.hist_defs.items[idx];
+                            if (hd.param_name) |pn| return std.fmt.allocPrint(l.a, "{s}[{s}]", .{ hd.var_name, pn });
+                            return hd.var_name;
                         }
                     }
                     if (std.mem.eql(u8, fnm, "since") and cl.args.len == 2) {
-                        var kb: std.ArrayList(u8) = .empty;
-                        try P.fmtExpr(l.a, &kb, e);
-                        if (l.hist_by_key.get(kb.items)) |idx| {
-                            return l.hist_defs.items[idx].var_name;
+                        if (l.hist_by_expr.get(e)) |idx| {
+                            const hd = l.hist_defs.items[idx];
+                            if (hd.param_name) |pn| return std.fmt.allocPrint(l.a, "{s}[{s}]", .{ hd.var_name, pn });
+                            return hd.var_name;
                         }
                     }
                     // Variant constructor `Prepared(rm: r)` -> `[tag |-> "Prepared", rm |-> r]`
@@ -938,6 +960,26 @@ const Lowerer = struct {
         return l.fail(expr.line, expr.col, "set comprehension currently supports a single bound variable", .{});
     }
 
+    /// Lowers a non-empty `Map[K, V]` literal using the declared finite key domain `K`
+    /// so `compile.zig` shares the exact `DomFn` domain ID with `TypeOK` under `--strict-pack`.
+    fn lowerMapLitWithDom(l: *Lowerer, ms: []const P.MapEntry, key_ty: *const P.TypeExpr, env: ?*const StateEnv) Err![]const u8 {
+        const kd = try l.lowerTypeDomain(key_ty);
+        const kv = try l.fresh("k");
+        const keys = try l.a.alloc([]const u8, ms.len);
+        const vals = try l.a.alloc([]const u8, ms.len);
+        for (ms, 0..) |m, i| {
+            keys[i] = try l.lowerExpr(m.key, env);
+            vals[i] = try l.lowerExpr(m.val, env);
+        }
+        var body = vals[ms.len - 1];
+        var i: usize = ms.len - 1;
+        while (i > 0) {
+            i -= 1;
+            body = try std.fmt.allocPrint(l.a, "IF {s} = {s} THEN {s} ELSE {s}", .{ kv, keys[i], vals[i], body });
+        }
+        return std.fmt.allocPrint(l.a, "[{s} \\in {s} |-> {s}]", .{ kv, kd, body });
+    }
+
     /// Lowers an expression whose expected type is `Table[key_ty, V]` so map literals (`{=>}`,
     /// `{ k => v, ... }`) and comprehensions (`{ k => v for k in ... }`) always produce a
     /// full-domain `[k \in key_dom |-> [__present |-> ...]]` function matching `TypeOK` and
@@ -1127,6 +1169,9 @@ const Lowerer = struct {
             if (op == .eq) {
                 if (l.resolveExprType(target, 0)) |tty| {
                     if (tty.data == .table) break :blk try l.lowerTableExpr(rhs_expr, tty.data.table.k, env);
+                    if (tty.data == .map and rhs_expr.data == .map_lit and rhs_expr.data.map_lit.len > 0) {
+                        break :blk try l.lowerMapLitWithDom(rhs_expr.data.map_lit, tty.data.map.k, env);
+                    }
                 }
             }
             break :blk try l.lowerExpr(rhs_expr, env);
@@ -1289,12 +1334,28 @@ const Lowerer = struct {
         const vinfo = l.cs.vars[vi];
         if (!vinfo.is_table and !vinfo.is_map) return l.fail(fw.iter.line, fw.iter.col, "'for ... where:' requires a Table or Map state variable", .{});
 
-        // Build per-key EXCEPT updates over the single entry `tbl[k]`
+        // Build per-key EXCEPT updates over the single entry `tbl[k]`.
+        // Also allow mutating the loop value alias `v.field = ...` (like `with tbl[k] as v:`).
+        var val_alias_target: ?*P.Expr = null;
+        if (fw.val != null) {
+            const key_ident = try l.a.create(P.Expr);
+            key_ident.* = .{ .line = fw.iter.line, .col = fw.iter.col, .data = .{ .ident = fw.key } };
+            const idx_e = try l.a.create(P.Expr);
+            idx_e.* = .{ .line = fw.iter.line, .col = fw.iter.col, .data = .{ .index = .{ .target = fw.iter, .idx = key_ident } } };
+            val_alias_target = idx_e;
+        }
         var updates: std.ArrayList([]const u8) = .empty;
         for (fw.body) |bs| {
             if (bs.data != .assign) return l.fail(bs.line, bs.col, "only key-independent field assignments are allowed in 'for ... where:'", .{});
             const as = bs.data.assign;
-            const lv = try l.resolveLVal(as.target);
+            const lv = blk: {
+                if (fw.val) |vn| {
+                    try l.with_aliases.append(l.a, .{ .alias = vn, .target = val_alias_target.? });
+                    defer _ = l.with_aliases.pop();
+                    break :blk try l.resolveLVal(as.target);
+                }
+                break :blk try l.resolveLVal(as.target);
+            };
             if (lv.root_var != vi or lv.elems.len < 2 or lv.elems[0] != .index) {
                 return l.fail(bs.line, bs.col, "assignment inside 'for {s} in {s}:' must update '{s}[{s}]'", .{ fw.key, vinfo.name, vinfo.name, fw.key });
             }
@@ -1617,11 +1678,127 @@ const Lowerer = struct {
         }
     }
 
-    fn collectPastMonitors(l: *Lowerer, e: *const P.Expr) Err!void {
+    fn exprMentionsIdent(e: *const P.Expr, name: []const u8) bool {
+        return switch (e.data) {
+            .ident => |nm| std.mem.eql(u8, nm, name),
+            .num, .boolean, .str, .sym => false,
+            .unop => |u| exprMentionsIdent(u.e, name),
+            .binop => |b| exprMentionsIdent(b.l, name) or exprMentionsIdent(b.r, name),
+            .if_then_else => |x| exprMentionsIdent(x.c, name) or exprMentionsIdent(x.t, name) or exprMentionsIdent(x.e, name),
+            .let_expr => |le| exprMentionsIdent(le.val, name) or (!std.mem.eql(u8, le.name, name) and exprMentionsIdent(le.body, name)),
+            .quant => |q| blk: {
+                for (q.binds) |bp| {
+                    if (exprMentionsIdent(bp.domain, name)) break :blk true;
+                    for (bp.names) |bn| if (std.mem.eql(u8, bn, name)) break :blk false;
+                }
+                break :blk exprMentionsIdent(q.body, name);
+            },
+            .agg => |ag| blk: {
+                if (ag.direct) |d| if (exprMentionsIdent(d, name)) break :blk true;
+                for (ag.binds) |bp| {
+                    if (exprMentionsIdent(bp.domain, name)) break :blk true;
+                    for (bp.names) |bn| if (std.mem.eql(u8, bn, name)) break :blk false;
+                }
+                if (ag.expr) |ex| if (exprMentionsIdent(ex, name)) break :blk true;
+                if (ag.filter) |fl| if (exprMentionsIdent(fl, name)) break :blk true;
+                break :blk false;
+            },
+            .set_lit, .seq_lit, .tuple_lit => |xs| blk: {
+                for (xs) |x| if (exprMentionsIdent(x, name)) break :blk true;
+                break :blk false;
+            },
+            .set_comp => |sc| blk: {
+                for (sc.binds) |bp| {
+                    if (exprMentionsIdent(bp.domain, name)) break :blk true;
+                    for (bp.names) |bn| if (std.mem.eql(u8, bn, name)) break :blk false;
+                }
+                if (exprMentionsIdent(sc.expr, name)) break :blk true;
+                if (sc.filter) |fl| if (exprMentionsIdent(fl, name)) break :blk true;
+                break :blk false;
+            },
+            .map_lit => |ms| blk: {
+                for (ms) |m| if (exprMentionsIdent(m.key, name) or exprMentionsIdent(m.val, name)) break :blk true;
+                break :blk false;
+            },
+            .map_comp => |mc| blk: {
+                for (mc.binds) |bp| {
+                    if (exprMentionsIdent(bp.domain, name)) break :blk true;
+                    for (bp.names) |bn| if (std.mem.eql(u8, bn, name)) break :blk false;
+                }
+                if (exprMentionsIdent(mc.key, name) or exprMentionsIdent(mc.val, name)) break :blk true;
+                if (mc.filter) |fl| if (exprMentionsIdent(fl, name)) break :blk true;
+                break :blk false;
+            },
+            .rec_lit => |rc| blk: {
+                if (rc.spread) |sp| if (exprMentionsIdent(sp, name)) break :blk true;
+                for (rc.fields) |fl| if (exprMentionsIdent(fl.val, name)) break :blk true;
+                break :blk false;
+            },
+            .call => |cl| blk: {
+                if (exprMentionsIdent(cl.callee, name)) break :blk true;
+                for (cl.args) |ag| if (exprMentionsIdent(ag.val, name)) break :blk true;
+                break :blk false;
+            },
+            .field => |fl| exprMentionsIdent(fl.target, name),
+            .index => |ix| exprMentionsIdent(ix.target, name) or exprMentionsIdent(ix.idx, name),
+            .match_expr => |mx| blk: {
+                if (exprMentionsIdent(mx.scrutinee, name)) break :blk true;
+                for (mx.arms) |arm| {
+                    if (arm.guard) |g| if (exprMentionsIdent(g, name)) break :blk true;
+                    if (exprMentionsIdent(arm.body, name)) break :blk true;
+                }
+                break :blk false;
+            },
+            .prime => |pe| exprMentionsIdent(pe, name),
+            .within => |w| exprMentionsIdent(w.body, name),
+        };
+    }
+
+    fn exprMentionsStateVar(l: *const Lowerer, e: *const P.Expr) bool {
+        for (l.cs.vars) |v| {
+            if (exprMentionsIdent(e, v.name)) return true;
+        }
+        return false;
+    }
+
+    /// Resolves a static finite TLA+ domain for a quantifier binding domain so
+    /// per-entity past-time monitors pack into fixed-domain `DomFn(bool)`.
+    fn resolveStaticQuantDomain(l: *Lowerer, dom: *const P.Expr) Err!?[]const u8 {
+        if (dom.data == .field) {
+            const fd = dom.data.field;
+            if (std.mem.eql(u8, fd.name, "keys")) {
+                if (l.resolveExprType(fd.target, 0)) |tty| {
+                    switch (tty.data) {
+                        .table => |m| return try l.lowerTypeDomain(m.k),
+                        .map => |m| return try l.lowerTypeDomain(m.k),
+                        else => {},
+                    }
+                }
+            }
+            if (std.mem.eql(u8, fd.name, "values")) {
+                if (l.resolveExprType(fd.target, 0)) |tty| {
+                    switch (tty.data) {
+                        .table => |m| return try l.lowerTypeDomain(m.v),
+                        .map => |m| return try l.lowerTypeDomain(m.v),
+                        else => {},
+                    }
+                }
+            }
+        }
+        if (!l.exprMentionsStateVar(dom)) {
+            return try l.lowerExpr(dom, null);
+        }
+        if (l.resolveExprType(dom, 0)) |tty| {
+            if (tty.data == .set) return try l.lowerTypeDomain(tty.data.set);
+        }
+        return null;
+    }
+
+    fn collectPastMonitors(l: *Lowerer, e: *const P.Expr, qbinds: *std.ArrayList(QuantBind)) Err!void {
         switch (e.data) {
             .call => |cl| {
                 // Post-order: register inner past-time operators first
-                for (cl.args) |arg| try l.collectPastMonitors(arg.val);
+                for (cl.args) |arg| try l.collectPastMonitors(arg.val, qbinds);
                 if (cl.callee.data == .ident) {
                     const nm = cl.callee.data.ident;
                     const kind: ?HistKind = if (std.mem.eql(u8, nm, "once") and cl.args.len == 1)
@@ -1635,11 +1812,32 @@ const Lowerer = struct {
                     else
                         null;
                     if (kind) |k| {
+                        // Detect enclosing quantifier variables referenced free inside this past-time call
+                        var dep: ?QuantBind = null;
+                        for (qbinds.items) |qb| {
+                            var used = exprMentionsIdent(cl.args[0].val, qb.name);
+                            if (k == .since) used = used or exprMentionsIdent(cl.args[1].val, qb.name);
+                            if (!used) continue;
+                            if (dep != null and !std.mem.eql(u8, dep.?.name, qb.name)) {
+                                return l.fail(e.line, e.col, "past-time operator '{s}(...)' can depend on at most one enclosing quantifier variable (found '{s}' and '{s}')", .{ nm, dep.?.name, qb.name });
+                            }
+                            dep = qb;
+                        }
+                        if (dep != null and dep.?.dom_tla.len == 0) {
+                            return l.fail(e.line, e.col, "past-time operator '{s}(...)' depends on '{s}', whose quantifier domain has no static finite bound", .{ nm, dep.?.name });
+                        }
+
                         var kb: std.ArrayList(u8) = .empty;
                         try P.fmtExpr(l.a, &kb, e);
-                        if (!l.hist_by_key.contains(kb.items)) {
+                        if (dep) |qb| {
+                            try kb.print(l.a, "|{s}:{s}", .{ qb.name, qb.dom_tla });
+                        }
+                        if (l.hist_by_key.get(kb.items)) |existing_idx| {
+                            try l.hist_by_expr.put(l.a, e, existing_idx);
+                        } else {
                             const idx = l.hist_defs.items.len;
                             try l.hist_by_key.put(l.a, kb.items, idx);
+                            try l.hist_by_expr.put(l.a, e, idx);
                             try l.hist_defs.append(l.a, .{
                                 .var_name = try std.fmt.allocPrint(l.a, "__tlz_hist_{d}", .{idx}),
                                 .kind = k,
@@ -1647,28 +1845,41 @@ const Lowerer = struct {
                                 .q_op = if (k == .since) try std.fmt.allocPrint(l.a, "__tlz_hist_q{d}", .{idx}) else null,
                                 .p_expr = cl.args[0].val,
                                 .q_expr = if (k == .since) cl.args[1].val else null,
+                                .param_name = if (dep) |qb| qb.name else null,
+                                .dom_op = if (dep != null) try std.fmt.allocPrint(l.a, "__tlz_hist_d{d}", .{idx}) else null,
+                                .dom_tla = if (dep) |qb| qb.dom_tla else null,
                             });
                         }
                     }
                 }
             },
-            .unop => |u| try l.collectPastMonitors(u.e),
+            .unop => |u| try l.collectPastMonitors(u.e, qbinds),
             .binop => |b| {
-                try l.collectPastMonitors(b.l);
-                try l.collectPastMonitors(b.r);
+                try l.collectPastMonitors(b.l, qbinds);
+                try l.collectPastMonitors(b.r, qbinds);
             },
             .if_then_else => |x| {
-                try l.collectPastMonitors(x.c);
-                try l.collectPastMonitors(x.t);
-                try l.collectPastMonitors(x.e);
+                try l.collectPastMonitors(x.c, qbinds);
+                try l.collectPastMonitors(x.t, qbinds);
+                try l.collectPastMonitors(x.e, qbinds);
             },
             .let_expr => |le| {
-                try l.collectPastMonitors(le.val);
-                try l.collectPastMonitors(le.body);
+                try l.collectPastMonitors(le.val, qbinds);
+                try l.collectPastMonitors(le.body, qbinds);
             },
-            .quant => |q| try l.collectPastMonitors(q.body),
-            .within => |w| try l.collectPastMonitors(w.body),
-            .prime => |pe| try l.collectPastMonitors(pe),
+            .quant => |q| {
+                const saved = qbinds.items.len;
+                defer qbinds.shrinkRetainingCapacity(saved);
+                for (q.binds) |bp| {
+                    const dtla = (try l.resolveStaticQuantDomain(bp.domain)) orelse "";
+                    for (bp.names) |bn| {
+                        try qbinds.append(l.a, .{ .name = bn, .dom_tla = dtla });
+                    }
+                }
+                try l.collectPastMonitors(q.body, qbinds);
+            },
+            .within => |w| try l.collectPastMonitors(w.body, qbinds),
+            .prime => |pe| try l.collectPastMonitors(pe, qbinds),
             else => {},
         }
     }
@@ -1768,7 +1979,6 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     for (cs.symmetrics) |s| try l.sym_sets.put(a, s.name, {});
     for (cs.types) |td| try l.scanMixedVariants(td.ty);
     for (cs.vars) |v| try l.scanMixedVariants(v.ty);
-    for (cs.laws) |lw| try l.collectPastMonitors(lw.body);
 
     // Select active `check` profile (if any)
     var active_check: ?P.CheckDecl = null;
@@ -1793,6 +2003,9 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     if (active_check) |ch| {
         for (ch.assigns) |as| try l.cfg_consts.put(a, as.name, as.val);
     }
+
+    var qbinds: std.ArrayList(Lowerer.QuantBind) = .empty;
+    for (cs.laws) |lw| try l.collectPastMonitors(lw.body, &qbinds);
 
     // Determine ordered constant list (symmetric sets + all consts)
     var const_names: std.ArrayList([]const u8) = .empty;
@@ -1844,6 +2057,16 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     }
     if (cs.pures.len > 0) try defs.append(a, '\n');
 
+    // Domain operators for per-entity past-time monitors (defined before TypeOK for TLC!)
+    var has_dom_ops = false;
+    for (l.hist_defs.items) |hd| {
+        if (hd.dom_op) |dop| {
+            try defs.print(a, "{s} == {s}\n", .{ dop, hd.dom_tla.? });
+            has_dom_ops = true;
+        }
+    }
+    if (has_dom_ops) try defs.append(a, '\n');
+
     // TypeOK (feeds compile.zig's inferStatePacking & wide bitset promotion directly!)
     try defs.appendSlice(a, "TypeOK ==\n");
     for (cs.vars) |v| {
@@ -1857,25 +2080,46 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
         }
     }
     for (l.hist_defs.items) |hd| {
-        try defs.print(a, "  /\\ {s} \\in BOOLEAN\n", .{hd.var_name});
+        if (hd.dom_op) |dop| {
+            try defs.print(a, "  /\\ ({s} \\in [{s} -> BOOLEAN])\n", .{ hd.var_name, dop });
+        } else {
+            try defs.print(a, "  /\\ {s} \\in BOOLEAN\n", .{hd.var_name});
+        }
     }
     try defs.append(a, '\n');
 
     // Past-time monitor predicates & transition update (#91)
     if (l.hist_defs.items.len > 0) {
         for (l.hist_defs.items) |hd| {
-            try defs.print(a, "{s} == {s}\n", .{ hd.p_op, try l.lowerExpr(hd.p_expr, null) });
-            if (hd.q_op) |qop| {
-                try defs.print(a, "{s} == {s}\n", .{ qop, try l.lowerExpr(hd.q_expr.?, null) });
+            if (hd.param_name) |pn| {
+                try defs.print(a, "{s}({s}) == {s}\n", .{ hd.p_op, pn, try l.lowerExpr(hd.p_expr, null) });
+                if (hd.q_op) |qop| {
+                    try defs.print(a, "{s}({s}) == {s}\n", .{ qop, pn, try l.lowerExpr(hd.q_expr.?, null) });
+                }
+            } else {
+                try defs.print(a, "{s} == {s}\n", .{ hd.p_op, try l.lowerExpr(hd.p_expr, null) });
+                if (hd.q_op) |qop| {
+                    try defs.print(a, "{s} == {s}\n", .{ qop, try l.lowerExpr(hd.q_expr.?, null) });
+                }
             }
         }
         try defs.appendSlice(a, "__tlz_hist_update ==\n");
         for (l.hist_defs.items) |hd| {
-            switch (hd.kind) {
-                .once => try defs.print(a, "  /\\ {s}' = ({s} \\/ ({s})')\n", .{ hd.var_name, hd.var_name, hd.p_op }),
-                .historically => try defs.print(a, "  /\\ {s}' = ({s} /\\ ({s})')\n", .{ hd.var_name, hd.var_name, hd.p_op }),
-                .since => try defs.print(a, "  /\\ {s}' = (({s})' \\/ (({s})' /\\ {s}))\n", .{ hd.var_name, hd.q_op.?, hd.p_op, hd.var_name }),
-                .prev => try defs.print(a, "  /\\ {s}' = ({s})\n", .{ hd.var_name, hd.p_op }),
+            if (hd.param_name) |pn| {
+                const dop = hd.dom_op.?;
+                switch (hd.kind) {
+                    .once => try defs.print(a, "  /\\ {s}' = [{s} \\in {s} |-> {s}[{s}] \\/ ({s}({s}))']\n", .{ hd.var_name, pn, dop, hd.var_name, pn, hd.p_op, pn }),
+                    .historically => try defs.print(a, "  /\\ {s}' = [{s} \\in {s} |-> {s}[{s}] /\\ ({s}({s}))']\n", .{ hd.var_name, pn, dop, hd.var_name, pn, hd.p_op, pn }),
+                    .since => try defs.print(a, "  /\\ {s}' = [{s} \\in {s} |-> ({s}({s}))' \\/ (({s}({s}))' /\\ {s}[{s}])]\n", .{ hd.var_name, pn, dop, hd.q_op.?, pn, hd.p_op, pn, hd.var_name, pn }),
+                    .prev => try defs.print(a, "  /\\ {s}' = [{s} \\in {s} |-> {s}({s})]\n", .{ hd.var_name, pn, dop, hd.p_op, pn }),
+                }
+            } else {
+                switch (hd.kind) {
+                    .once => try defs.print(a, "  /\\ {s}' = ({s} \\/ ({s})')\n", .{ hd.var_name, hd.var_name, hd.p_op }),
+                    .historically => try defs.print(a, "  /\\ {s}' = ({s} /\\ ({s})')\n", .{ hd.var_name, hd.var_name, hd.p_op }),
+                    .since => try defs.print(a, "  /\\ {s}' = (({s})' \\/ (({s})' /\\ {s}))\n", .{ hd.var_name, hd.q_op.?, hd.p_op, hd.var_name }),
+                    .prev => try defs.print(a, "  /\\ {s}' = ({s})\n", .{ hd.var_name, hd.p_op }),
+                }
             }
         }
         try defs.append(a, '\n');
@@ -1886,15 +2130,26 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     for (cs.vars) |v| {
         const init_s = if (v.is_table)
             try l.lowerTableExpr(v.init, v.table_key_ty.?, null)
+        else if (v.is_map and v.init.data == .map_lit and v.init.data.map_lit.len > 0)
+            try l.lowerMapLitWithDom(v.init.data.map_lit, l.resolveTypeAlias(v.ty, 0).data.map.k, null)
         else
             try l.lowerExpr(v.init, null);
         try defs.print(a, "  /\\ {s} = {s}\n", .{ v.name, init_s });
     }
     for (l.hist_defs.items) |hd| {
-        switch (hd.kind) {
-            .once, .historically => try defs.print(a, "  /\\ {s} = ({s})\n", .{ hd.var_name, hd.p_op }),
-            .since => try defs.print(a, "  /\\ {s} = ({s})\n", .{ hd.var_name, hd.q_op.? }),
-            .prev => try defs.print(a, "  /\\ {s} = FALSE\n", .{hd.var_name}),
+        if (hd.param_name) |pn| {
+            const dop = hd.dom_op.?;
+            switch (hd.kind) {
+                .once, .historically => try defs.print(a, "  /\\ {s} = [{s} \\in {s} |-> {s}({s})]\n", .{ hd.var_name, pn, dop, hd.p_op, pn }),
+                .since => try defs.print(a, "  /\\ {s} = [{s} \\in {s} |-> {s}({s})]\n", .{ hd.var_name, pn, dop, hd.q_op.?, pn }),
+                .prev => try defs.print(a, "  /\\ {s} = [{s} \\in {s} |-> FALSE]\n", .{ hd.var_name, pn, dop }),
+            }
+        } else {
+            switch (hd.kind) {
+                .once, .historically => try defs.print(a, "  /\\ {s} = ({s})\n", .{ hd.var_name, hd.p_op }),
+                .since => try defs.print(a, "  /\\ {s} = ({s})\n", .{ hd.var_name, hd.q_op.? }),
+                .prev => try defs.print(a, "  /\\ {s} = FALSE\n", .{hd.var_name}),
+            }
         }
     }
     try defs.append(a, '\n');
@@ -1957,6 +2212,18 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             try ex.appendSlice(a, "))");
             try next_disj.append(a, ex.items);
         }
+    }
+
+    // Optional `terminal:` predicate(s): allow stuttering on valid terminal states
+    // while keeping deadlock detection active for all unexpected stuck states!
+    if (cs.terminals.len > 0) {
+        try defs.appendSlice(a, "__tlz_terminal == (");
+        for (cs.terminals, 0..) |tm, i| {
+            if (i > 0) try defs.appendSlice(a, " \\/ ");
+            try defs.print(a, "({s})", .{try l.lowerExpr(tm, null)});
+        }
+        try defs.appendSlice(a, ") /\\ UNCHANGED vars\n\n");
+        try next_disj.append(a, "__tlz_terminal");
     }
 
     // Next
@@ -2185,7 +2452,7 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     }
     var hmons = try a.alloc(HistMonitor, l.hist_defs.items.len);
     for (l.hist_defs.items, 0..) |hd, i| {
-        hmons[i] = .{ .var_name = hd.var_name, .kind = hd.kind, .p_op = hd.p_op, .q_op = hd.q_op };
+        hmons[i] = .{ .var_name = hd.var_name, .kind = hd.kind, .p_op = hd.p_op, .q_op = hd.q_op, .dom_op = hd.dom_op };
     }
 
     return .{

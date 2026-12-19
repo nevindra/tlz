@@ -348,7 +348,7 @@ pub fn verify(a: std.mem.Allocator, io: std.Io, cs: *const T.CheckedSpec, requir
     }
 
     // Anti-narrowing check: whenever a `.tlz.lock` file is active on a `follows` model,
-    // reject unapproved `constraint:` additions even without `--require-lock`.
+    // reject unapproved `constraint:` or `terminal:` additions even without `--require-lock`.
     if (cs.follows != null and cs.constraints.len > 0) {
         return .{
             .ok = false,
@@ -356,6 +356,15 @@ pub fn verify(a: std.mem.Allocator, io: std.Io, cs: *const T.CheckedSpec, requir
             .lock_path = lpath,
             .reason = "unapproved 'constraint:' in model.tlz is rejected when following a locked laws file",
             .tampered_item = "constraint",
+        };
+    }
+    if (cs.follows != null and cs.spec_file.terminals.len > 0) {
+        return .{
+            .ok = false,
+            .locked = true,
+            .lock_path = lpath,
+            .reason = "unapproved 'terminal:' in model.tlz is rejected when following a locked laws file (declare terminal states in LAWS.tlz)",
+            .tampered_item = "terminal",
         };
     }
 

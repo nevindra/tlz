@@ -400,12 +400,23 @@ const Driver = struct {
     }
 
     /// Evaluates state invariants directly on `vals` (returns failing law name, or null).
+    /// Evaluates user business laws before `TypeOK` so bound-violating bugs report the
+    /// clearest domain law name (e.g. `no_oversell`) instead of generic `TypeOK`.
     fn checkInvariants(d: *const Driver, sa: std.mem.Allocator, vals: []const Value, level: u32) !?[]const u8 {
         if (d.p.invariants.len == 0) return null;
         var ic = E.Ctx{ .p = d.p, .a = sa, .cur = vals, .next = &.{}, .level = level };
-        for (d.p.invariants, d.p.invariant_names) |inv, name| {
+        var typeok_idx: ?usize = null;
+        for (d.p.invariants, d.p.invariant_names, 0..) |inv, name, i| {
+            if (std.mem.eql(u8, name, "TypeOK")) {
+                typeok_idx = i;
+                continue;
+            }
             const ok = ic.evalBool(inv, null) catch return null;
             if (!ok) return name;
+        }
+        if (typeok_idx) |ti| {
+            const ok = ic.evalBool(d.p.invariants[ti], null) catch return null;
+            if (!ok) return d.p.invariant_names[ti];
         }
         return null;
     }

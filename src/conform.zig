@@ -1813,6 +1813,48 @@ pub fn updatePastMonitors(
         const q_def = if (hm.q_op) |qn| p.m.findDef(qn) else null;
 
         var ic_cur = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = &.{}, .level = level };
+        if (hm.dom_op) |dop| {
+            const d_def = p.m.findDef(dop) orelse continue;
+            const dom_v = ic_cur.eval(d_def.body, null) catch continue;
+            if (dom_v != .set) continue;
+            const keys = dom_v.set;
+            const vals = try sa.alloc(Value, keys.len);
+            const prev_fn = if (prev) |pv| (if (pv[vi] == .func) pv[vi].func else null) else null;
+            for (keys, 0..) |kv, ki| {
+                var f_cur = E.Frame{ .b = .{ .val = kv }, .next = null };
+                const env_cur: E.Env = &f_cur;
+                if (prev == null) {
+                    const bval: bool = switch (hm.kind) {
+                        .once, .historically => ic_cur.evalBool(p_def.body, env_cur) catch false,
+                        .since => if (q_def) |qd| (ic_cur.evalBool(qd.body, env_cur) catch false) else false,
+                        .prev => false,
+                    };
+                    vals[ki] = .{ .boolean = bval };
+                } else {
+                    const pv = prev.?;
+                    const prev_m: bool = if (prev_fn) |pf| (if (ki < pf.vals.len and pf.vals[ki] == .boolean) pf.vals[ki].boolean else false) else false;
+                    const bval: bool = switch (hm.kind) {
+                        .once => prev_m or (ic_cur.evalBool(p_def.body, env_cur) catch false),
+                        .historically => prev_m and (ic_cur.evalBool(p_def.body, env_cur) catch false),
+                        .since => blk: {
+                            const q_now = if (q_def) |qd| (ic_cur.evalBool(qd.body, env_cur) catch false) else false;
+                            const p_now = ic_cur.evalBool(p_def.body, env_cur) catch false;
+                            break :blk q_now or (p_now and prev_m);
+                        },
+                        .prev => blk: {
+                            var ic_prev = E.Ctx{ .p = p, .a = sa, .cur = pv, .next = &.{}, .level = level };
+                            var f_prev = E.Frame{ .b = .{ .val = kv }, .next = null };
+                            break :blk ic_prev.evalBool(p_def.body, &f_prev) catch false;
+                        },
+                    };
+                    vals[ki] = .{ .boolean = bval };
+                }
+            }
+            const fn_ptr = try sa.create(V.Func);
+            fn_ptr.* = .{ .keys = keys, .vals = vals };
+            cur[vi] = .{ .func = fn_ptr };
+            continue;
+        }
         if (prev == null) {
             const val: bool = switch (hm.kind) {
                 .once, .historically => ic_cur.evalBool(p_def.body, null) catch false,

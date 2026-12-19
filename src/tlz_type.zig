@@ -59,6 +59,7 @@ pub const CheckedSpec = struct {
     laws: []const P.LawDecl,
     witnesses: []const P.WitnessDecl,
     min_checks: []const *P.Expr,
+    terminals: []const *P.Expr,
     constraints: []const *P.Expr,
     views: []const *P.Expr,
     checks: []const P.CheckDecl,
@@ -466,6 +467,7 @@ pub fn check(
     var laws: std.ArrayList(P.LawDecl) = .empty;
     var witnesses: std.ArrayList(P.WitnessDecl) = .empty;
     var min_checks: std.ArrayList(*P.Expr) = .empty;
+    var terminals: std.ArrayList(*P.Expr) = .empty;
 
     if (laws_file) |lf| {
         if (lf.kind != .laws) {
@@ -478,6 +480,7 @@ pub fn check(
         try laws.appendSlice(a, lf.laws);
         try witnesses.appendSlice(a, lf.witnesses);
         try min_checks.appendSlice(a, lf.min_checks);
+        try terminals.appendSlice(a, lf.terminals);
     }
 
     try consts.appendSlice(a, spec_file.consts);
@@ -487,6 +490,7 @@ pub fn check(
     try laws.appendSlice(a, spec_file.laws);
     try witnesses.appendSlice(a, spec_file.witnesses);
     try min_checks.appendSlice(a, spec_file.min_checks);
+    try terminals.appendSlice(a, spec_file.terminals);
 
     for (types.items) |td| {
         try ck.type_map.put(a, td.name, td.ty);
@@ -622,6 +626,7 @@ pub fn check(
         .laws = laws.items,
         .witnesses = witnesses.items,
         .min_checks = min_checks.items,
+        .terminals = terminals.items,
         .constraints = spec_file.constraints,
         .views = spec_file.views,
         .checks = spec_file.checks,

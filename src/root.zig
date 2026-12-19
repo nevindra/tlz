@@ -713,3 +713,102 @@ test "extractActions and guided sim" {
     try std.testing.expect(res.guided);
     try std.testing.expect(res.coverage_buckets > 0);
 }
+
+test "tlz business-logic quick fixes: map-lit strict-pack, for-alias, per-entity once, terminal" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Map literal packing + `for id, r in tbl:` alias mutation + per-entity quantified `once(...)`
+    const rbac_src =
+        \\spec MiniRbac:
+        \\  const User = {:u1, :u2}
+        \\  const Tenant = {:t1}
+        \\  type Id = 1..2
+        \\  type St = :pending | :done | :cancelled
+        \\  type Item = { owner: User, status: St }
+        \\  state:
+        \\    t_of : Map[User, Tenant] = { :u1 => :t1, :u2 => :t1 }
+        \\    items : Table[Id, Item] = {=>}
+        \\    ready : Map[Id, Bool] = { id => false for id in Id }
+        \\  on create(id in Id, u in User):
+        \\    when id not in items
+        \\    items[id] = { owner: u, status: :pending }
+        \\  on mark_ready(id in Id):
+        \\    when id in items and items[id].status == :pending and not ready[id]
+        \\    ready[id] = true
+        \\  on finish(id in Id):
+        \\    when id in items and items[id].status == :pending and ready[id]
+        \\    items[id].status = :done
+        \\  on cancel_all(u in User):
+        \\    when any it in items.values: it.owner == u and it.status == :pending
+        \\    for id, r in items where r.owner == u and r.status == :pending:
+        \\      r.status = :cancelled
+        \\  law done_was_ready:
+        \\    all id in items.keys:
+        \\      items[id].status == :done implies once(id in items.keys and ready[id])
+        \\  check default: User = {:u1, :u2}
+        \\
+    ;
+    var pd: tlz_parse.Diag = .{};
+    const f1 = try tlz_parse.parse(a, rbac_src, &pd);
+    var td: tlz_type.Diag = .{};
+    const cs1 = try tlz_type.check(a, &f1, "MiniRbac.tlz", null, null, &td);
+    var ld: tlz_lower.Diag = .{};
+    const low1 = try tlz_lower.lower(a, &cs1, null, &ld);
+
+    var sp1 = try Spec.loadSource(std.testing.allocator, io, low1.tla_src, low1.cfg_src, .{ .no_deadlock = true });
+    defer sp1.deinit();
+    const res1 = try sp1.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, res1.outcome);
+    try std.testing.expect(res1.distinct > 1);
+    // Verify strict-pack succeeds (map literal + per-entity once monitor both pack cleanly)
+    var c1 = try compile.Compiler.create(a, sp1.program());
+    c1.strict_pack = true;
+    _ = try compile.emit(&c1, false, "MiniRbac.tlz", "MiniRbac.cfg");
+
+    // 2. `terminal:` allows valid terminal states without `-deadlock`, while still catching unexpected deadlocks
+    const term_ok_src =
+        \\spec TermOk:
+        \\  state:
+        \\    s : :init | :done = :init
+        \\  on finish:
+        \\    when s == :init
+        \\    s = :done
+        \\  terminal: s == :done
+        \\
+    ;
+    const f2 = try tlz_parse.parse(a, term_ok_src, &pd);
+    const cs2 = try tlz_type.check(a, &f2, "TermOk.tlz", null, null, &td);
+    const low2 = try tlz_lower.lower(a, &cs2, null, &ld);
+    var sp2 = try Spec.loadSource(std.testing.allocator, io, low2.tla_src, low2.cfg_src, .{ .no_deadlock = false });
+    defer sp2.deinit();
+    const res2 = try sp2.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.ok, res2.outcome);
+    // Ensure `__tlz_terminal` is hidden from MBT/extractActions
+    const acts2 = try eval.extractActions(sp2.program(), a);
+    try std.testing.expectEqual(@as(usize, 1), acts2.len);
+    try std.testing.expectEqualStrings("finish", acts2[0].name);
+
+    const term_dead_src =
+        \\spec TermDead:
+        \\  state:
+        \\    s : :init | :stuck | :done = :init
+        \\  on fail:
+        \\    when s == :init
+        \\    s = :stuck
+        \\  terminal: s == :done
+        \\
+    ;
+    const f3 = try tlz_parse.parse(a, term_dead_src, &pd);
+    const cs3 = try tlz_type.check(a, &f3, "TermDead.tlz", null, null, &td);
+    const low3 = try tlz_lower.lower(a, &cs3, null, &ld);
+    var sp3 = try Spec.loadSource(std.testing.allocator, io, low3.tla_src, low3.cfg_src, .{ .no_deadlock = false });
+    defer sp3.deinit();
+    const res3 = try sp3.runCheck(io, .{ .workers = 1 });
+    try std.testing.expectEqual(check.Outcome.deadlock, res3.outcome);
+}

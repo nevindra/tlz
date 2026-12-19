@@ -225,19 +225,205 @@ fn collectNextActionNames(a: std.mem.Allocator, n: *const ast.Node, out: *std.Ar
 
 // ------------------------------------------------------------------- AST Mutation Generator
 
-fn hasPrime(n: *const ast.Node) bool {
+fn hasPrimeDepth(n: *const ast.Node, depth: u32) bool {
+    if (depth > 12) return false;
     return switch (n.data) {
         .prime => true,
-        .unop => |u| u.op == .unchanged or hasPrime(u.e),
-        .binop => |b| hasPrime(b.l) or hasPrime(b.r),
+        .ident => |id| std.mem.startsWith(u8, id.name, "__tlz_") or
+            (id.ref == .op and id.ref.op.params.len == 0 and hasPrimeDepth(id.ref.op.body, depth + 1)),
+        .app => |ap| std.mem.startsWith(u8, ap.name, "__tlz_"),
+        .unop => |u| u.op == .unchanged or hasPrimeDepth(u.e, depth + 1),
+        .binop => |b| hasPrimeDepth(b.l, depth + 1) or hasPrimeDepth(b.r, depth + 1),
         .conj, .disj, .set_enum, .product, .tuple => |xs| for (xs) |x| {
-            if (hasPrime(x)) break true;
+            if (hasPrimeDepth(x, depth + 1)) break true;
         } else false,
-        .if_ => |x| hasPrime(x.c) or hasPrime(x.t) or hasPrime(x.e),
-        .let => |l| hasPrime(l.body),
-        .exists, .forall => |q| hasPrime(q.body),
+        .if_ => |x| hasPrimeDepth(x.c, depth + 1) or hasPrimeDepth(x.t, depth + 1) or hasPrimeDepth(x.e, depth + 1),
+        .let => |l| hasPrimeDepth(l.body, depth + 1),
+        .exists, .forall => |q| hasPrimeDepth(q.body, depth + 1),
         else => false,
     };
+}
+
+fn hasPrime(n: *const ast.Node) bool {
+    return hasPrimeDepth(n, 0);
+}
+
+/// Detects `.tlz` lowered `k in tbl` -> `((k \in DOMAIN tbl) /\ tbl[k].__present)`.
+/// Returns the target table expression node if matched.
+fn matchTablePresence(n: *const ast.Node) ?struct { key: *const ast.Node, tbl: *const ast.Node } {
+    if (n.data != .conj) return null;
+    const xs = n.data.conj;
+    if (xs.len != 2) return null;
+    if (xs[0].data != .binop or xs[0].data.binop.op != .in) return null;
+    if (xs[0].data.binop.r.data != .unop or xs[0].data.binop.r.data.unop.op != .domain) return null;
+    if (xs[1].data != .dot or !std.mem.eql(u8, xs[1].data.dot.field, "__present")) return null;
+    return .{ .key = xs[0].data.binop.l, .tbl = xs[0].data.binop.r.data.unop.e };
+}
+
+fn isInternalFieldAccess(n: *const ast.Node) bool {
+    return switch (n.data) {
+        .dot => |d| std.mem.eql(u8, d.field, "__present") or std.mem.eql(u8, d.field, "__some"),
+        .ident => |id| std.mem.startsWith(u8, id.name, "__tlz_"),
+        else => false,
+    };
+}
+
+fn usesTableVal(n: *const ast.Node, tbl_name: []const u8, depth: u32) bool {
+    if (depth > 16) return false;
+    return switch (n.data) {
+        .dot => |d| blk: {
+            if (std.mem.eql(u8, d.field, "__val") and d.e.data == .apply and d.e.data.apply.f.data == .ident and std.mem.eql(u8, d.e.data.apply.f.data.ident.name, tbl_name)) {
+                break :blk true;
+            }
+            break :blk usesTableVal(d.e, tbl_name, depth + 1);
+        },
+        .prime => |e| usesTableVal(e, tbl_name, depth + 1),
+        .unop => |u| usesTableVal(u.e, tbl_name, depth + 1),
+        .binop => |b| usesTableVal(b.l, tbl_name, depth + 1) or usesTableVal(b.r, tbl_name, depth + 1),
+        .conj, .disj, .set_enum, .product, .tuple => |xs| for (xs) |x| {
+            if (usesTableVal(x, tbl_name, depth + 1)) break true;
+        } else false,
+        .if_ => |x| usesTableVal(x.c, tbl_name, depth + 1) or usesTableVal(x.t, tbl_name, depth + 1) or usesTableVal(x.e, tbl_name, depth + 1),
+        .let => |l| blk: {
+            for (l.defs) |d| if (usesTableVal(d.body, tbl_name, depth + 1)) break :blk true;
+            break :blk usesTableVal(l.body, tbl_name, depth + 1);
+        },
+        .exists, .forall => |q| usesTableVal(q.body, tbl_name, depth + 1),
+        .apply => |ap| blk: {
+            if (usesTableVal(ap.f, tbl_name, depth + 1)) break :blk true;
+            for (ap.args) |ag| if (usesTableVal(ag, tbl_name, depth + 1)) break :blk true;
+            break :blk false;
+        },
+        .except => |ex| blk: {
+            if (usesTableVal(ex.f, tbl_name, depth + 1)) break :blk true;
+            for (ex.updates) |u| if (usesTableVal(u.val, tbl_name, depth + 1)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Concise surface-friendly pretty-printer for mutated AST expressions.
+fn fmtNodeShort(a: std.mem.Allocator, out: *std.ArrayList(u8), n: *const ast.Node, depth: u32) error{OutOfMemory}!void {
+    if (out.items.len > 72) return;
+    if (depth > 8) {
+        try out.appendSlice(a, "...");
+        return;
+    }
+    if (matchTablePresence(n)) |tp| {
+        try fmtNodeShort(a, out, tp.key, depth + 1);
+        try out.appendSlice(a, " in ");
+        try fmtNodeShort(a, out, tp.tbl, depth + 1);
+        return;
+    }
+    switch (n.data) {
+        .num => |v| try out.print(a, "{d}", .{v}),
+        .str => |s| try out.print(a, ":{s}", .{s.text}),
+        .boolean => |b| try out.appendSlice(a, if (b) "true" else "false"),
+        .ident => |id| try out.appendSlice(a, id.name),
+        .dot => |d| {
+            if (std.mem.eql(u8, d.field, "__val")) {
+                try fmtNodeShort(a, out, d.e, depth + 1);
+            } else {
+                try fmtNodeShort(a, out, d.e, depth + 1);
+                try out.print(a, ".{s}", .{d.field});
+            }
+        },
+        .apply => |ap| {
+            try fmtNodeShort(a, out, ap.f, depth + 1);
+            try out.append(a, '[');
+            for (ap.args, 0..) |ag, i| {
+                if (i > 0) try out.appendSlice(a, ", ");
+                try fmtNodeShort(a, out, ag, depth + 1);
+            }
+            try out.append(a, ']');
+        },
+        .unop => |u| {
+            if (u.op == .lnot) {
+                if (matchTablePresence(u.e)) |tp| {
+                    try fmtNodeShort(a, out, tp.key, depth + 1);
+                    try out.appendSlice(a, " not in ");
+                    try fmtNodeShort(a, out, tp.tbl, depth + 1);
+                    return;
+                }
+                try out.appendSlice(a, "not ");
+                try fmtNodeShort(a, out, u.e, depth + 1);
+            } else if (u.op == .neg) {
+                try out.append(a, '-');
+                try fmtNodeShort(a, out, u.e, depth + 1);
+            } else if (u.op == .domain) {
+                try fmtNodeShort(a, out, u.e, depth + 1);
+                try out.appendSlice(a, ".keys");
+            } else {
+                try fmtNodeShort(a, out, u.e, depth + 1);
+            }
+        },
+        .binop => |b| {
+            try fmtNodeShort(a, out, b.l, depth + 1);
+            const sym = switch (b.op) {
+                .eq => " == ",
+                .neq => " != ",
+                .lt => " < ",
+                .le => " <= ",
+                .gt => " > ",
+                .ge => " >= ",
+                .plus => " + ",
+                .minus => " - ",
+                .times => " * ",
+                .div => " // ",
+                .mod => " % ",
+                .in => " in ",
+                .notin => " not in ",
+                .implies => " implies ",
+                .cup => " | ",
+                .cap => " & ",
+                .setminus => " - ",
+                else => " op ",
+            };
+            try out.appendSlice(a, sym);
+            try fmtNodeShort(a, out, b.r, depth + 1);
+        },
+        .conj => |xs| {
+            for (xs, 0..) |x, i| {
+                if (i > 0) try out.appendSlice(a, " and ");
+                try fmtNodeShort(a, out, x, depth + 1);
+            }
+        },
+        .disj => |xs| {
+            for (xs, 0..) |x, i| {
+                if (i > 0) try out.appendSlice(a, " or ");
+                try fmtNodeShort(a, out, x, depth + 1);
+            }
+        },
+        .set_enum => |xs| {
+            try out.append(a, '{');
+            for (xs, 0..) |x, i| {
+                if (i > 0) try out.appendSlice(a, ", ");
+                try fmtNodeShort(a, out, x, depth + 1);
+            }
+            try out.append(a, '}');
+        },
+        .app => |ap| {
+            try out.appendSlice(a, ap.name);
+            try out.append(a, '(');
+            for (ap.args, 0..) |ag, i| {
+                if (i > 0) try out.appendSlice(a, ", ");
+                try fmtNodeShort(a, out, ag, depth + 1);
+            }
+            try out.append(a, ')');
+        },
+        else => try out.appendSlice(a, "<expr>"),
+    }
+}
+
+fn shortExprStr(a: std.mem.Allocator, n: *const ast.Node) error{OutOfMemory}![]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    try fmtNodeShort(a, &buf, n, 0);
+    if (buf.items.len > 72) {
+        buf.shrinkRetainingCapacity(69);
+        try buf.appendSlice(a, "...");
+    }
+    return buf.items;
 }
 
 fn flipBinop(op: ast.Binop) ?struct { new_op: ast.Binop, desc: []const u8 } {
@@ -299,6 +485,7 @@ fn evalConstBool(pr: *const prep.Prep, n: *const ast.Node, depth: u32) ?bool {
 fn collectMutantSites(
     a: std.mem.Allocator,
     pr: *const prep.Prep,
+    branch_root: *const ast.Node,
     n: *const ast.Node,
     action_name: []const u8,
     out: *std.ArrayList(Site),
@@ -306,31 +493,63 @@ fn collectMutantSites(
     depth: u32,
 ) !void {
     if (out.items.len >= limit or depth > 16) return;
+    if (isInternalFieldAccess(n)) return;
     switch (n.data) {
         .conj => |xs| {
+            // Never split or recurse into lowered `k in tbl` (`(k \in DOMAIN tbl) /\ tbl[k].__present`).
+            if (matchTablePresence(n) != null) return;
             for (xs) |x| {
                 if (out.items.len >= limit) return;
+                if (isInternalFieldAccess(x)) continue;
+                // Skip flattened `k \in DOMAIN tbl` half of lowered `k in tbl` when `tbl[...].__val` is used.
+                if (x.data == .binop and x.data.binop.op == .in and x.data.binop.r.data == .unop and x.data.binop.r.data.unop.op == .domain) {
+                    const tbl_e = x.data.binop.r.data.unop.e;
+                    if (tbl_e.data == .ident and usesTableVal(branch_root, tbl_e.data.ident.name, 0)) continue;
+                }
+                // Handle lowered `k in tbl` presence guard as a single surface unit; skip if
+                // the enclosing branch unconditionally dereferences `tbl[...].__val` (which would
+                // only produce a spurious `record has no field __val` eval-error).
+                if (matchTablePresence(x)) |tp| {
+                    const derefs_val = tp.tbl.data == .ident and usesTableVal(branch_root, tp.tbl.data.ident.name, 0);
+                    if (!derefs_val and evalConstBool(pr, x, 0) == null) {
+                        const tr = try a.create(ast.Node);
+                        tr.* = .{ .line = x.line, .data = .{ .boolean = true } };
+                        const expr_s = try shortExprStr(a, x);
+                        try out.append(a, .{
+                            .target = x,
+                            .replacement = tr,
+                            .action = action_name,
+                            .kind = "drop-guard",
+                            .desc = try std.fmt.allocPrint(a, "drop guard: {s}", .{expr_s}),
+                            .line = x.line,
+                        });
+                    }
+                    continue;
+                }
                 // Pure guard conjunct (no primes / UNCHANGED, not a static constant) -> drop guard (replace with TRUE)
                 if (!hasPrime(x) and x.data != .boolean and evalConstBool(pr, x, 0) == null) {
                     const tr = try a.create(ast.Node);
                     tr.* = .{ .line = x.line, .data = .{ .boolean = true } };
+                    const expr_s = try shortExprStr(a, x);
                     try out.append(a, .{
                         .target = x,
                         .replacement = tr,
                         .action = action_name,
                         .kind = "drop-guard",
-                        .desc = "drop guard conjunct (replace with TRUE)",
+                        .desc = try std.fmt.allocPrint(a, "drop guard: {s}", .{expr_s}),
                         .line = x.line,
                     });
                 }
-                try collectMutantSites(a, pr, x, action_name, out, limit, depth + 1);
+                // Don't recurse inside `~(k in tbl)` internal presence wrapper
+                if (x.data == .unop and x.data.unop.op == .lnot and matchTablePresence(x.data.unop.e) != null) continue;
+                try collectMutantSites(a, pr, branch_root, x, action_name, out, limit, depth + 1);
             }
         },
-        .disj => |xs| for (xs) |x| try collectMutantSites(a, pr, x, action_name, out, limit, depth + 1),
-        .exists => |q| try collectMutantSites(a, pr, q.body, action_name, out, limit, depth + 1),
+        .disj => |xs| for (xs) |x| try collectMutantSites(a, pr, branch_root, x, action_name, out, limit, depth + 1),
+        .exists => |q| try collectMutantSites(a, pr, branch_root, q.body, action_name, out, limit, depth + 1),
         .let => |l| {
-            for (l.defs) |d| try collectMutantSites(a, pr, d.body, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, pr, l.body, action_name, out, limit, depth + 1);
+            for (l.defs) |d| try collectMutantSites(a, pr, branch_root, d.body, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, branch_root, l.body, action_name, out, limit, depth + 1);
         },
         .if_ => |x| {
             // Skip unreachable constant-folded branches (e.g. `if FeatureFlag then ... else ...`
@@ -338,33 +557,34 @@ fn collectMutantSites(
             // spurious surviving mutants.
             if (evalConstBool(pr, x.c, 0)) |cb| {
                 if (cb) {
-                    try collectMutantSites(a, pr, x.t, action_name, out, limit, depth + 1);
+                    try collectMutantSites(a, pr, branch_root, x.t, action_name, out, limit, depth + 1);
                 } else {
-                    try collectMutantSites(a, pr, x.e, action_name, out, limit, depth + 1);
+                    try collectMutantSites(a, pr, branch_root, x.e, action_name, out, limit, depth + 1);
                 }
                 return;
             }
-            try collectMutantSites(a, pr, x.c, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, pr, x.t, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, pr, x.e, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, branch_root, x.c, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, branch_root, x.t, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, branch_root, x.e, action_name, out, limit, depth + 1);
         },
         .binop => |b| {
             if (flipBinop(b.op)) |fl| {
                 if (out.items.len < limit) {
                     const repl = try a.create(ast.Node);
                     repl.* = .{ .line = n.line, .data = .{ .binop = .{ .op = fl.new_op, .l = b.l, .r = b.r } } };
+                    const expr_s = try shortExprStr(a, n);
                     try out.append(a, .{
                         .target = n,
                         .replacement = repl,
                         .action = action_name,
                         .kind = "flip-op",
-                        .desc = fl.desc,
+                        .desc = try std.fmt.allocPrint(a, "{s} in `{s}`", .{ fl.desc, expr_s }),
                         .line = n.line,
                     });
                 }
             }
-            try collectMutantSites(a, pr, b.l, action_name, out, limit, depth + 1);
-            try collectMutantSites(a, pr, b.r, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, branch_root, b.l, action_name, out, limit, depth + 1);
+            try collectMutantSites(a, pr, branch_root, b.r, action_name, out, limit, depth + 1);
         },
         else => {},
     }
@@ -479,7 +699,8 @@ fn generateMutants(a: std.mem.Allocator, pr: *prep.Prep, max_mutants: usize) ![]
             expanded.data.disj;
         for (expanded.data.disj, 0..) |branch, bi| {
             const aname = if (bi < orig_disj.len) branchName(orig_disj[bi]) else "Next";
-            try collectMutantSites(a, pr, branch, aname, &sites, max_mutants, 0);
+            if (std.mem.startsWith(u8, aname, "__tlz_")) continue;
+            try collectMutantSites(a, pr, branch, branch, aname, &sites, max_mutants, 0);
         }
     } else {
         const orig_root = if (pr.p.next.data == .ident and pr.p.next.data.ident.ref == .op)
@@ -487,7 +708,9 @@ fn generateMutants(a: std.mem.Allocator, pr: *prep.Prep, max_mutants: usize) ![]
         else
             pr.p.next;
         const aname = branchName(orig_root);
-        try collectMutantSites(a, pr, expanded, aname, &sites, max_mutants, 0);
+        if (!std.mem.startsWith(u8, aname, "__tlz_")) {
+            try collectMutantSites(a, pr, expanded, expanded, aname, &sites, max_mutants, 0);
+        }
     }
 
     var out = try a.alloc(MutantSpec, sites.items.len);

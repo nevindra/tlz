@@ -36,6 +36,7 @@ pub const File = struct {
     laws: []const LawDecl = &.{},
     witnesses: []const WitnessDecl = &.{},
     min_checks: []const *Expr = &.{},
+    terminals: []const *Expr = &.{},
     constraints: []const *Expr = &.{},
     views: []const *Expr = &.{},
     checks: []const CheckDecl = &.{},
@@ -369,6 +370,7 @@ const TokTag = enum {
     kw_law,
     kw_witness,
     kw_min_check,
+    kw_terminal,
     kw_constraint,
     kw_view,
     kw_check,
@@ -433,6 +435,7 @@ fn keywordTag(s: []const u8) TokTag {
         .{ "law", .kw_law },
         .{ "witness", .kw_witness },
         .{ "min_check", .kw_min_check },
+        .{ "terminal", .kw_terminal },
         .{ "constraint", .kw_constraint },
         .{ "view", .kw_view },
         .{ "check", .kw_check },
@@ -865,6 +868,7 @@ const Parser = struct {
         var laws: std.ArrayList(LawDecl) = .empty;
         var witnesses: std.ArrayList(WitnessDecl) = .empty;
         var min_checks: std.ArrayList(*Expr) = .empty;
+        var terminals: std.ArrayList(*Expr) = .empty;
         var constraints: std.ArrayList(*Expr) = .empty;
         var views: std.ArrayList(*Expr) = .empty;
         var checks: std.ArrayList(CheckDecl) = .empty;
@@ -938,6 +942,11 @@ const Parser = struct {
                     _ = try p.expect(.colon, "':'");
                     try min_checks.append(p.a, try p.parseExprOrBlock());
                 },
+                .kw_terminal => {
+                    _ = p.adv();
+                    _ = try p.expect(.colon, "':'");
+                    try terminals.append(p.a, try p.parseExprOrBlock());
+                },
                 .kw_constraint => {
                     if (kind == .laws) return p.fail(t, "'constraint:' is only allowed inside 'spec'", .{});
                     _ = p.adv();
@@ -981,6 +990,7 @@ const Parser = struct {
             .laws = laws.items,
             .witnesses = witnesses.items,
             .min_checks = min_checks.items,
+            .terminals = terminals.items,
             .constraints = constraints.items,
             .views = views.items,
             .checks = checks.items,
@@ -2109,6 +2119,11 @@ pub fn formatFile(a: std.mem.Allocator, f: *const File) ![]const u8 {
     for (f.min_checks) |mc| {
         try out.appendSlice(a, "\n  min_check:\n    ");
         try fmtExpr(a, &out, mc);
+        try out.append(a, '\n');
+    }
+    for (f.terminals) |tm| {
+        try out.appendSlice(a, "\n  terminal:\n    ");
+        try fmtExpr(a, &out, tm);
         try out.append(a, '\n');
     }
     for (f.constraints) |cs| {
