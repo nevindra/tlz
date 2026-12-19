@@ -610,6 +610,8 @@ fn runInterp(
             switch (res.prop_kind) {
                 .action_box => try w.print("Error: Action property {s} is violated.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
                 .init_pred => try w.print("Error: Property {s} is violated by the initial state.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
+                .recoverable => try w.print("Error: Recoverability property {s} is violated (unrecoverable state reached).\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
+                .within_leadsto, .within_eventually => try w.print("Error: Step-bounded deadline property {s} is violated.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
                 else => try w.print("Error: Temporal properties were violated.\nProperty {s} is violated.\n\nError: The following behavior constitutes a counter-example:\n\n", .{res.bad_invariant}),
             }
             if (o.trace_diff) {

@@ -30,6 +30,9 @@ pub const Builtin = enum {
     concat, // s \o t
     cdot, // A \cdot B (action composition)
     none_of, // CHOOSE x : x \notin S (unbounded): a value not in S
+    tlz_recoverable, // TLZ_RECOVERABLE(P): branching-time AG EF P (#91)
+    tlz_within_leadsto, // TLZ_WITHIN_LEADSTO(k, P, Q): step-bounded P ~> Q (#91)
+    tlz_within_eventually, // TLZ_WITHIN_EVENTUALLY(k, Q): step-bounded <>Q (#91)
 };
 
 pub const Ref = union(enum) {

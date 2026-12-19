@@ -270,6 +270,7 @@ pub const Expr = struct {
         field: struct { target: *Expr, name: []const u8 },
         index: struct { target: *Expr, idx: *Expr },
         match_expr: struct { scrutinee: *Expr, arms: []const MatchExprArm },
+        within: struct { bound: u32, body: *Expr },
     };
 };
 
@@ -1565,6 +1566,17 @@ const Parser = struct {
 
     fn parseExpr(p: *Parser) Err!*Expr {
         const t = p.peek();
+        if (t.tag == .ident and std.mem.eql(u8, t.text, "within") and p.peekAt(1).tag == .lparen) {
+            _ = p.adv(); // within
+            _ = p.adv(); // (
+            const num_tok = try p.expect(.number, "step bound integer in within(k)");
+            const k = std.fmt.parseInt(u32, num_tok.text, 10) catch
+                return p.fail(num_tok, "within(...) bound must be a non-negative integer", .{});
+            _ = try p.expect(.rparen, "')'");
+            _ = try p.expect(.colon, "':' after within(k)");
+            const body = try p.parseExprOrBlock();
+            return p.mkExpr(t, .{ .within = .{ .bound = k, .body = body } });
+        }
         if (t.tag == .kw_if) {
             _ = p.adv();
             const c = try p.parseExpr();
@@ -2421,6 +2433,10 @@ pub fn fmtExpr(a: std.mem.Allocator, out: *std.ArrayList(u8), e: *const Expr) er
                 try out.appendSlice(a, ": ");
                 try fmtExpr(a, out, arm.body);
             }
+        },
+        .within => |w| {
+            try out.print(a, "within({d}): ", .{w.bound});
+            try fmtExpr(a, out, w.body);
         },
     }
 }

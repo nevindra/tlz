@@ -328,6 +328,7 @@ const Driver = struct {
     nvars: usize,
     trail: []u32,
     same: []bool,
+    within: conform.WithinMonitor = .{},
 
     fn isBucketNew(d: *const Driver, bucket: u16) bool {
         return (d.cov_bitmap[bucket >> 6] & (@as(u64, 1) << @intCast(bucket & 63))) == 0;
@@ -419,7 +420,7 @@ const Driver = struct {
 
     /// Overlays observable JSON returned by the app onto `base_vals` so business laws
     /// can be evaluated directly on the real app's state even when the app diverged from `model.tlz`.
-    fn overlayAppState(d: *const Driver, sa: std.mem.Allocator, base_vals: []const Value, state_j: J) !?[]const Value {
+    fn overlayAppState(d: *const Driver, sa: std.mem.Allocator, base_vals: []const Value, state_j: J) !?[]Value {
         if (state_j != .object) return null;
         const out = try sa.dupe(Value, base_vals);
         var it = state_j.object.iterator();
@@ -484,14 +485,25 @@ const Driver = struct {
         d.recordObservedFields(stj);
 
         // 1. Direct law check on returned observable state.
+        d.within.reset();
+        const surface_opt = if (d.pr.surface) |*sm| sm else null;
         const app_vals = (try d.overlayAppState(sa, d.init_states[0], stj)) orelse null;
         if (app_vals) |av| {
+            try conform.updatePastMonitors(d.p, surface_opt, sa, null, av, 1);
             if (try d.checkInvariants(sa, av, 1)) |bad_law| {
                 return .{
                     .ok = false,
                     .app_state = av,
                     .fail_sig = .{ .kind = .invariant, .name = bad_law },
                     .fail_msg = try std.fmt.allocPrint(sa, "initial state returned by app violates law '{s}'", .{bad_law}),
+                };
+            }
+            if (try d.within.observe(d.p, &d.pr.live, sa, null, av, 1)) |bad_within| {
+                return .{
+                    .ok = false,
+                    .app_state = av,
+                    .fail_sig = .{ .kind = .action_property, .name = bad_within },
+                    .fail_msg = try std.fmt.allocPrint(sa, "initial state violates step-bounded law '{s}'", .{bad_within}),
                 };
             }
         }
@@ -1060,9 +1072,11 @@ const Driver = struct {
         };
         if (record_cov) d.recordObservedFields(stj);
 
-        // LIVE DUAL-CHECK #1: Evaluate LAWS (state invariants + `always_step`) directly on app's observable state!
+        // LIVE DUAL-CHECK #1: Evaluate LAWS (state invariants + past-time + `always_step` + `within(k)`) directly on app's observable state!
+        const surface_opt = if (d.pr.surface) |*sm| sm else null;
         const app_vals = (try d.overlayAppState(sa, cur_model, stj)) orelse null;
         if (app_vals) |av| {
+            try conform.updatePastMonitors(d.p, surface_opt, sa, prev_app, av, level + 1);
             if (try d.checkInvariants(sa, av, level + 1)) |bad_law| {
                 return .{
                     .ok = false,
@@ -1077,6 +1091,14 @@ const Driver = struct {
                     .app_vals = av,
                     .fail_sig = .{ .kind = .action_property, .name = bad_prop },
                     .fail_msg = try std.fmt.allocPrint(sa, "transition {s}({s}) violates step law '{s}'", .{ action_name, args_json, bad_prop }),
+                };
+            }
+            if (try d.within.observe(d.p, &d.pr.live, sa, prev_app, av, level + 1)) |bad_within| {
+                return .{
+                    .ok = false,
+                    .app_vals = av,
+                    .fail_sig = .{ .kind = .action_property, .name = bad_within },
+                    .fail_msg = try std.fmt.allocPrint(sa, "transition {s}({s}) violates step-bounded deadline law '{s}'", .{ action_name, args_json, bad_within }),
                 };
             }
         }
@@ -1539,6 +1561,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         .nvars = nvars,
         .trail = trail,
         .same = same,
+        .within = try conform.WithinMonitor.init(a, &pr.live),
     };
 
     // In `--guided` mode, precompute short model prefixes for witnesses (bounded to 15k states / 0.5s)

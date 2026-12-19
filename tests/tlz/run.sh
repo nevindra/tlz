@@ -631,4 +631,150 @@ dis = [x["action"] for x in d["disabledActions"]]
 assert "checkout" not in dis and "fulfill" in dis, dis
 ' "$st_h" "$st_0"
 
+echo "[12/12] Testing #91 past-time (once/historically/since/prev), AG EF (recoverable), and within(k) in BFS, compiled, conform & mbt..."
+mkdir -p "$TMP/i91_past" "$TMP/i91_rec" "$TMP/i91_within"
+cat > "$TMP/i91_past/PastOk.tlz" <<'EOF'
+spec PastOk:
+  state:
+    status : :draft | :reviewed | :frozen | :published = :draft
+    debt : 0..10 = 0
+  on review:
+    when status == :draft
+    status = :reviewed
+  on freeze:
+    when status == :reviewed
+    status = :frozen
+  on publish:
+    when status == :frozen
+    status = :published
+  on spend:
+    when debt < 5
+    debt += 1
+  law reviewed_before_publish:
+    status == :published implies once(status == :reviewed)
+  law frozen_since_review:
+    status == :published implies since(status == :frozen or status == :published, status == :reviewed)
+  law never_exceeded_cap:
+    historically(debt <= 5)
+  law prev_check:
+    status == :published implies (prev(status == :frozen) or prev(status == :published))
+EOF
+"$TLZ" fmt "$TMP/i91_past/PastOk.tlz" > "$TMP/i91_past/PastOk.fmt.tlz"
+"$TLZ" lock -json "$TMP/i91_past/PastOk.tlz" | python3 -c 'import sys,json; d=json.load(sys.stdin); assert d["status"]=="ok" and d["laws"]==4'
+j_p1=$("$TLZ" check -json -deadlock -interp --require-lock "$TMP/i91_past/PastOk.tlz" | tail -1)
+j_p2=$("$TLZ" check -json -deadlock -compiled --strict-pack --require-lock "$TMP/i91_past/PastOk.tlz" | tail -1)
+python3 -c '
+import sys, json
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert a["status"] == "ok" and b["status"] == "ok" and b["path"] == "compiled"
+assert a["distinct"] == b["distinct"] == 34 and a["generated"] == b["generated"] == 52
+' "$j_p1" "$j_p2"
+
+cat > "$TMP/i91_rec/RecBad.tlz" <<'EOF'
+spec RecBad:
+  state:
+    health : :healthy | :degraded | :wedged = :healthy
+  on degrade:
+    when health == :healthy
+    health = :degraded
+  on recover:
+    when health == :degraded
+    health = :healthy
+  on wedge:
+    when health == :degraded
+    health = :wedged
+  on spin:
+    when health == :wedged
+    noop
+  law always_recoverable:
+    always recoverable(health == :healthy)
+EOF
+set +e
+j_ri=$("$TLZ" check -json -deadlock -interp "$TMP/i91_rec/RecBad.tlz" | tail -1); rc_ri=$?
+j_rc=$("$TLZ" check -json -deadlock -compiled "$TMP/i91_rec/RecBad.tlz" | tail -1); rc_rc=$?
+set -e
+test "$rc_ri" -eq 13 && test "$rc_rc" -eq 13
+python3 -c '
+import sys, json
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert a["status"] == "liveness" and b["status"] == "liveness" and b["path"] == "compiled"
+assert a["name"] == b["name"] == "always_recoverable"
+assert len(a["trace"]) == len(b["trace"]) == 3 and b["trace"][-1]["state"]["health"] == "wedged"
+' "$j_ri" "$j_rc"
+
+cat > "$TMP/i91_within/WithinOk.tlz" <<'EOF'
+spec WithinOk:
+  state:
+    phase : :idle | :req | :step1 | :step2 | :done = :idle
+  on start:
+    when phase == :idle
+    phase = :req
+  on s1:
+    when phase == :req
+    phase = :step1
+  on s2:
+    when phase == :step1
+    phase = :step2
+  on finish:
+    when phase == :step2
+    phase = :done
+  on reset:
+    when phase == :done
+    phase = :idle
+  law within3_ok:
+    within(3): (phase == :req) ~> (phase == :done)
+  law ev4_ok:
+    within(4): eventually phase == :done
+EOF
+cat > "$TMP/i91_within/WithinBad.tlz" <<'EOF'
+spec WithinBad:
+  state:
+    phase : :idle | :req | :step1 | :step2 | :done = :idle
+  on start:
+    when phase == :idle
+    phase = :req
+  on s1:
+    when phase == :req
+    phase = :step1
+  on s2:
+    when phase == :step1
+    phase = :step2
+  on finish:
+    when phase == :step2
+    phase = :done
+  on reset:
+    when phase == :done
+    phase = :idle
+  law within2_bad:
+    within(2): (phase == :req) ~> (phase == :done)
+EOF
+j_wi=$("$TLZ" check -json -deadlock -interp "$TMP/i91_within/WithinOk.tlz" | tail -1)
+j_wc=$("$TLZ" check -json -deadlock -compiled "$TMP/i91_within/WithinOk.tlz" | tail -1)
+python3 -c 'import sys,json; a,b=json.loads(sys.argv[1]),json.loads(sys.argv[2]); assert a["status"]=="ok" and b["status"]=="ok" and b["path"]=="compiled"' "$j_wi" "$j_wc"
+set +e
+j_wbi=$("$TLZ" check -json -deadlock -interp "$TMP/i91_within/WithinBad.tlz" | tail -1); rc_wbi=$?
+j_wbc=$("$TLZ" check -json -deadlock -compiled "$TMP/i91_within/WithinBad.tlz" | tail -1); rc_wbc=$?
+set -e
+test "$rc_wbi" -eq 13 && test "$rc_wbc" -eq 13
+python3 -c '
+import sys, json
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+assert a["status"] == "liveness" and b["status"] == "liveness" and a["name"] == b["name"] == "within2_bad"
+assert a["loopTo"] == -1 and b["loopTo"] == -1 and len(a["trace"]) == len(b["trace"])
+' "$j_wbi" "$j_wbc"
+
+cat > "$TMP/i91_within/tr.jsonl" <<'EOF'
+{"state":{"phase":"idle"}}
+{"action":"start","state":{"phase":"req"}}
+{"action":"s1","state":{"phase":"step1"}}
+{"action":"s2","state":{"phase":"step2"}}
+{"action":"finish","state":{"phase":"done"}}
+EOF
+"$TLZ" conform -json -trace "$TMP/i91_within/tr.jsonl" "$TMP/i91_within/WithinOk.tlz" | python3 -c 'import sys,json; assert json.load(sys.stdin)["status"]=="conforms"'
+set +e
+j_cbad=$("$TLZ" conform -json -trace "$TMP/i91_within/tr.jsonl" "$TMP/i91_within/WithinBad.tlz" | tail -1); rc_cb=$?
+set -e
+test "$rc_cb" -eq 13
+python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="action-property" and d["name"]=="within2_bad", d' "$j_cbad"
+
 echo "ALL .tlz v0.7.0 END-TO-END TESTS PASSED!"

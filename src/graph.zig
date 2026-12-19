@@ -26,6 +26,9 @@ pub const Kind = enum {
     init_pred, // p, in the initial states
     action_box, // [][A]_v
     tableau, // any other formula: the automaton auts[aut] of its negation
+    recoverable, // AG EF p: every reachable state can still reach a p-state (#91)
+    within_leadsto, // within(bound): p ~> q in <= bound non-stuttering steps (#91)
+    within_eventually, // within(bound): <>q from init in <= bound non-stuttering steps (#91)
 };
 
 pub const Prop = struct {
@@ -35,6 +38,7 @@ pub const Prop = struct {
     q: u32 = 0,
     act: u32 = 0,
     aut: u32 = 0,
+    bound: u32 = 0,
 };
 
 /// A literal of an automaton node: state predicate `idx` (in the state), bit
@@ -242,6 +246,8 @@ pub const Lasso = struct {
     cycle: []u32,
     /// the cycle is the entry state stuttering forever
     stutter: bool,
+    /// finite counterexample trace (e.g. step-bounded deadline exceeded; no loop)
+    finite: bool = false,
 };
 
 pub const Verdict = union(enum) {
@@ -669,9 +675,241 @@ pub fn analyzeAll(g: *const Graph, strong: []const bool, cond: u64, props: []con
                 if (try s.findFair(inits.items, allowed, require)) |l| return .{ .lasso = .{ .prop = prop, .l = l } };
             },
             .tableau => if (try product(g, strong, cond, &auts[pr.aut], expanded)) |l| return .{ .lasso = .{ .prop = prop, .l = l } },
+            .recoverable => {
+                if (expanded != null) continue; // branching-time AG EF requires the complete state graph
+                if (try checkRecoverable(g, pr.p)) |bad_u| return .{ .bad = .{ .prop = prop, .node = bad_u } };
+            },
+            .within_leadsto, .within_eventually => {
+                if (expanded != null) continue; // step-bounded deadline requires the complete state graph
+                if (try checkWithin(g, pr.kind, pr.p, pr.q, pr.bound)) |l| return .{ .lasso = .{ .prop = prop, .l = l } };
+            },
         }
     }
     return .ok;
+}
+
+/// Branching-time recoverability (`AG EF P`) in $O(|V| + |E|)$ over the explored graph.
+/// Returns the reachable unrecoverable state closest to `init`, or null if all states can reach `P`.
+fn checkRecoverable(g: *const Graph, p_idx: u32) !?u32 {
+    const n: usize = g.n;
+    if (n == 0) return null;
+
+    // 1. Build reverse adjacency list in O(|V| + |E|).
+    const rev_off = try zeros(u32, n + 1);
+    defer pa.free(rev_off);
+    for (0..n) |u| {
+        for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+            rev_off[v + 1] += 1;
+        }
+    }
+    for (0..n) |i| rev_off[i + 1] += rev_off[i];
+    const rev_src = try pa.alloc(u32, rev_off[n]);
+    defer pa.free(rev_src);
+    const cur_pos = try pa.dupe(u32, rev_off[0..n]);
+    defer pa.free(cur_pos);
+    for (0..n) |u| {
+        for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+            rev_src[cur_pos[v]] = @intCast(u);
+            cur_pos[v] += 1;
+        }
+    }
+
+    // 2. Reverse BFS from all states satisfying P.
+    const can_recover = try zeros(bool, n);
+    defer pa.free(can_recover);
+    var q: std.ArrayList(u32) = .empty;
+    defer q.deinit(pa);
+    for (0..n) |u| {
+        if (g.pred(u, p_idx)) {
+            can_recover[u] = true;
+            try q.append(pa, @intCast(u));
+        }
+    }
+    var head: usize = 0;
+    while (head < q.items.len) : (head += 1) {
+        const v = q.items[head];
+        for (rev_src[rev_off[v]..rev_off[v + 1]]) |u| {
+            if (!can_recover[u]) {
+                can_recover[u] = true;
+                try q.append(pa, u);
+            }
+        }
+    }
+
+    // 3. Forward BFS from init to pick the shortest-trace unrecoverable witness.
+    const seen = try zeros(bool, n);
+    defer pa.free(seen);
+    q.clearRetainingCapacity();
+    for (g.init, 0..) |b, u| if (b) {
+        if (!can_recover[u]) return @intCast(u);
+        seen[u] = true;
+        try q.append(pa, @intCast(u));
+    };
+    head = 0;
+    while (head < q.items.len) : (head += 1) {
+        const u = q.items[head];
+        for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+            if (seen[v]) continue;
+            if (!can_recover[v]) return v;
+            seen[v] = true;
+            try q.append(pa, v);
+        }
+    }
+    return null;
+}
+
+/// Step-bounded deadline (`within(k): P ~> Q` / `within(k): eventually Q`) over
+/// non-stuttering transitions in $O(k \cdot |E|)$ with zero extra bytes in `State`.
+fn checkWithin(g: *const Graph, kind: Kind, p_idx: u32, q_idx: u32, k: u32) !?Lasso {
+    const n: usize = g.n;
+    if (n == 0) return null;
+
+    // 1. Forward BFS from init to order all reachable states by distance from init.
+    const reach_order = try pa.alloc(u32, n);
+    defer pa.free(reach_order);
+    const seen = try zeros(bool, n);
+    defer pa.free(seen);
+    var rlen: usize = 0;
+    for (g.init, 0..) |b, u| if (b) {
+        seen[u] = true;
+        reach_order[rlen] = @intCast(u);
+        rlen += 1;
+    };
+    var head: usize = 0;
+    while (head < rlen) : (head += 1) {
+        const u = reach_order[head];
+        for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+            if (!seen[v]) {
+                seen[v] = true;
+                reach_order[rlen] = v;
+                rlen += 1;
+            }
+        }
+    }
+
+    // 2. Identify states avoiding Q (`avoid`) and stuck states (avoiding Q with no non-stuttering exit).
+    const avoid = try zeros(bool, n);
+    defer pa.free(avoid);
+    const has_nonstutter = try zeros(bool, n);
+    defer pa.free(has_nonstutter);
+    for (0..n) |u| {
+        avoid[u] = !g.pred(u, q_idx);
+        for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+            if (v != u) {
+                has_nonstutter[u] = true;
+                break;
+            }
+        }
+    }
+
+    // 3. Reverse bounded DP (k passes):
+    //    `layers[d]` bit u = 1 iff there is a non-stuttering path of length d from u staying inside `avoid`.
+    //    `within(k)` is violated iff a start state u0 has a non-stuttering path u0 -> u1 -> ... -> u_k
+    //    of length k where all k+1 states avoid Q (or reaches a stuck ~Q state in < k steps).
+    const words = (n + 63) / 64;
+    const layers = try zeros(u64, (@as(usize, k) + 1) * words);
+    defer pa.free(layers);
+
+    // Layer 0: every avoid state has a 0-step path avoiding Q.
+    for (0..n) |u| {
+        if (avoid[u]) layers[u / 64] |= @as(u64, 1) << @intCast(u % 64);
+    }
+
+    const stuck_next = try pa.alloc(u32, n);
+    defer pa.free(stuck_next);
+    @memset(stuck_next, unreached);
+    const stuck_layer = try zeros(bool, n);
+    defer pa.free(stuck_layer);
+    for (0..n) |u| {
+        if (avoid[u] and !has_nonstutter[u]) stuck_layer[u] = true;
+    }
+
+    // Propagate stuck reachability backward up to k steps so we catch dead-end avoiding Q before k steps.
+    const stuck_prev = try zeros(bool, n);
+    defer pa.free(stuck_prev);
+    for (0..@as(usize, k)) |_| {
+        @memcpy(stuck_prev, stuck_layer);
+        for (0..n) |u| {
+            if (!avoid[u] or stuck_layer[u]) continue;
+            for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+                if (v != u and stuck_prev[v]) {
+                    stuck_layer[u] = true;
+                    stuck_next[u] = v;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Propagate length-k avoiding paths.
+    var d: usize = 1;
+    while (d <= @as(usize, k)) : (d += 1) {
+        const prev_off = (d - 1) * words;
+        const cur_off = d * words;
+        for (0..n) |u| {
+            if (!avoid[u]) continue;
+            for (g.targets[g.offsets[u]..g.offsets[u + 1]]) |v| {
+                if (v == u) continue;
+                if ((layers[prev_off + v / 64] >> @intCast(v % 64)) & 1 != 0) {
+                    layers[cur_off + u / 64] |= @as(u64, 1) << @intCast(u % 64);
+                    break;
+                }
+            }
+        }
+    }
+
+    // 4. Find the reachable start state closest to init that violates the deadline.
+    const top_off = @as(usize, k) * words;
+    for (reach_order[0..rlen]) |start_u| {
+        const is_start = switch (kind) {
+            .within_leadsto => g.pred(start_u, p_idx),
+            .within_eventually => g.init[start_u],
+            else => false,
+        };
+        if (!is_start or !avoid[start_u]) continue;
+
+        const exceeds_k = (layers[top_off + start_u / 64] >> @intCast(start_u % 64)) & 1 != 0;
+        if (exceeds_k) {
+            const via = try pa.alloc(u32, @as(usize, k) + 1);
+            via[0] = start_u;
+            var cur = start_u;
+            var rem: usize = @as(usize, k);
+            var pos: usize = 1;
+            while (rem > 0) : ({
+                rem -= 1;
+                pos += 1;
+            }) {
+                const need_off = (rem - 1) * words;
+                var next_u: u32 = cur;
+                for (g.targets[g.offsets[cur]..g.offsets[cur + 1]]) |v| {
+                    if (v != cur and ((layers[need_off + v / 64] >> @intCast(v % 64)) & 1 != 0)) {
+                        next_u = v;
+                        break;
+                    }
+                }
+                via[pos] = next_u;
+                cur = next_u;
+            }
+            const cyc = try pa.alloc(u32, 1);
+            cyc[0] = cur;
+            return .{ .via = via, .cycle = cyc, .stutter = false, .finite = true };
+        }
+
+        if (stuck_layer[start_u]) {
+            var path: std.ArrayList(u32) = .empty;
+            try path.append(pa, start_u);
+            var cur = start_u;
+            var guard: usize = 0;
+            while (stuck_next[cur] != unreached and guard <= @as(usize, k)) : (guard += 1) {
+                cur = stuck_next[cur];
+                try path.append(pa, cur);
+            }
+            const cyc = try pa.alloc(u32, 1);
+            cyc[0] = cur;
+            return .{ .via = try path.toOwnedSlice(pa), .cycle = cyc, .stutter = true, .finite = false };
+        }
+    }
+    return null;
 }
 
 inline fn holds(g: *const Graph, u: usize, l: Lit, edge_mask: ?u64) bool {

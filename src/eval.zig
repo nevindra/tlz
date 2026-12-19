@@ -148,6 +148,9 @@ const builtins = std.StaticStringMap(ast.Builtin).initComptime(.{
     .{ "\\circ", .concat },
     .{ "\\cdot", .cdot },
     .{ "CHOOSE x : x \\notin", .none_of },
+    .{ "TLZ_RECOVERABLE", .tlz_recoverable },
+    .{ "TLZ_WITHIN_LEADSTO", .tlz_within_leadsto },
+    .{ "TLZ_WITHIN_EVENTUALLY", .tlz_within_eventually },
 });
 
 pub fn isBuiltin(name: []const u8) bool {
@@ -2055,7 +2058,7 @@ pub const Ctx = struct {
             .cardinality, .is_finite_set, .len, .head, .tail, .print_t, .to_string, .tlc_get, .random_element, .permutations, .seq_set => 1,
             .append, .concat, .cdot, .print, .assert, .tlc_set, .select_seq, .sort_seq => 2,
             .subseq => 3,
-            .nat, .int, .string_set, .unbounded, .none_of => null,
+            .nat, .int, .string_set, .unbounded, .none_of, .tlz_recoverable, .tlz_within_leadsto, .tlz_within_eventually => null,
         };
         if (want) |w| if (args.len != w) return c.fail(n, "built-in '{s}' takes {d} argument(s), got {d}", .{ @tagName(b), w, args.len });
         switch (b) {
@@ -2081,6 +2084,7 @@ pub const Ctx = struct {
             .unbounded => return c.fail(n, "an unbounded quantifier is not an operator", .{}),
             .cdot => return .{ .boolean = try c.evalCdot(n, args[0], args[1], env) },
             .none_of => return c.fail(n, "TLC attempted to evaluate an unbounded CHOOSE.\nMake sure that the expression is of form CHOOSE x \\in S: P(x), or give the definition a model value in the cfg (NAME = NAME).", .{}),
+            .tlz_recoverable, .tlz_within_leadsto, .tlz_within_eventually => return c.fail(n, "temporal property operator '{s}' can only appear in a PROPERTY", .{@tagName(b)}),
             .concat => {
                 const sv = try c.eval(args[0], env);
                 const tv = try c.eval(args[1], env);

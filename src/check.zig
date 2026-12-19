@@ -2127,7 +2127,7 @@ fn liveCheck(p: *const E.Program, lv: *const L.Live, visited: *Visited, sh: *Sha
             try all.appendSlice(pa, base);
             for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
             for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
-            if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
+            if (!x.l.stutter and !x.l.finite) res.back_to = base.len - 1 + x.l.via.len - 1;
             res.trace = try replayLasso(p, visited, all.items, res.back_to, pa, &res_labs, &res.jumped);
             res.trace_labels = res_labs;
             res.outcome = .property;

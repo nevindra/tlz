@@ -5062,7 +5062,7 @@ pub const Compiler = struct {
                 const code = try c.act(args[0], env, k, &pA);
                 return .{ .code = try c.pr("({s}: {{ {s}break :{s} false; }})", .{ lbl, code, lbl }), .ty = t_bool };
             },
-            .print, .print_t, .to_string, .tlc_get, .tlc_set, .random_element, .permutations, .sort_seq, .none_of, .unbounded => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
+            .print, .print_t, .to_string, .tlc_get, .tlc_set, .random_element, .permutations, .sort_seq, .none_of, .unbounded, .tlz_recoverable, .tlz_within_leadsto, .tlz_within_eventually => return c.fail(n.line, "the TLC operator {s} is not supported by the compiler", .{@tagName(b)}),
             .concat => {
                 const s1 = try c.seqArg(n, args[0], env, path, expect);
                 const s2 = try c.seqArg(n, args[1], env, path, try c.joinOpt(n.line, s1.ty, expect));
@@ -6567,7 +6567,7 @@ fn emitLive(c: *Compiler, out: *std.ArrayList(u8), parts: Compiler.Parts) Err!vo
     try out.print(a, "}};\npub const fair_step_atom = [{d}]u32{{ ", .{lv.fair.len});
     for (lv.fair) |f| try out.print(a, "{d}, ", .{f.step_atom orelse 0});
     try out.print(a, "}};\npub const props = [{d}]rt.Prop{{\n", .{lv.props.len});
-    for (lv.props) |pr| try out.print(a, "    .{{ .name = {s}, .kind = .{s}, .p = {d}, .q = {d}, .act = {d}, .aut = {d} }},\n", .{ try quoted(a, pr.name), @tagName(pr.kind), pr.p, pr.q, pr.act, pr.aut });
+    for (lv.props) |pr| try out.print(a, "    .{{ .name = {s}, .kind = .{s}, .p = {d}, .q = {d}, .act = {d}, .aut = {d}, .bound = {d} }},\n", .{ try quoted(a, pr.name), @tagName(pr.kind), pr.p, pr.q, pr.act, pr.aut, pr.bound });
     try out.appendSlice(a, "};\n");
     try out.print(a, "pub const auts = [{d}]rt.G.Aut{{\n", .{lv.auts.len});
     for (lv.auts) |au| {

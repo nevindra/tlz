@@ -252,6 +252,73 @@ const Checker = struct {
     /// - No `when` after a state mutation
     /// - Branching (`if`/`match`/`either`) in tail position (no trailing statements)
     /// - Every leaf path must mutate at least one variable, write `noop`, or write `reject`
+    fn validateLawExpr(ck: *Checker, file: []const u8, law_name: []const u8, e: *const P.Expr, in_past: bool) Err!void {
+        switch (e.data) {
+            .within => |w| {
+                if (in_past) {
+                    return ck.fail(file, e.line, e.col, null, "law '{s}': within(...) cannot appear inside a past-time operator", .{law_name});
+                }
+                const ok = switch (w.body.data) {
+                    .binop => |b| b.op == .leads_to,
+                    .unop => |u| u.op == .eventually,
+                    else => false,
+                };
+                if (!ok) {
+                    return ck.fail(file, e.line, e.col, "use `within(k): P ~> Q` or `within(k): eventually Q`", "law '{s}': within({d}) body must be `P ~> Q` or `eventually Q`", .{ law_name, w.bound });
+                }
+                try ck.validateLawExpr(file, law_name, w.body, false);
+            },
+            .call => |cl| {
+                if (cl.callee.data == .ident) {
+                    const nm = cl.callee.data.ident;
+                    if (std.mem.eql(u8, nm, "once") or std.mem.eql(u8, nm, "historically") or std.mem.eql(u8, nm, "prev")) {
+                        if (cl.args.len != 1) {
+                            return ck.fail(file, e.line, e.col, null, "law '{s}': {s}(P) expects 1 argument, got {d}", .{ law_name, nm, cl.args.len });
+                        }
+                        try ck.validateLawExpr(file, law_name, cl.args[0].val, true);
+                        return;
+                    }
+                    if (std.mem.eql(u8, nm, "since")) {
+                        if (cl.args.len != 2) {
+                            return ck.fail(file, e.line, e.col, null, "law '{s}': since(P, Q) expects 2 arguments, got {d}", .{ law_name, cl.args.len });
+                        }
+                        try ck.validateLawExpr(file, law_name, cl.args[0].val, true);
+                        try ck.validateLawExpr(file, law_name, cl.args[1].val, true);
+                        return;
+                    }
+                    if (std.mem.eql(u8, nm, "recoverable")) {
+                        if (in_past) {
+                            return ck.fail(file, e.line, e.col, null, "law '{s}': recoverable(P) cannot appear inside a past-time operator", .{law_name});
+                        }
+                        if (cl.args.len != 1) {
+                            return ck.fail(file, e.line, e.col, null, "law '{s}': recoverable(P) expects 1 argument, got {d}", .{ law_name, cl.args.len });
+                        }
+                        try ck.validateLawExpr(file, law_name, cl.args[0].val, false);
+                        return;
+                    }
+                }
+                for (cl.args) |arg| try ck.validateLawExpr(file, law_name, arg.val, in_past);
+            },
+            .unop => |u| try ck.validateLawExpr(file, law_name, u.e, in_past),
+            .binop => |b| {
+                try ck.validateLawExpr(file, law_name, b.l, in_past);
+                try ck.validateLawExpr(file, law_name, b.r, in_past);
+            },
+            .if_then_else => |x| {
+                try ck.validateLawExpr(file, law_name, x.c, in_past);
+                try ck.validateLawExpr(file, law_name, x.t, in_past);
+                try ck.validateLawExpr(file, law_name, x.e, in_past);
+            },
+            .let_expr => |l| {
+                try ck.validateLawExpr(file, law_name, l.val, in_past);
+                try ck.validateLawExpr(file, law_name, l.body, in_past);
+            },
+            .quant => |q| try ck.validateLawExpr(file, law_name, q.body, in_past),
+            .prime => |pe| try ck.validateLawExpr(file, law_name, pe, in_past),
+            else => {},
+        }
+    }
+
     fn validateStmts(c: *Checker, stmts: []const *P.Stmt, mutated_before: bool, in_step: bool, owner: []const u8, line: u32) Err!bool {
         if (stmts.len == 0) {
             if (mutated_before) return true;
@@ -529,6 +596,11 @@ pub fn check(
     }
     for (spec_file.actions) |act| {
         _ = try ck.validateStmts(act.body, false, false, act.name, act.line);
+    }
+
+    // Validate temporal / past-time / bounded-deadline / recoverability laws (#91)
+    for (laws.items) |lw| {
+        try ck.validateLawExpr(spec_path, lw.name, lw.body, false);
     }
 
     return .{

@@ -149,6 +149,41 @@ pub const Compiler = struct {
         switch (n.data) {
             .conj => |xs| for (xs) |x| try c.prop(x, env),
             .ident, .app => {
+                if (n.data == .app and n.data.app.ref == .builtin) {
+                    const ap = n.data.app;
+                    switch (ap.ref.builtin) {
+                        .tlz_recoverable => {
+                            if (ap.args.len != 1) return c.fail("{s}: TLZ_RECOVERABLE expects 1 argument", .{c.name});
+                            return c.addProp(.{ .name = c.name, .kind = .recoverable, .p = try c.statePred(ap.args[0], env) });
+                        },
+                        .tlz_within_leadsto => {
+                            if (ap.args.len != 3) return c.fail("{s}: TLZ_WITHIN_LEADSTO expects 3 arguments", .{c.name});
+                            var cx = c.ctx();
+                            const kv = cx.eval(ap.args[0], env) catch return c.fail("{s}: within(k) bound must be a constant integer", .{c.name});
+                            if (kv != .int or kv.int < 0 or kv.int > std.math.maxInt(u32)) return c.fail("{s}: within(k) bound must be a non-negative integer", .{c.name});
+                            return c.addProp(.{
+                                .name = c.name,
+                                .kind = .within_leadsto,
+                                .p = try c.statePred(ap.args[1], env),
+                                .q = try c.statePred(ap.args[2], env),
+                                .bound = @intCast(kv.int),
+                            });
+                        },
+                        .tlz_within_eventually => {
+                            if (ap.args.len != 2) return c.fail("{s}: TLZ_WITHIN_EVENTUALLY expects 2 arguments", .{c.name});
+                            var cx = c.ctx();
+                            const kv = cx.eval(ap.args[0], env) catch return c.fail("{s}: within(k) bound must be a constant integer", .{c.name});
+                            if (kv != .int or kv.int < 0 or kv.int > std.math.maxInt(u32)) return c.fail("{s}: within(k) bound must be a non-negative integer", .{c.name});
+                            return c.addProp(.{
+                                .name = c.name,
+                                .kind = .within_eventually,
+                                .q = try c.statePred(ap.args[1], env),
+                                .bound = @intCast(kv.int),
+                            });
+                        },
+                        else => {},
+                    }
+                }
                 const r = opRef(n) orelse return c.fail("{s}: unsupported temporal formula at {s}line {d}", .{ c.name, fileNote(c.p.a, c.p.src_files, n.line), ast.localLine(n.line) });
                 const e2 = try c.callEnv(r.d, r.args, env, n.line);
                 try c.prop(r.d.body, e2);
@@ -692,6 +727,15 @@ fn scan(a: std.mem.Allocator, root: *Node, what: Scan) !bool {
             .binop => |b| if (b.op == .leadsto and what != .fairness) return what == .temporal,
             .fairness => return what != .state_pred,
             .ident, .app => {
+                if (n.data == .app and n.data.app.ref == .builtin) {
+                    switch (n.data.app.ref.builtin) {
+                        .tlz_recoverable, .tlz_within_leadsto, .tlz_within_eventually => {
+                            if (what == .state_pred) return false;
+                            if (what == .temporal) return true;
+                        },
+                        else => {},
+                    }
+                }
                 const r = Compiler.opRef(n);
                 if (r) |rr| if (!seen.contains(rr.d)) {
                     try seen.put(ta, rr.d, {});

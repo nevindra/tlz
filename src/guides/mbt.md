@@ -8,7 +8,7 @@ tlz mbt --http http://127.0.0.1:8080/mbt --runs 50 --shrink model.tlz
 tlz mbt --cmd "./harness" --replay .tlz-repro/no_over_refund_1.jsonl model.tlz
 ```
 On every step, `tlz mbt` performs a **live dual-check**:
-1. Evaluates all `law`s (state invariants + `always_step` transition laws) directly on the app's returned `observable` state (SurfaceMap-aware for `Table[K, V]`).
+1. Evaluates all `law`s (state invariants, past-time monitors `once`/`historically`/`since`/`prev`, `always_step` transition laws, and `within(k)` step-bounded deadlines) directly on the app's returned `observable` state (SurfaceMap-aware for `Table[K, V]`).
 2. Validates the transition `(prev, action, args) -> next` against the spec in $O(1)$ via direct parameterized action binding.
 
 ### NDJSON / HTTP Adapter Protocol (~40-line harness)

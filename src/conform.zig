@@ -1724,8 +1724,207 @@ fn stepObs(
             try notes.append(a, try std.fmt.allocPrint(a, "Action property {s} is violated in {d} of the {d} transitions consistent with the trace at line {d}.", .{ bad_name, bad, frontier.items.len, ob.line }));
         }
     };
+    // step-bounded deadline laws (`within(k): P ~> Q` / `within(k): eventually Q`, #91)
+    if (e.o.live) |lv| if (hasWithinProps(lv)) {
+        var bad: usize = 0;
+        var first_bad: u32 = NONE;
+        var bad_name: []const u8 = "";
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        for (frontier.items) |n| {
+            _ = arena.reset(.retain_capacity);
+            const sa = arena.allocator();
+            if (try checkNodeWithin(e, lv, sa, n)) |pname| {
+                bad += 1;
+                if (first_bad == NONE) {
+                    first_bad = n;
+                    bad_name = pname;
+                }
+            }
+        }
+        if (bad == frontier.items.len and first_bad != NONE) {
+            const msg = try std.fmt.allocPrint(a, "Step-bounded deadline law {s} is violated at line {d}.", .{ bad_name, ob.line });
+            if (o.json) {
+                try r.head("action-property");
+                try w.writeAll(",\"name\":");
+                try rt.jsonStr(w, bad_name);
+                try w.writeAll(",\"message\":");
+                try rt.jsonStr(w, msg);
+                try w.print(",\"line\":{d}", .{ob.line});
+                try r.tail(k + 1, frontier.items.len);
+                try w.print(",\"lastMatched\":{{\"index\":{d},\"line\":{d},\"candidates\":{d}}}", .{ k + 1, ob.line, frontier.items.len });
+                try writeBehavior(e, w, first_bad, true);
+                try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+            } else {
+                try w.print("Error: {s}\n\nThe behaviour up to this point is:\n", .{msg});
+                try writeBehavior(e, w, first_bad, false);
+            }
+            return 13;
+        }
+    };
     return null;
 }
+
+pub fn hasWithinProps(lv: *const L.Live) bool {
+    for (lv.props) |pr| {
+        if (pr.kind == .within_leadsto or pr.kind == .within_eventually) return true;
+    }
+    return false;
+}
+
+/// Evaluates `WithinMonitor` along the recorded behavior ending at `node` in `tlz conform`.
+fn checkNodeWithin(e: *const Eng, lv: *const L.Live, sa: std.mem.Allocator, node: u32) !?[]const u8 {
+    var path: std.ArrayList(u32) = .empty;
+    var cur = node;
+    while (cur != NONE) {
+        try path.append(sa, cur);
+        cur = e.nodes.items[cur].parent;
+    }
+    std.mem.reverse(u32, path.items);
+    var mon = try WithinMonitor.init(sa, lv);
+    var prev: ?[]const Value = null;
+    for (path.items, 0..) |idx, step_i| {
+        const vals = e.nodes.items[idx].vals;
+        if (try mon.observe(e.p, lv, sa, prev, vals, @intCast(step_i + 1))) |bad_name| {
+            return bad_name;
+        }
+        prev = vals;
+    }
+    return null;
+}
+
+/// Updates compiler-managed past-time monitor booleans (`__tlz_hist_*`) on `cur`
+/// for live Gate-2 checking (`tlz mbt`), even when the real app diverged from `model.tlz`.
+pub fn updatePastMonitors(
+    p: *const E.Program,
+    sm_opt: ?*const tlz_lower.SurfaceMap,
+    sa: std.mem.Allocator,
+    prev: ?[]const Value,
+    cur: []Value,
+    level: u32,
+) !void {
+    const sm = sm_opt orelse return;
+    if (sm.hist_monitors.len == 0) return;
+    for (sm.hist_monitors) |hm| {
+        const vi = for (p.m.variables, 0..) |vn, idx| {
+            if (std.mem.eql(u8, vn, hm.var_name)) break idx;
+        } else continue;
+        const p_def = p.m.findDef(hm.p_op) orelse continue;
+        const q_def = if (hm.q_op) |qn| p.m.findDef(qn) else null;
+
+        var ic_cur = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = &.{}, .level = level };
+        if (prev == null) {
+            const val: bool = switch (hm.kind) {
+                .once, .historically => ic_cur.evalBool(p_def.body, null) catch false,
+                .since => if (q_def) |qd| (ic_cur.evalBool(qd.body, null) catch false) else false,
+                .prev => false,
+            };
+            cur[vi] = .{ .boolean = val };
+        } else {
+            const pv = prev.?;
+            const prev_m = if (pv[vi] == .boolean) pv[vi].boolean else false;
+            const val: bool = switch (hm.kind) {
+                .once => prev_m or (ic_cur.evalBool(p_def.body, null) catch false),
+                .historically => prev_m and (ic_cur.evalBool(p_def.body, null) catch false),
+                .since => blk: {
+                    const q_now = if (q_def) |qd| (ic_cur.evalBool(qd.body, null) catch false) else false;
+                    const p_now = ic_cur.evalBool(p_def.body, null) catch false;
+                    break :blk q_now or (p_now and prev_m);
+                },
+                .prev => blk: {
+                    var ic_prev = E.Ctx{ .p = p, .a = sa, .cur = pv, .next = &.{}, .level = level };
+                    break :blk ic_prev.evalBool(p_def.body, null) catch false;
+                },
+            };
+            cur[vi] = .{ .boolean = val };
+        }
+    }
+}
+
+/// Live step-bounded deadline monitor (`within(k): P ~> Q` and `within(k): eventually Q`)
+/// for `tlz conform` and `tlz mbt` (#91). Counts non-stuttering state transitions.
+pub const WithinMonitor = struct {
+    timers: []?u32 = &.{},
+
+    pub fn init(a: std.mem.Allocator, lv: *const L.Live) !WithinMonitor {
+        var cnt: usize = 0;
+        for (lv.props) |pr| {
+            if (pr.kind == .within_leadsto or pr.kind == .within_eventually) cnt += 1;
+        }
+        if (cnt == 0) return .{};
+        const ts = try a.alloc(?u32, cnt);
+        @memset(ts, null);
+        return .{ .timers = ts };
+    }
+
+    pub fn reset(m: *WithinMonitor) void {
+        @memset(m.timers, null);
+    }
+
+    pub fn observe(
+        m: *WithinMonitor,
+        p: *const E.Program,
+        lv: *const L.Live,
+        sa: std.mem.Allocator,
+        prev: ?[]const Value,
+        cur: []const Value,
+        level: u32,
+    ) !?[]const u8 {
+        if (m.timers.len == 0) return null;
+        var non_stutter = false;
+        if (prev) |pv| {
+            for (pv, cur) |a_v, b_v| {
+                if (!V.eql(a_v, b_v)) {
+                    non_stutter = true;
+                    break;
+                }
+            }
+        }
+        var ic = E.Ctx{ .p = p, .a = sa, .cur = cur, .next = &.{}, .level = level };
+        var slot: usize = 0;
+        for (lv.props) |pr| {
+            if (pr.kind != .within_leadsto and pr.kind != .within_eventually) continue;
+            defer slot += 1;
+            const q_pred = lv.preds[pr.q];
+            const q_ok = ic.evalBool(q_pred.node, q_pred.env) catch false;
+            if (prev == null) {
+                if (pr.kind == .within_eventually) {
+                    if (!q_ok) {
+                        if (pr.bound == 0) return pr.name;
+                        m.timers[slot] = 0;
+                    }
+                } else {
+                    const p_pred = lv.preds[pr.p];
+                    const p_ok = ic.evalBool(p_pred.node, p_pred.env) catch false;
+                    if (p_ok and !q_ok) {
+                        if (pr.bound == 0) return pr.name;
+                        m.timers[slot] = 0;
+                    }
+                }
+                continue;
+            }
+            if (!non_stutter) continue;
+            if (m.timers[slot]) |t| {
+                if (q_ok) {
+                    m.timers[slot] = null;
+                } else {
+                    const next_t = t + 1;
+                    if (next_t >= pr.bound) return pr.name;
+                    m.timers[slot] = next_t;
+                }
+            }
+            if (m.timers[slot] == null and pr.kind == .within_leadsto) {
+                const p_pred = lv.preds[pr.p];
+                const p_ok = ic.evalBool(p_pred.node, p_pred.env) catch false;
+                if (p_ok and !q_ok) {
+                    if (pr.bound == 0) return pr.name;
+                    m.timers[slot] = 0;
+                }
+            }
+        }
+        return null;
+    }
+};
 
 /// Checks all `[][A]_v` / `.tlz` `always_step:` action properties on a single transition `(cur, next)`.
 /// Returns the first violated property's name, or `null` if all hold.

@@ -21,6 +21,15 @@ pub const SurfaceVar = struct {
     is_table: bool = false,
 };
 
+pub const HistKind = enum { once, historically, since, prev };
+
+pub const HistMonitor = struct {
+    var_name: []const u8,
+    kind: HistKind,
+    p_op: []const u8,
+    q_op: ?[]const u8 = null,
+};
+
 /// Bidirectional surface metadata connecting lowered TLA+ internals back to
 /// clean `.tlz` syntax for traces, `-trace-diff`, `tlz eval`, `tlz conform`,
 /// `tlz audit`, and `tlz explain`.
@@ -28,6 +37,7 @@ pub const SurfaceMap = struct {
     spec_name: []const u8,
     profile_name: ?[]const u8 = null,
     vars: []const SurfaceVar = &.{},
+    hist_monitors: []const HistMonitor = &.{},
     law_names: []const []const u8 = &.{},
     witness_names: []const []const u8 = &.{},
     action_names: []const []const u8 = &.{},
@@ -77,6 +87,18 @@ const Lowerer = struct {
     /// Scoped local value types (pure/step params, `let` bindings) so Table/Map/Seq
     /// desugaring works identically on parameters and locals as on state variables.
     local_types: std.ArrayList(LocalType) = .empty,
+    /// Past-time temporal monitor variables discovered in `law` blocks (#91).
+    hist_defs: std.ArrayList(HistDef) = .empty,
+    hist_by_key: std.StringHashMapUnmanaged(usize) = .empty,
+
+    const HistDef = struct {
+        var_name: []const u8,
+        kind: HistKind,
+        p_op: []const u8,
+        q_op: ?[]const u8 = null,
+        p_expr: *const P.Expr,
+        q_expr: ?*const P.Expr = null,
+    };
 
     const WithAlias = struct {
         alias: []const u8,
@@ -361,6 +383,10 @@ const Lowerer = struct {
                 return std.fmt.allocPrint(l.a, "{s}'", .{sub});
             },
             .unop => |u| {
+                if (u.op == .always and u.e.data == .call and u.e.data.call.callee.data == .ident and std.mem.eql(u8, u.e.data.call.callee.data.ident, "recoverable") and u.e.data.call.args.len == 1) {
+                    const sub = try l.lowerExpr(u.e.data.call.args[0].val, env);
+                    return std.fmt.allocPrint(l.a, "TLZ_RECOVERABLE({s})", .{sub});
+                }
                 const sub = try l.lowerExpr(u.e, env);
                 return switch (u.op) {
                     .not => std.fmt.allocPrint(l.a, "(~({s}))", .{sub}),
@@ -599,6 +625,24 @@ const Lowerer = struct {
                         const a1 = try l.lowerExpr(cl.args[1].val, env);
                         return std.fmt.allocPrint(l.a, "(IF {s} >= {s} THEN {s} ELSE {s})", .{ a0, a1, a0, a1 });
                     }
+                    // #91: Past-time monitors (`once`, `historically`, `since`, `prev`) & `recoverable`
+                    if (std.mem.eql(u8, fnm, "recoverable") and cl.args.len == 1) {
+                        return std.fmt.allocPrint(l.a, "TLZ_RECOVERABLE({s})", .{try l.lowerExpr(cl.args[0].val, env)});
+                    }
+                    if ((std.mem.eql(u8, fnm, "once") or std.mem.eql(u8, fnm, "historically") or std.mem.eql(u8, fnm, "prev")) and cl.args.len == 1) {
+                        var kb: std.ArrayList(u8) = .empty;
+                        try P.fmtExpr(l.a, &kb, e);
+                        if (l.hist_by_key.get(kb.items)) |idx| {
+                            return l.hist_defs.items[idx].var_name;
+                        }
+                    }
+                    if (std.mem.eql(u8, fnm, "since") and cl.args.len == 2) {
+                        var kb: std.ArrayList(u8) = .empty;
+                        try P.fmtExpr(l.a, &kb, e);
+                        if (l.hist_by_key.get(kb.items)) |idx| {
+                            return l.hist_defs.items[idx].var_name;
+                        }
+                    }
                     // Variant constructor `Prepared(rm: r)` -> `[tag |-> "Prepared", rm |-> r]`
                     if (l.cs.findCtor(fnm)) |ct| {
                         var s: std.ArrayList(u8) = .empty;
@@ -660,6 +704,21 @@ const Lowerer = struct {
                     }
                 }
                 return std.fmt.allocPrint(l.a, "(LET {s} == {s} IN {s})", .{ sv, scrut, body });
+            },
+            .within => |w| {
+                switch (w.body.data) {
+                    .binop => |b| if (b.op == .leads_to) {
+                        const ps = try l.lowerExpr(b.l, env);
+                        const qs = try l.lowerExpr(b.r, env);
+                        return std.fmt.allocPrint(l.a, "TLZ_WITHIN_LEADSTO({d}, {s}, {s})", .{ w.bound, ps, qs });
+                    },
+                    .unop => |u| if (u.op == .eventually) {
+                        const qs = try l.lowerExpr(u.e, env);
+                        return std.fmt.allocPrint(l.a, "TLZ_WITHIN_EVENTUALLY({d}, {s})", .{ w.bound, qs });
+                    },
+                    else => {},
+                }
+                return l.fail(e.line, e.col, "within({d}) body must be `P ~> Q` or `eventually Q`", .{w.bound});
             },
         }
     }
@@ -1558,8 +1617,70 @@ const Lowerer = struct {
         }
     }
 
+    fn collectPastMonitors(l: *Lowerer, e: *const P.Expr) Err!void {
+        switch (e.data) {
+            .call => |cl| {
+                // Post-order: register inner past-time operators first
+                for (cl.args) |arg| try l.collectPastMonitors(arg.val);
+                if (cl.callee.data == .ident) {
+                    const nm = cl.callee.data.ident;
+                    const kind: ?HistKind = if (std.mem.eql(u8, nm, "once") and cl.args.len == 1)
+                        .once
+                    else if (std.mem.eql(u8, nm, "historically") and cl.args.len == 1)
+                        .historically
+                    else if (std.mem.eql(u8, nm, "prev") and cl.args.len == 1)
+                        .prev
+                    else if (std.mem.eql(u8, nm, "since") and cl.args.len == 2)
+                        .since
+                    else
+                        null;
+                    if (kind) |k| {
+                        var kb: std.ArrayList(u8) = .empty;
+                        try P.fmtExpr(l.a, &kb, e);
+                        if (!l.hist_by_key.contains(kb.items)) {
+                            const idx = l.hist_defs.items.len;
+                            try l.hist_by_key.put(l.a, kb.items, idx);
+                            try l.hist_defs.append(l.a, .{
+                                .var_name = try std.fmt.allocPrint(l.a, "__tlz_hist_{d}", .{idx}),
+                                .kind = k,
+                                .p_op = try std.fmt.allocPrint(l.a, "__tlz_hist_p{d}", .{idx}),
+                                .q_op = if (k == .since) try std.fmt.allocPrint(l.a, "__tlz_hist_q{d}", .{idx}) else null,
+                                .p_expr = cl.args[0].val,
+                                .q_expr = if (k == .since) cl.args[1].val else null,
+                            });
+                        }
+                    }
+                }
+            },
+            .unop => |u| try l.collectPastMonitors(u.e),
+            .binop => |b| {
+                try l.collectPastMonitors(b.l);
+                try l.collectPastMonitors(b.r);
+            },
+            .if_then_else => |x| {
+                try l.collectPastMonitors(x.c);
+                try l.collectPastMonitors(x.t);
+                try l.collectPastMonitors(x.e);
+            },
+            .let_expr => |le| {
+                try l.collectPastMonitors(le.val);
+                try l.collectPastMonitors(le.body);
+            },
+            .quant => |q| try l.collectPastMonitors(q.body),
+            .within => |w| try l.collectPastMonitors(w.body),
+            .prime => |pe| try l.collectPastMonitors(pe),
+            else => {},
+        }
+    }
+
     fn isTemporalExpr(e: *const P.Expr) bool {
         return switch (e.data) {
+            .within => true,
+            .call => |cl| blk: {
+                if (cl.callee.data == .ident and std.mem.eql(u8, cl.callee.data.ident, "recoverable")) break :blk true;
+                for (cl.args) |ag| if (isTemporalExpr(ag.val)) break :blk true;
+                break :blk false;
+            },
             .unop => |u| u.op == .eventually or u.op == .always or isTemporalExpr(u.e),
             .binop => |b| b.op == .leads_to or isTemporalExpr(b.l) or isTemporalExpr(b.r),
             .quant => |q| isTemporalExpr(q.body),
@@ -1636,6 +1757,7 @@ const Lowerer = struct {
                 }
                 break :blk false;
             },
+            .within => |w| hasPrimedExpr(w.body),
         };
     }
 };
@@ -1646,6 +1768,7 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     for (cs.symmetrics) |s| try l.sym_sets.put(a, s.name, {});
     for (cs.types) |td| try l.scanMixedVariants(td.ty);
     for (cs.vars) |v| try l.scanMixedVariants(v.ty);
+    for (cs.laws) |lw| try l.collectPastMonitors(lw.body);
 
     // Select active `check` profile (if any)
     var active_check: ?P.CheckDecl = null;
@@ -1733,7 +1856,30 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             try defs.print(a, "  /\\ {s} \\in {s}\n", .{ v.name, dom });
         }
     }
+    for (l.hist_defs.items) |hd| {
+        try defs.print(a, "  /\\ {s} \\in BOOLEAN\n", .{hd.var_name});
+    }
     try defs.append(a, '\n');
+
+    // Past-time monitor predicates & transition update (#91)
+    if (l.hist_defs.items.len > 0) {
+        for (l.hist_defs.items) |hd| {
+            try defs.print(a, "{s} == {s}\n", .{ hd.p_op, try l.lowerExpr(hd.p_expr, null) });
+            if (hd.q_op) |qop| {
+                try defs.print(a, "{s} == {s}\n", .{ qop, try l.lowerExpr(hd.q_expr.?, null) });
+            }
+        }
+        try defs.appendSlice(a, "__tlz_hist_update ==\n");
+        for (l.hist_defs.items) |hd| {
+            switch (hd.kind) {
+                .once => try defs.print(a, "  /\\ {s}' = ({s} \\/ ({s})')\n", .{ hd.var_name, hd.var_name, hd.p_op }),
+                .historically => try defs.print(a, "  /\\ {s}' = ({s} /\\ ({s})')\n", .{ hd.var_name, hd.var_name, hd.p_op }),
+                .since => try defs.print(a, "  /\\ {s}' = (({s})' \\/ (({s})' /\\ {s}))\n", .{ hd.var_name, hd.q_op.?, hd.p_op, hd.var_name }),
+                .prev => try defs.print(a, "  /\\ {s}' = ({s})\n", .{ hd.var_name, hd.p_op }),
+            }
+        }
+        try defs.append(a, '\n');
+    }
 
     // Init
     try defs.appendSlice(a, "Init ==\n");
@@ -1743,6 +1889,13 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
         else
             try l.lowerExpr(v.init, null);
         try defs.print(a, "  /\\ {s} = {s}\n", .{ v.name, init_s });
+    }
+    for (l.hist_defs.items) |hd| {
+        switch (hd.kind) {
+            .once, .historically => try defs.print(a, "  /\\ {s} = ({s})\n", .{ hd.var_name, hd.p_op }),
+            .since => try defs.print(a, "  /\\ {s} = ({s})\n", .{ hd.var_name, hd.q_op.? }),
+            .prev => try defs.print(a, "  /\\ {s} = FALSE\n", .{hd.var_name}),
+        }
     }
     try defs.append(a, '\n');
 
@@ -1777,7 +1930,11 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             }
             try defs.append(a, ')');
         }
-        try defs.print(a, " == {s}\n\n", .{body_s});
+        if (l.hist_defs.items.len > 0) {
+            try defs.print(a, " == ({s}) /\\ __tlz_hist_update\n\n", .{body_s});
+        } else {
+            try defs.print(a, " == {s}\n\n", .{body_s});
+        }
 
         if (act.params.len == 0) {
             try next_disj.append(a, act.name);
@@ -1958,10 +2115,16 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
         if (i > 0) try tla.appendSlice(a, ", ");
         try tla.appendSlice(a, v.name);
     }
+    for (l.hist_defs.items) |hd| {
+        try tla.print(a, ", {s}", .{hd.var_name});
+    }
     try tla.appendSlice(a, "\n\nvars == <<");
     for (cs.vars, 0..) |v, i| {
         if (i > 0) try tla.appendSlice(a, ", ");
         try tla.appendSlice(a, v.name);
+    }
+    for (l.hist_defs.items) |hd| {
+        try tla.print(a, ", {s}", .{hd.var_name});
     }
     try tla.appendSlice(a, ">>\n\n");
 
@@ -2020,6 +2183,10 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
     for (cs.vars, 0..) |v, i| {
         svars[i] = .{ .name = v.name, .kind = v.kind, .is_table = v.is_table };
     }
+    var hmons = try a.alloc(HistMonitor, l.hist_defs.items.len);
+    for (l.hist_defs.items, 0..) |hd, i| {
+        hmons[i] = .{ .var_name = hd.var_name, .kind = hd.kind, .p_op = hd.p_op, .q_op = hd.q_op };
+    }
 
     return .{
         .tla_src = tla.items,
@@ -2028,6 +2195,7 @@ pub fn lower(a: std.mem.Allocator, cs: *const T.CheckedSpec, profile_name: ?[]co
             .spec_name = cs.name,
             .profile_name = if (active_check) |ch| ch.name else null,
             .vars = svars,
+            .hist_monitors = hmons,
             .law_names = law_names.items,
             .witness_names = witness_names.items,
             .action_names = action_names.items,

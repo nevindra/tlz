@@ -47,6 +47,10 @@ tlz fmt model.tlz                          # canonical 2-space formatting
 - Fairness (top-level inside `spec`):
   - `fair weak act1, act2` — existential action fairness
   - `fair weak all id in OrderId: expire(id)` — per-instance fairness
+- Temporal & Past-Time Laws (`law` blocks & `LAWS.tlz`):
+  - Past-time monitors (auto-packed booleans, TLC-compatible `--emit-tla`, live in `conform`/`mbt`): `once(P)`, `historically(P)`, `since(P, Q)`, `prev(P)`
+  - Branching-time recoverability (`AG EF P`, $O(|V|+|E|)$, 0 extra state bytes): `always recoverable(P)`
+  - Step-bounded deadlines (counts non-stuttering steps, $O(k|E|)$, live in `conform`/`mbt`): `within(k): P ~> Q` and `within(k): eventually Q`
 
 ## Explicit Finite Types (Packed Fast Path)
 State/observable variables MUST have explicit finite bounds (use constants bound by `check` profiles):

@@ -765,6 +765,7 @@ const TlzLinter = struct {
                     try self.checkExprShadow(arm.body);
                 }
             },
+            .within => |w| try self.checkExprShadow(w.body),
         }
     }
 
@@ -940,6 +941,7 @@ const TlzLinter = struct {
                     try self.markExpr(arm.body);
                 }
             },
+            .within => |w| try self.markExpr(w.body),
         }
     }
 

@@ -6714,7 +6714,7 @@ pub fn Search(comptime S: type) type {
                     try all.appendSlice(pa, base);
                     for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
                     for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
-                    if (!x.l.stutter) res.back_to = base.len - 1 + x.l.via.len - 1;
+                    if (!x.l.stutter and !x.l.finite) res.back_to = base.len - 1 + x.l.via.len - 1;
                     res.trace = try replayLasso(visited, all.items, res.back_to, pa, &res_labs, &res.jumped);
                     res.trace_labels = res_labs;
                     res.outcome = .property;
@@ -7840,6 +7840,8 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
             switch (res.prop_kind) {
                 .action_box => try w.print("Error: Action property {s} is violated.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
                 .init_pred => try w.print("Error: Property {s} is violated by the initial state.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
+                .recoverable => try w.print("Error: Recoverability property {s} is violated (unrecoverable state reached).\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
+                .within_leadsto, .within_eventually => try w.print("Error: Step-bounded deadline property {s} is violated.\nError: The behavior up to this point is:\n\n", .{res.bad_invariant}),
                 else => try w.print("Error: Temporal properties were violated.\nProperty {s} is violated.\n\nError: The following behavior constitutes a counter-example:\n\n", .{res.bad_invariant}),
             }
             for (res.trace.?, 0..) |st, k| {

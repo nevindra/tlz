@@ -46,7 +46,7 @@ Trace steps contain `action` (`null` on initial state), `changed`, JSON `state`,
 | `assumption` | `10` | `ASSUME` is false | `message`, `file`, `line`, `col` |
 | `deadlock` | `11` | state has no successor | `trace` |
 | `invariant`, `invariant-init`, `cti` | `12` | invariant violated (or 2-state CTI under `-inductive`) | `name`, `trace` |
-| `liveness`, `action-property`, `refinement-violated` | `13` | temporal, `[][A]_v` / `always_step`, or `diff --check-refinement` violated | `name`, `trace`, `loopTo`, `hint` |
+| `liveness`, `action-property`, `refinement-violated` | `13` | temporal, `[][A]_v`/`always_step`, `within(k)`, `AG EF`, or `diff --check-refinement` violated | `name`, `trace`, `loopTo`, `hint` |
 | `law-tampered` | `14` | `.tlz.lock` missing/tampered or unapproved `constraint:` | `lockPath`, `tampered`, `message` |
 | `audit-failed` | `15` | dead action, unreachable witness, surviving mutant, or unmet coverage gate | `deadActions`, `witnesses`, `mutation`, `coverageSummary` |
 | `non-conforming` / log error | `20`–`23` | `conform` or `mbt` state/transition mismatch (`20`) or malformed/limit log error | `divergence`, `failedGuards`, `reproFile` |
