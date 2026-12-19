@@ -231,14 +231,15 @@ set -e
 test "$rc" -eq 150
 python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="setup-error" and "--strict-pack failed" in d["message"], d' "$j_sp"
 
-echo "[7/8] Testing MCP tools (tlz_guide, tlz_audit, tlz_explain, tlz_lock_status; NO tlz_lock)..."
+echo "[7/8] Testing MCP tools (6-tool consolidated surface; NO tlz_lock)..."
 mcp_out=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"tlz_guide","arguments":{"topic":"tlz"}}}\n' | "$TLZ" mcp)
 python3 -c '
 import sys, json
 lines = [json.loads(l) for l in sys.stdin.read().strip().splitlines() if l.strip()]
 tools = [t["name"] for t in lines[1]["result"]["tools"]]
-for req in ["tlz_guide", "tlz_audit", "tlz_explain", "tlz_lock_status", "tlz_check"]:
+for req in ["tlz_verify", "tlz_propose_law", "tlz_test", "tlz_debug", "tlz_diff", "tlz_guide"]:
     assert req in tools, f"missing {req} in {tools}"
+assert len(tools) == 6, f"expected 6 MCP tools, got {tools}"
 assert "tlz_lock" not in tools, "SECURITY VIOLATION: tlz_lock must NOT be exposed in MCP!"
 g = lines[2]["result"]["structuredContent"]
 assert g["status"] == "ok" and "Lean .tlz v0.1 Reference" in g["guide"]
@@ -314,11 +315,19 @@ assert a["distinct"] == b["distinct"] == 14, (a, b)
 assert a["generated"] == b["generated"] == 47, (a, b)
 ' "$j_ti" "$j_tc"
 
-# tlz lint on clean .tlz files (spec, split LAWS + model, standalone LAWS)
-for f in "$TMP/TablePure.tlz" "$ROOT/tests/tlz/TwoPhase.tlz" "$ROOT/tests/tlz/market/LAWS.tlz" "$ROOT/tests/tlz/market/model.tlz"; do
-  j_ok=$("$TLZ" lint -json "$f" | tail -1)
+# tlz lint on clean .tlz files (spec, standalone LAWS) and advisory symmetry-undeclared on split model
+for f in "$TMP/TablePure.tlz" "$ROOT/tests/tlz/TwoPhase.tlz" "$ROOT/tests/tlz/market/LAWS.tlz"; do
+  j_ok=$("$TLZ" check --static -json "$f" | tail -1)
   python3 -c 'import sys,json; d=json.loads(sys.argv[1]); assert d["status"]=="ok" and d["diagnostics"]==[], d' "$j_ok"
 done
+j_mkt_lint=$("$TLZ" check --static -json "$ROOT/tests/tlz/market/model.tlz" | tail -1)
+python3 -c '
+import sys, json
+d = json.loads(sys.argv[1])
+assert d["status"] == "warn", d
+assert [x["code"] for x in d["diagnostics"]] == ["symmetry-undeclared"], d
+assert d["diagnostics"][0].get("suggestedPatch") == "symmetric Merchant", d
+' "$j_mkt_lint"
 
 # tlz lint warnings on .tlz
 cat > "$TMP/LintWarn.tlz" <<'EOF'

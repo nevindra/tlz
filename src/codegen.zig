@@ -43,11 +43,11 @@ const GenCtx = struct {
 
     fn isPyKeyword(name: []const u8) bool {
         const kws = [_][]const u8{
-            "False",  "None",   "True",   "and",     "as",       "assert", "async",
-            "await",  "break",  "class",  "continue", "def",     "del",    "elif",
-            "else",   "except", "finally", "for",    "from",     "global", "if",
-            "import", "in",     "is",     "lambda",  "nonlocal", "not",    "or",
-            "pass",   "raise",  "return", "try",     "while",    "with",   "yield",
+            "False",  "None",   "True",    "and",      "as",       "assert", "async",
+            "await",  "break",  "class",   "continue", "def",      "del",    "elif",
+            "else",   "except", "finally", "for",      "from",     "global", "if",
+            "import", "in",     "is",      "lambda",   "nonlocal", "not",    "or",
+            "pass",   "raise",  "return",  "try",      "while",    "with",   "yield",
             "type",   "match",  "case",
         };
         for (kws) |k| if (std.mem.eql(u8, name, k)) return true;
@@ -928,7 +928,7 @@ pub fn emitInitHarness(
                 \\        raise NotImplementedError("TODO: implement get_state()")
                 \\
             , .{ cs.name, cs.spec_path, gen_import_path, cs.name });
-    for (cs.actions) |act| {
+            for (cs.actions) |act| {
                 try out.print(a,
                     \\    def {s}(self, args: dict[str, Any]) -> dict[str, Any]:
                     \\        # TODO: invoke real app handler for `{s}` and return ok_result(state) or rejected_result("err_code").

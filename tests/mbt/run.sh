@@ -233,8 +233,8 @@ echo "$OUT_C" | grep -q '"path":"compiled"' || { echo "Expected compiled path: $
 echo "$OUT_C" | grep -q '"guided":true' || { echo "Missing guided=true in compiled sim: $OUT_C"; exit 1; }
 echo "$OUT_C" | grep -q '"coverageBuckets":' || { echo "Missing coverageBuckets in compiled sim: $OUT_C"; exit 1; }
 
-echo "[9/9] Testing MCP tlz_mbt, tlz_simulate(guided=true), and tlz guide --mbt..."
-"$TLZ" guide --mbt | grep -q "tlz mbt --cmd" || { echo "guide --mbt missing tlz mbt docs"; exit 1; }
+echo "[9/9] Testing MCP tlz_test (and legacy tlz_mbt/tlz_simulate), guided=true, and tlz guide --mbt..."
+"$TLZ" guide --mbt | grep -q "tlz test --cmd" || { echo "guide --mbt missing tlz test docs"; exit 1; }
 
 MCP_OUT="$(printf '%s\n%s\n%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
@@ -242,7 +242,7 @@ MCP_OUT="$(printf '%s\n%s\n%s\n%s\n' \
   "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tlz_mbt\",\"arguments\":{\"spec\":\"$TMP/market/model.tlz\",\"cmd\":\"python3 $HARNESS\",\"runs\":15,\"depth\":15,\"seed\":1,\"noRepro\":true}}}" \
   "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tlz_simulate\",\"arguments\":{\"spec\":\"$TMP/deep/DeepBug.tlz\",\"num\":400,\"depth\":30,\"seed\":1,\"guided\":true,\"noDeadlock\":true}}}" \
   | "$TLZ" mcp)"
-echo "$MCP_OUT" | grep -q '"name":"tlz_mbt"' || { echo "MCP tools/list missing tlz_mbt"; exit 1; }
+echo "$MCP_OUT" | grep -q '"name":"tlz_test"' || { echo "MCP tools/list missing tlz_test"; exit 1; }
 echo "$MCP_OUT" | grep -q '"mode":"mbt"' || { echo "MCP tlz_mbt call failed: $MCP_OUT"; exit 1; }
 echo "$MCP_OUT" | grep -q '"guided":true' || { echo "MCP tlz_simulate guided failed: $MCP_OUT"; exit 1; }
 
