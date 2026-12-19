@@ -14,10 +14,10 @@ Human-locked `LAWS.tlz` · Clean typed `.tlz` specs · TS/Python Gate 2 adapters
 
 ## 60-Second Tour
 
-Write business invariants once in a human-owned **`LAWS.tlz`**, let engineers or coding agents implement the state machine in **`model.tlz`**, verify every reachable state & business SLA in milliseconds, then drive your real TypeScript/Python/Go/Rust service against that exact locked contract:
+Review and lock your business invariants in **`LAWS.tlz`** (even if an AI helped draft them), let engineers or coding agents implement the state machine in **`model.tlz`**, verify every reachable state & business SLA in milliseconds, then drive your real TypeScript/Python/Go/Rust service against that exact locked contract:
 
 ```ruby
-# escrow/LAWS.tlz — Human-owned & locked via `tlz lock` (AI cannot touch)
+# escrow/LAWS.tlz — Human-approved & locked via `tlz lock` (AI cannot move the goalposts)
 laws EscrowLaws:
   const InitCash = 10
 
@@ -79,7 +79,7 @@ tlz build --lang tla -out dist/ escrow/model.tlz
 
 ## Why `.tlz`
 
-- **Human-locked contracts for the AI coding era:** Separate human-owned `LAWS.tlz` from engineer/AI-authored `model.tlz` with a tamper-evident `.tlz.lock` (AST-hashed, formatting-safe, `exit 14` on tamper or unapproved `constraint:`/`terminal:`). `tlz lock` is strictly human-only and omitted from `tlz mcp`; agents use read-only `tlz check --propose-law` to verify candidate law tightenings and hand humans a unified `git diff LAWS.tlz`.
+- **Human-locked contracts for the AI coding era:** AI can help draft `LAWS.tlz`, but humans review and lock those ~20 lines with a tamper-evident `.tlz.lock` (AST-hashed, formatting-safe, `exit 14` on tamper or unapproved `constraint:`/`terminal:`) — so agents can't silently move the goalposts while fixing code. `tlz lock` is strictly human-only and omitted from `tlz mcp`; agents use read-only `tlz check --propose-law` to verify candidate law tightenings and hand humans a unified `git diff LAWS.tlz`.
 - **Business-logic first, zero symbol soup:** Clean 2-space indentation, explicit finite bounds (`0..Max`, `Table[K, V]`, `Seq[T, max: N]`, `Option[T]`, `symmetric` actors), `require <cond> else :err_code` named guard errors, `terminal:` predicates (keeping deadlock checking ON for unexpected stuck states), past-time monitors (`once`/`historically`/`since`/`prev`, including per-entity `all id in tbl.keys: ... once(...)`), `within(k)` step-bounded deadlines, and `always recoverable(P)` (`AG EF`).
 - **Mutation-audited laws + single-pass PR reviews:** `tlz check --mutate` proves your laws actually catch broken guards/updates and attaches minimal escaped traces to surviving mutants. `tlz check --verdict --summary-md -` emits a 2-minute PR review Markdown with an explicit bounded-scope warning banner, locked laws, witnesses, action coverage, and Mermaid graph in one BFS pass.
 - **Drift-proof Gate 2 real-app testing:** `tlz build --lang ts|py` generates overwriteable `*.tlz.gen.ts|py` containing `State`/`ObservableState`, `ActionArgs`, `:err_code` `ErrorCode` unions, a typed `Adapter` interface + NDJSON runner, `IdBijection` (DB UUID ↔ finite model ID), `SplitBarrier` (for concurrent `start_*`/`finish_*` race testing), and pure-state `assertStateLaws`. `tlz test` probes disabled actions to verify real error codes, shrinks bugs causally, and exports standalone regression tests (`--export-repro vitest|pytest|go`).
