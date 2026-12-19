@@ -31,6 +31,7 @@ const audit = @import("audit.zig");
 const mbt = @import("mbt.zig");
 const viz = @import("viz.zig");
 const testgen = @import("testgen.zig");
+const diff = @import("diff.zig");
 
 const Rep = format.Rep;
 const Prep = prep.Prep;
@@ -41,6 +42,7 @@ const usage =
     \\  tlz sim [-guided] [options] SPEC
     \\  tlz mbt --cmd CMD|--http URL [options] SPEC  active MBT against a real service
     \\  tlz testgen [options] SPEC               export minimal action-coverage traces (JSONL/ITF)
+    \\  tlz diff [--check-refinement] [options] OLD NEW  compare two spec versions & refinement
     \\  tlz guide [--tla | --mbt | --patterns] [-json]  embedded syntax, patterns & agent guide
     \\  tlz lock [-json] LAWS.tlz                write .tlz.lock (human-only)
     \\  tlz audit [--mutate] [options] SPEC      dead-action, witness & single-bin mutation audit
@@ -237,6 +239,37 @@ const testgen_usage =
     \\
 ;
 
+const diff_usage =
+    \\Usage:
+    \\  tlz diff [options] OLD_SPEC NEW_SPEC
+    \\
+    \\Compare two versions of a TLA+ or .tlz specification: structural diff
+    \\(constants, variables, invariants, actions), state-space & action-coverage diff,
+    \\and optional refinement check (--check-refinement).
+    \\
+    \\Options:
+    \\  --check-refinement       verify every initial state & non-stuttering step of NEW is allowed by OLD
+    \\  -config FILE             cfg file applied to both specs (default: each spec's own .cfg)
+    \\  -config-old FILE         cfg file for OLD_SPEC
+    \\  -config-new FILE         cfg file for NEW_SPEC
+    \\  -profile NAME            select named `check NAME:` profile in .tlz
+    \\  -const NAME=VALUE        override CONSTANT from cfg (repeatable; alias: -D)
+    \\  -I DIR                   add directory to module search path
+    \\  -workers N               worker threads
+    \\  -deadlock                do not check for deadlock
+    \\  -maxstates N             stop exploration after N distinct states
+    \\  -maxdepth N              stop exploration after depth N
+    \\  -timeout SECS            stop after SECS seconds
+    \\  -maxmem SIZE|PCT         stop if RSS exceeds SIZE or % of RAM
+    \\  -json                    print schema-2 JSON result
+    \\
+    \\Exit codes:
+    \\   0  diff succeeded (and refinement holds if --check-refinement was given)
+    \\  13  refinement violated (--check-refinement found a step/init of NEW disallowed by OLD)
+    \\  98  stopped at a bound (-timeout, -maxstates, -maxdepth, -maxmem)
+    \\
+;
+
 const eval_usage =
     \\Usage:
     \\  tlz eval [-config FILE|-] [-const NAME=VALUE]... [-I DIR] [-state STATE] [--why-not] [-json] SPEC 'EXPR'
@@ -339,6 +372,10 @@ const Opts = struct {
     testgen_target: testgen.Target = .actions,
     testgen_max_traces: usize = 20,
     testgen_fmt: testgen.Format = .jsonl,
+    diff_mode: bool = false,
+    diff_check_refinement: bool = false,
+    diff_cfg_old: ?[]const u8 = null,
+    diff_cfg_new: ?[]const u8 = null,
 
     fn toPrep(o: *const Opts) prep.Opts {
         return .{
@@ -851,7 +888,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format" };
+const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -949,6 +986,9 @@ fn realMain(init: std.process.Init) !u8 {
         i += 1;
     } else if (i < args.len and std.mem.eql(u8, args[i], "testgen")) {
         o.testgen_mode = true;
+        i += 1;
+    } else if (i < args.len and std.mem.eql(u8, args[i], "diff")) {
+        o.diff_mode = true;
         i += 1;
     }
     var bad: ?[]const u8 = null;
@@ -1200,6 +1240,22 @@ fn realMain(init: std.process.Init) !u8 {
             }
         } else if (eq(u8, name, "guided")) {
             o.sim_guided = true;
+        } else if (o.diff_mode and eq(u8, name, "check-refinement")) {
+            o.diff_check_refinement = true;
+        } else if (o.diff_mode and eq(u8, name, "config-old")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-config-old needs a file";
+                break;
+            }
+            o.diff_cfg_old = args[i];
+        } else if (o.diff_mode and eq(u8, name, "config-new")) {
+            i += 1;
+            if (i >= args.len) {
+                bad = "-config-new needs a file";
+                break;
+            }
+            o.diff_cfg_new = args[i];
         } else if (o.testgen_mode and eq(u8, name, "coverage-target")) {
             i += 1;
             if (i >= args.len) {
@@ -1377,7 +1433,7 @@ fn realMain(init: std.process.Init) !u8 {
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
             var hb: [4096]u8 = undefined;
             var fw = std.Io.File.stdout().writer(io, &hb);
-            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else if (o.mbt_mode) mbt_usage else if (o.testgen_mode) testgen_usage else usage);
+            try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else if (o.mbt_mode) mbt_usage else if (o.testgen_mode) testgen_usage else if (o.diff_mode) diff_usage else usage);
             try fw.interface.flush();
             return 0;
         } else {
@@ -1537,6 +1593,41 @@ fn realMain(init: std.process.Init) !u8 {
             .max_mem_bytes = o.max_mem_bytes,
             .workers = o.workers,
             .interp_only = o.mode == .interp,
+            .json = o.json,
+        });
+    }
+    if (o.diff_mode) {
+        if (paths.items.len < 2) {
+            return rep.failAt("config", 2, .{ .hint = "tlz diff [--check-refinement] [-json] OldSpec.tla NewSpec.tla" }, "tlz diff requires two spec files (OLD NEW)", .{});
+        }
+        if (try loadStdinCfg(a, io, &o, rep)) |rc| return rc;
+        var po_old = o.toPrep();
+        po_old.spec = paths.items[0];
+        po_old.cfg_path = o.diff_cfg_old orelse o.cfg_path;
+        const pr_old = try a.create(Prep);
+        const pc_old = try prep.prepare(a, io, po_old, rep, pr_old);
+        if (pc_old != 0) return pc_old;
+        defer pr_old.deinit();
+
+        var po_new = o.toPrep();
+        po_new.spec = paths.items[1];
+        po_new.cfg_path = o.diff_cfg_new orelse o.cfg_path;
+        const pr_new = try a.create(Prep);
+        const pc_new = try prep.prepare(a, io, po_new, rep, pr_new);
+        if (pc_new != 0) return pc_new;
+        defer pr_new.deinit();
+
+        return diff.run(a, io, &pr_old.p, &pr_new.p, .{
+            .old_path = paths.items[0],
+            .new_path = paths.items[1],
+            .check_refinement = o.diff_check_refinement,
+            .workers = o.workers,
+            .check_deadlock_old = pr_old.check_deadlock,
+            .check_deadlock_new = pr_new.check_deadlock,
+            .max_states = o.max_states,
+            .max_depth = o.max_depth,
+            .deadline_ns = o.deadline_ns,
+            .max_mem_bytes = o.max_mem_bytes,
             .json = o.json,
         });
     }

@@ -755,5 +755,47 @@ for tf in "$TGDIR"/jsonl/*.jsonl; do
 done
 jcheck "issue #49: tlz testgen ITF format" 'r["status"] == "ok" and r["format"] == "itf" and len(r["files"]) >= 1 and code == 0' "$T" testgen -json -format itf -out "$TGDIR/itf" ../conform/Q.tla
 
+# Issue #59: tlz diff (structural, coverage newlyDead, and --check-refinement)
+cat > "$TGDIR/Old.tla" <<'EOF'
+---- MODULE Old ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 3 /\ x' = x + 1
+Reset == x = 3 /\ x' = 0
+Next == Inc \/ Reset
+Inv == x <= 3
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$TGDIR/Old.cfg"
+cat > "$TGDIR/GoodRef.tla" <<'EOF'
+---- MODULE GoodRef ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Inc == x < 3 /\ x' = x + 1 /\ y' = y
+Tick == y < 1 /\ y' = y + 1 /\ x' = x
+Reset == x = 3 /\ x' = 0 /\ y' = 0
+Next == Inc \/ Tick \/ Reset
+Inv == x <= 3
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$TGDIR/GoodRef.cfg"
+cat > "$TGDIR/BadRef.tla" <<'EOF'
+---- MODULE BadRef ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 3 /\ x' = x + 1
+Jump == x = 0 /\ x' = 3
+Reset == FALSE /\ x' = 0
+Next == Inc \/ Jump \/ Reset
+Inv == x <= 3
+====
+EOF
+printf 'INIT Init\nNEXT Next\nINVARIANT Inv\n' > "$TGDIR/BadRef.cfg"
+jcheck "issue #59: tlz diff valid refinement" 'r["status"] == "ok" and r["refinement"] == "holds" and r["variables"]["added"] == ["y"] and r["actions"]["added"] == ["Tick"] and code == 0' "$T" diff -json --check-refinement "$TGDIR/Old.tla" "$TGDIR/GoodRef.tla"
+jcheck "issue #59: tlz diff broken refinement + newlyDead" 'r["status"] == "refinement-violated" and r["refinement"] == "violated" and r["actions"]["newlyDead"] == ["Reset"] and len(r["trace"]) == 2 and code == 13' "$T" diff -json --check-refinement "$TGDIR/Old.tla" "$TGDIR/BadRef.tla"
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

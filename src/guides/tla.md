@@ -18,6 +18,7 @@ tlz audit -json --mutate Spec.tla                   # dead-action + single-binar
 - Sound safety reductions: `-reduce` (all) or `-reduce=sym,dead,por`
 - Exact 1-worker trace order: `-deterministic`
 - Random simulation: `tlz sim -json -num 20000 -depth 200 -seed 1 Spec.tla`
+- Spec diff & refinement check: `tlz diff -json [--check-refinement] OldSpec.tla NewSpec.tla`
 - Action-coverage test trace generation: `tlz testgen -json -coverage-target actions -maxtraces 20 -maxdepth 30 -out traces/ Spec.tla`
 - Streaming conformance: `./app | tlz conform -json -trace - Spec.tla`
 - Counterexample diffs & Mermaid: `-trace-diff`, `-dumpTrace mermaid out.mmd`

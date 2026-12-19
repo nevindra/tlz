@@ -39,6 +39,7 @@ pub const audit = @import("audit.zig");
 pub const mbt = @import("mbt.zig");
 pub const shrink = @import("shrink.zig");
 pub const testgen = @import("testgen.zig");
+pub const diff = @import("diff.zig");
 
 pub const version = rt.version;
 pub const schema = rt.schema;
