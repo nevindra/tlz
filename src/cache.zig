@@ -134,7 +134,7 @@ pub const FastHit = struct {
     src_files: []const ast.SrcFile,
 };
 
-fn sha256Hex(data: []const u8) [64]u8 {
+pub fn sha256Hex(data: []const u8) [64]u8 {
     var dg: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &dg, .{});
     var out: [64]u8 = undefined;
@@ -142,7 +142,7 @@ fn sha256Hex(data: []const u8) [64]u8 {
     return out;
 }
 
-fn selfExeFingerprint(a: std.mem.Allocator, io: std.Io) ?[16]u8 {
+pub fn selfExeFingerprint(a: std.mem.Allocator, io: std.Io) ?[16]u8 {
     const exe = std.process.executablePathAlloc(io, a) catch return null;
     const st = std.Io.Dir.cwd().statFile(io, exe, .{}) catch return null;
     var buf: [16]u8 = undefined;

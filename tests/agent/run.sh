@@ -824,5 +824,129 @@ jcheck "issue #10: compiled tableau P1Spec" 'r["status"] == "liveness" and r["pa
 jcheck "issue #10: compiled WF inside property P6Spec (false)" 'r["status"] == "liveness" and r["path"] == "compiled" and r["distinct"] == 8 and code == 13' "$T" check -json -compiled -deterministic -config ../lang/LtlP6Spec.cfg ../lang/Ltl.tla
 jcheck "issue #10: compiled WF inside property P7Spec (true)" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 8 and code == 0' "$T" check -json -compiled -deterministic -config ../lang/LtlP7Spec.cfg ../lang/Ltl.tla
 
+# Issue #96: warm local daemon (tlz daemon) & persistent warm tlz mcp cache
+DDIR=$(mktemp -d)
+cleanup_daemon() {
+  TLZ_CACHE="$DDIR/cache" "$T" daemon stop -json >/dev/null 2>&1 || true
+  rm -rf "$DDIR"
+}
+trap cleanup_daemon EXIT
+cat > "$DDIR/DTest.tla" <<'EOF'
+---- MODULE DTest ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE x
+Init == x = 0
+Next == x < N /\ x' = x + 1
+Inv == x <= N
+====
+EOF
+printf 'INIT Init\nNEXT Next\nCONSTANT N = 4\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$DDIR/DTest.cfg"
+
+jcheck "issue #96: daemon status when stopped" 'r["status"] == "stopped" and r["running"] is False and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" daemon status -json
+jcheck "issue #96: daemon start" 'r["status"] == "ok" and r["running"] is True and r["alreadyRunning"] is False and r["idleTimeoutSecs"] == 120 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" daemon start -idle 120 -json
+jcheck "issue #96: daemon start idempotent" 'r["status"] == "ok" and r["running"] is True and r["alreadyRunning"] is True and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" daemon start -idle 120 -json
+
+jcheck "issue #96: daemon warm check (miss)" 'r["status"] == "ok" and r["distinct"] == 5 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" check -json "$DDIR/DTest.tla"
+jcheck "issue #96: daemon warm check (hit)" 'r["status"] == "ok" and r["distinct"] == 5 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" check -json "$DDIR/DTest.tla"
+jcheck "issue #96: daemon warm eval (miss)" 'r["status"] == "ok" and r["value"] == 5 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" eval -json "$DDIR/DTest.tla" 'N + 1'
+jcheck "issue #96: daemon warm eval (hit)" 'r["status"] == "ok" and r["value"] == 5 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" eval -json "$DDIR/DTest.tla" 'N + 1'
+jcheck "issue #96: daemon warm lint (miss)" 'r["status"] == "ok" and r["diagnostics"] == [] and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" lint -json "$DDIR/DTest.tla"
+jcheck "issue #96: daemon warm lint (hit)" 'r["status"] == "ok" and r["diagnostics"] == [] and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" lint -json "$DDIR/DTest.tla"
+jcheck "issue #96: daemon warm inspect (hit)" 'r["status"] == "ok" and r["module"] == "DTest" and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" inspect -json "$DDIR/DTest.tla"
+
+st1=$(TLZ_CACHE="$DDIR/cache" "$T" daemon status -json)
+python3 - "$st1" <<'PY' && ok "issue #96: daemon cacheHits incremented" || bad "issue #96: daemon stats bad: $st1"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["running"] is True and d["requests"] >= 7 and d["cacheHits"] >= 3, d
+PY
+req_before=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["requests"])' "$st1")
+
+# Bypass flags must NOT hit daemon
+jcheck "issue #96: --no-daemon bypass" 'r["status"] == "ok" and r["distinct"] == 5 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" check -json --no-daemon "$DDIR/DTest.tla"
+jcheck "issue #96: TLZ_NO_DAEMON=1 bypass" 'r["status"] == "ok" and r["distinct"] == 5 and code == 0' env TLZ_CACHE="$DDIR/cache" TLZ_NO_DAEMON=1 "$T" check -json "$DDIR/DTest.tla"
+req_after=$(TLZ_CACHE="$DDIR/cache" "$T" daemon status -json | python3 -c 'import json,sys; print(json.load(sys.stdin)["requests"])')
+if [ "$req_before" = "$req_after" ]; then ok "issue #96: --no-daemon and TLZ_NO_DAEMON=1 did not touch daemon"; else bad "issue #96: bypass incremented requests: $req_before -> $req_after"; fi
+
+# Editing spec file on disk must immediately invalidate daemon cache
+printf 'INIT Init\nNEXT Next\nCONSTANT N = 7\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$DDIR/DTest.cfg"
+jcheck "issue #96: cfg edit invalidates daemon cache" 'r["status"] == "ok" and r["distinct"] == 8 and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" check -json "$DDIR/DTest.tla"
+cat > "$DDIR/DTest.tla" <<'EOF'
+---- MODULE DTest ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE x
+Init == x = 0
+Next == x < N /\ x' = x + 1
+Inv == x < N
+====
+EOF
+jcheck "issue #96: spec edit invalidates daemon cache" 'r["status"] == "invariant" and r["name"] == "Inv" and code == 12' env TLZ_CACHE="$DDIR/cache" "$T" check -json "$DDIR/DTest.tla"
+
+# Daemon stop cleanly shuts down
+jcheck "issue #96: daemon stop" 'r["status"] == "ok" and r["stopped"] is True and r["wasRunning"] is True and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" daemon stop -json
+jcheck "issue #96: daemon status after stop" 'r["status"] == "stopped" and r["running"] is False and code == 0' env TLZ_CACHE="$DDIR/cache" "$T" daemon status -json
+
+# Persistent warm MCP latency (< 10 ms warm end-to-end)
+printf 'INIT Init\nNEXT Next\nCONSTANT N = 4\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n' > "$DDIR/DTest.cfg"
+cat > "$DDIR/DTest.tla" <<'EOF'
+---- MODULE DTest ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE x
+Init == x = 0
+Next == x < N /\ x' = x + 1
+Inv == x <= N
+====
+EOF
+python3 - "$T" "$DDIR/DTest.tla" <<'PY' && ok "issue #96: tlz mcp warm check/eval/lint < 10 ms" || bad "issue #96: tlz mcp warm latency check failed"
+import json, subprocess, sys, time
+tlz, spec = sys.argv[1], sys.argv[2]
+p = subprocess.Popen([tlz, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+def rpc(obj):
+    t0 = time.perf_counter()
+    p.stdin.write(json.dumps(obj) + "\n")
+    p.stdin.flush()
+    line = p.stdout.readline()
+    ms = (time.perf_counter() - t0) * 1000.0
+    return json.loads(line), ms
+try:
+    r, _ = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}})
+    assert "result" in r
+    # Warm up each tool
+    for idx, (tool, args) in enumerate([
+        ("tlz_check", {"spec": spec, "noDeadlock": True}),
+        ("tlz_eval", {"spec": spec, "expr": "N + 1"}),
+        ("tlz_lint", {"spec": spec}),
+        ("tlz_inspect", {"spec": spec}),
+    ], start=2):
+        r, _ = rpc({"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+        assert r["result"]["isError"] is False, r
+    # Measure warm roundtrips (median of 5)
+    timings = {}
+    rid = 10
+    for tool, args in [
+        ("tlz_check", {"spec": spec, "noDeadlock": True}),
+        ("tlz_eval", {"spec": spec, "expr": "N + 1"}),
+        ("tlz_lint", {"spec": spec}),
+        ("tlz_inspect", {"spec": spec}),
+    ]:
+        samples = []
+        for _ in range(5):
+            r, ms = rpc({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": args}})
+            rid += 1
+            assert r["result"]["isError"] is False, r
+            samples.append(ms)
+        samples.sort()
+        med = samples[2]
+        timings[tool] = round(med, 3)
+        assert med < 10.0, f"{tool} warm median {med:.2f}ms >= 10ms"
+    print(f"mcp_warm_ms={timings}", file=sys.stderr)
+finally:
+    p.stdin.close()
+    p.wait(timeout=5)
+PY
+
 v=$("$T" --version); [ "${v#tlz }" != "$v" ] && ok "version: $v" || bad "version: $v"
 exit $fail

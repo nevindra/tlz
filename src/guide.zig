@@ -28,10 +28,7 @@ pub const Topic = enum {
     }
 };
 
-pub fn run(io: std.Io, topic: Topic, json: bool) !u8 {
-    var outbuf: [16 * 1024]u8 = undefined;
-    var outw = std.Io.File.stdout().writer(io, &outbuf);
-    const w = &outw.interface;
+pub fn writeTo(w: *std.Io.Writer, topic: Topic, json: bool) !void {
     const text = topic.content();
     if (json) {
         try w.print("{{\"status\":\"ok\",\"version\":\"{s}\",\"schema\":{d},\"topic\":\"{s}\",\"guide\":", .{
@@ -44,6 +41,12 @@ pub fn run(io: std.Io, topic: Topic, json: bool) !u8 {
     } else {
         try w.writeAll(text);
     }
-    try w.flush();
+}
+
+pub fn run(io: std.Io, topic: Topic, json: bool) !u8 {
+    var outbuf: [16 * 1024]u8 = undefined;
+    var outw = std.Io.File.stdout().writer(io, &outbuf);
+    try writeTo(&outw.interface, topic, json);
+    try outw.interface.flush();
     return 0;
 }

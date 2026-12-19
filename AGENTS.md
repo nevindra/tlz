@@ -54,9 +54,14 @@ Trace steps contain `action` (`null` on initial state), `changed`, JSON `state`,
 | `setup-error` | `150` / `151` | parse/config/semantic/unsupported/strict-pack/zig-build error | `kind`, `message`, `file`, `line`, `col`, `hint` |
 | `error` | `255` | runtime evaluation error | `message`, `file`, `line`, `trace`, `hint` |
 
+## Engine Tiers & Warm Caching
+
+- **Packed-state bytecode VM** (default for safety runs without external Zig): zero-dependency flat-byte BFS with automatic fallback to the AST interpreter; set `TLZ_NO_VM=1` to force the AST interpreter.
+- **Warm local daemon** (`tlz daemon start|stop|status [-idle SECS] [-json]`): keeps parsed specs, type envs, and pre-compiled VM bytecode hot in memory (default idle exit: `600s`). Eligible CLI calls (`check`, `eval`, `lint`, `inspect`) automatically route through a running matching daemon and silently fall back if none is running; pass `--no-daemon` or set `TLZ_NO_DAEMON=1` to bypass. Every lookup re-hashes all dependent files (spec, `.cfg`, `LAWS.tlz`, `.tlz.lock`, `EXTENDS`/`INSTANCE`) via SHA-256 so edits invalidate immediately.
+
 ## MCP Server (`tlz mcp`)
 
-Register the 12-tool stdio MCP server:
+Register the 12-tool stdio MCP server (backed by a persistent in-process `WarmEngine` cache for sub-10 ms warm `tlz_check`, `tlz_eval`, `tlz_lint`, `tlz_inspect`, and `tlz_guide` calls):
 
 ```sh
 claude mcp add tlz -- tlz mcp

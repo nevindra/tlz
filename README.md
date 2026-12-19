@@ -22,7 +22,8 @@ Finished in 0.21s   (peak RSS: 14.6 MB)
 
 ## Features
 
-- **Native AOT speed, zero JVM:** Tiny specs finish in ~2 ms in the built-in interpreter; larger specs compile to monomorphised Zig (`$TLZ_CACHE`, ~2–6 ms warm startup) with auto-packed `State` structs (`u8`/`i8`, 1-byte `EnumStr`, `BitSet`, `WideBitSet`, `BoundedSeq`, `DomFn`), 256-shard 10-way SIMD SwissTable `Visited`, delta invariants, compile-time bitmask/quorum lowering, and lazy parent replay.
+- **Native AOT speed + zero-dependency bytecode VM:** Tiny and medium specs execute on the built-in packed-state register bytecode VM (`TLZ_NO_VM=1` disables it and forces the AST interpreter); larger specs compile to monomorphised Zig (`$TLZ_CACHE`, ~2–6 ms warm startup) with auto-packed `State` structs (`u8`/`i8`, 1-byte `EnumStr`, `BitSet`, `WideBitSet`, `BoundedSeq`, `DomFn`), 256-shard 10-way SIMD SwissTable `Visited`, delta invariants, compile-time bitmask/quorum lowering, and lazy parent replay.
+- **Warm local daemon & persistent MCP cache:** `tlz daemon start` keeps parsed specs, dependency SHA-256 manifests, and pre-compiled VM bytecode hot in memory (auto-used by `check`, `eval`, `lint`, and `inspect`; bypass with `--no-daemon` or `TLZ_NO_DAEMON=1`; auto-exits after idle timeout, default 10 min). `tlz mcp` shares the same in-process `WarmEngine` across the stdio session for sub-10 ms warm tool calls.
 - **TLC-exact semantics + sound reductions:** Exact generated/distinct/depth parity with TLC, full compiled & interpreted liveness (`[]P`, `[][A]_v`, `<>P`, `P ~> Q`, `[]<>P`, `<>[]P`, general GPVW Büchi tableau & `WF`/`SF` inside properties, plus `.tlz` past-time `once`/`historically`/`since`/`prev`, `within(k)` deadlines, and `always recoverable(P)` `AG EF`), inductive CTI checking (`-inductive TypeOK`), and unified `-reduce` (orbit symmetry, dead-variable canonicalization, Sleep-Set/Ample-Set POR).
 - **`.tlz` surface language & human-locked contracts:** Optional typed, indentation-clean `.tlz` specs ([RFC-0001](docs/rfcs/0001-tlz-language-and-dst.md)) with split `LAWS.tlz` + `model.tlz`, tamper-evident `.tlz.lock` (`tlz lock` / `--require-lock`, exit `14`), strict CI gate (`--verdict`), single-binary mutation auditing (`tlz audit --mutate`), deterministic `tlz explain`, and lossless `--emit-tla` export to TLC.
 - **End-to-end verification & interactive debugging:** Active Model-Based Testing (`tlz mbt --cmd|--http --guided --shrink`), streaming conformance (`tlz conform -trace -`), coverage-guided simulation (`tlz sim -guided`), static linter (`tlz lint`), guard debugger (`tlz eval --why-not`), structural `-trace-diff`, Mermaid/ITF/DOT export, single-file HTML reports (`tlz viz`), and live click-to-step web studio (`tlz studio`).
@@ -130,7 +131,8 @@ tlz guide                         # version-locked syntax & loop reference (--tl
 | `tlz inspect` / `tlz lint` | Inspect structure/reductions or statically lint before BFS |
 | `tlz viz` / `tlz studio` | Single-file interactive HTML report or live click-to-step web studio |
 | `tlz cache [path\|size\|list\|clean]` | Manage `$TLZ_CACHE` (default `~/.cache/tlz`) |
-| `tlz mcp` | 12-tool MCP server over stdio (`tlz_check`, `tlz_mbt`, `tlz_testgen`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_guide`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) |
+| `tlz daemon start\|stop\|status [-idle SECS] [-json]` | Manage the warm local daemon (auto-used by `check`/`eval`/`lint`/`inspect`; bypass with `--no-daemon` or `TLZ_NO_DAEMON=1`; content-hash validated) |
+| `tlz mcp` | 12-tool MCP server over stdio with persistent warm cache (`tlz_check`, `tlz_mbt`, `tlz_testgen`, `tlz_audit`, `tlz_explain`, `tlz_lock_status`, `tlz_guide`, `tlz_eval`, `tlz_simulate`, `tlz_conform`, `tlz_inspect`, `tlz_lint`) |
 
 ### Exit codes
 

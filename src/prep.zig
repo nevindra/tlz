@@ -363,7 +363,13 @@ pub fn loadTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: Rep, spath: []con
         pr.lock_status = lst;
         if (!lst.ok) {
             if (rep.json) {
-                try lock.printLockStatusJson(io, lst);
+                if (rep.out_w) |w| {
+                    try lock.writeLockStatusJson(w, lst);
+                } else {
+                    try lock.printLockStatusJson(io, lst);
+                }
+            } else if (rep.err_w) |ew| {
+                try ew.print("Error: LAW TAMPERED: {s}\n", .{lst.reason orelse "lock mismatch"});
             } else {
                 std.debug.print("Error: LAW TAMPERED: {s}\n", .{lst.reason orelse "lock mismatch"});
             }

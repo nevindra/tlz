@@ -19,6 +19,7 @@ const evalcmd = @import("evalcmd.zig");
 const sim = @import("sim.zig");
 const hint = @import("hint.zig");
 const mcp = @import("mcp.zig");
+const daemon = @import("daemon.zig");
 const format = @import("format.zig");
 const prep = @import("prep.zig");
 const cache = @import("cache.zig");
@@ -55,7 +56,8 @@ const usage =
     \\  tlz inspect [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
     \\  tlz lint [-config FILE|-] [-const K=V]... [-I DIR] [-json] SPEC
     \\  tlz cache [path | size | list | clean] [-json]
-    \\  tlz mcp                                  MCP server over stdio
+    \\  tlz daemon start|stop|status [-idle SECS] [-json]  warm local daemon (auto-used by CLI)
+    \\  tlz mcp                                  MCP server over stdio (persistent warm cache)
     \\  tlz version                              print the version
     \\
     \\Core options:
@@ -91,6 +93,7 @@ const usage =
     \\  -compiled                compiled only (build or use cache)
     \\  -deterministic           match 1-worker violation tie-breaking across -workers N
     \\  -budget SECS             interpreter time before compiling (default: 2)
+    \\  --no-daemon              bypass a running local daemon (env: TLZ_NO_DAEMON=1)
     \\  -v                       show execution path and active reductions
     \\
     \\Exit codes:
@@ -322,6 +325,7 @@ const Opts = struct {
     deadline_ns: ?i96 = null,
     max_mem: ?[]const u8 = null,
     max_mem_bytes: ?u64 = null,
+    no_vm: bool = false,
     require_all_actions: bool = false,
     require_all_fields: bool = false,
     require_witnesses: bool = false,
@@ -528,6 +532,7 @@ fn runInterp(
         .max_depth = if (pr.inductive) @as(u64, 2) else o.max_depth,
         .deadline_ns = o.deadline_ns,
         .max_mem_bytes = o.max_mem_bytes,
+        .no_vm = o.no_vm,
         .progress = if (o.progress) pp.hook() else null,
     }) catch |e| {
         const rep = Rep{ .a = a, .io = io, .json = o.json };
@@ -981,7 +986,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     return rc;
 }
 
-const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement", "inductive", "inv" };
+const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "maxdepth", "timeout", "maxmem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "guided", "num", "depth", "seed", "I", "dumpTrace", "why-not", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement", "inductive", "inv", "no-daemon" };
 const ignored_with_value = [_][]const u8{ "fp", "metadir", "aril", "lncheck", "store", "checkpoint", "recover", "tool-dir" };
 const ignored_flags = [_][]const u8{ "fast", "tool", "terse", "nowarning", "cleanup", "gzip", "continue", "noTE", "generateSpecTE", "colorize" };
 
@@ -1096,7 +1101,25 @@ fn realMain(init: std.process.Init) !u8 {
         return guide.run(io, topic, gjson);
     }
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "mcp")) return mcp.run(io);
+    if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "daemon")) return daemon.runCmd(a, io, init.environ_map, args[2..]);
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "cache")) return cache.runCmd(a, io, init.environ_map, args[2..]);
+    if (args.len > 1) {
+        if (daemon.tryClientRun(a, io, init.environ_map, args[1..])) |dr| {
+            if (dr.stdout.len > 0) {
+                var ob: [4096]u8 = undefined;
+                var ow = std.Io.File.stdout().writer(io, &ob);
+                try ow.interface.writeAll(dr.stdout);
+                try ow.interface.flush();
+            }
+            if (dr.stderr.len > 0) {
+                var eb: [4096]u8 = undefined;
+                var ew = std.Io.File.stderr().writer(io, &eb);
+                try ew.interface.writeAll(dr.stderr);
+                try ew.interface.flush();
+            }
+            return dr.exit_code;
+        }
+    }
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "version")) {
         var vb: [64]u8 = undefined;
         var fw = std.Io.File.stdout().writer(io, &vb);
@@ -1161,6 +1184,8 @@ fn realMain(init: std.process.Init) !u8 {
             o.verdict = true;
         } else if (eq(u8, name, "no-witness")) {
             o.no_witness = true;
+        } else if (eq(u8, name, "no-daemon")) {
+            // handled before parsing via daemon.isArgvEligible
         } else if (eq(u8, name, "emit-tla")) {
             o.emit_tla = true;
         } else if (eq(u8, name, "out")) {
@@ -1561,6 +1586,9 @@ fn realMain(init: std.process.Init) !u8 {
     const rep = Rep{ .a = a, .io = io, .json = o.json };
     if (bad) |msg| return rep.failAt("config", 151, .{ .hint = bad_hint orelse "see `tlz -help`" }, "{s}", .{msg});
     if (o.timeout) |t| o.deadline_ns = std.Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intFromFloat(t * 1e9));
+    if (init.environ_map.get("TLZ_NO_VM")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) {
+        o.no_vm = true;
+    };
     if (o.max_mem == null) {
         if (init.environ_map.get("TLZ_MAXMEM")) |em| if (em.len > 0) {
             o.max_mem = em;

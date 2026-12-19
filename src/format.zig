@@ -59,6 +59,9 @@ pub const Rep = struct {
     io: std.Io,
     json: bool,
     quiet: bool = false,
+    /// Optional capture writers (used by in-process WarmEngine / daemon / MCP).
+    out_w: ?*std.Io.Writer = null,
+    err_w: ?*std.Io.Writer = null,
 
     /// kind: "parse", "config", "semantic", or "unsupported" (valid TLA+ tlz
     /// does not handle yet).
@@ -70,14 +73,23 @@ pub const Rep = struct {
         if (r.quiet) return code;
         const msg = std.fmt.allocPrint(r.a, fmt, args) catch "out of memory";
         if (r.json) {
-            var buf: [4096]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(r.io, &buf);
-            const w = &fw.interface;
-            r.setupJson(w, kind, msg, loc) catch {};
-            w.flush() catch {};
+            if (r.out_w) |w| {
+                r.setupJson(w, kind, msg, loc) catch {};
+            } else {
+                var buf: [4096]u8 = undefined;
+                var fw = std.Io.File.stdout().writer(r.io, &buf);
+                const w = &fw.interface;
+                r.setupJson(w, kind, msg, loc) catch {};
+                w.flush() catch {};
+            }
         } else {
-            std.debug.print("Error: {s}\n", .{msg});
-            if (loc.hint) |h| std.debug.print("Hint: {s}\n", .{h});
+            if (r.err_w) |ew| {
+                ew.print("Error: {s}\n", .{msg}) catch {};
+                if (loc.hint) |h| ew.print("Hint: {s}\n", .{h}) catch {};
+            } else {
+                std.debug.print("Error: {s}\n", .{msg});
+                if (loc.hint) |h| std.debug.print("Hint: {s}\n", .{h});
+            }
         }
         return code;
     }
@@ -105,20 +117,35 @@ pub const Rep = struct {
     /// (status "error"): TLC's exit code 10 either way.
     pub fn assume(r: Rep, status: []const u8, msg: []const u8, loc: Loc) u8 {
         if (r.json) {
-            var buf: [2048]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(r.io, &buf);
-            const w = &fw.interface;
-            w.print("{{\"status\":\"{s}\",\"message\":", .{status}) catch return 10;
-            rt.jsonStr(w, msg) catch return 10;
-            w.writeAll(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0") catch return 10;
-            if (loc.file) |f| {
-                w.writeAll(",\"file\":") catch return 10;
-                rt.jsonStr(w, f) catch return 10;
-                w.print(",\"line\":{d},\"col\":{d}", .{ loc.line, loc.col }) catch return 10;
+            if (r.out_w) |w| {
+                w.print("{{\"status\":\"{s}\",\"message\":", .{status}) catch return 10;
+                rt.jsonStr(w, msg) catch return 10;
+                w.writeAll(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0") catch return 10;
+                if (loc.file) |f| {
+                    w.writeAll(",\"file\":") catch return 10;
+                    rt.jsonStr(w, f) catch return 10;
+                    w.print(",\"line\":{d},\"col\":{d}", .{ loc.line, loc.col }) catch return 10;
+                }
+                jsonTail(w) catch return 10;
+                w.writeAll("}\n") catch return 10;
+            } else {
+                var buf: [2048]u8 = undefined;
+                var fw = std.Io.File.stdout().writer(r.io, &buf);
+                const w = &fw.interface;
+                w.print("{{\"status\":\"{s}\",\"message\":", .{status}) catch return 10;
+                rt.jsonStr(w, msg) catch return 10;
+                w.writeAll(",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0") catch return 10;
+                if (loc.file) |f| {
+                    w.writeAll(",\"file\":") catch return 10;
+                    rt.jsonStr(w, f) catch return 10;
+                    w.print(",\"line\":{d},\"col\":{d}", .{ loc.line, loc.col }) catch return 10;
+                }
+                jsonTail(w) catch return 10;
+                w.writeAll("}\n") catch return 10;
+                w.flush() catch return 10;
             }
-            jsonTail(w) catch return 10;
-            w.writeAll("}\n") catch return 10;
-            w.flush() catch return 10;
+        } else if (r.err_w) |ew| {
+            ew.print("Error: {s}\n", .{msg}) catch {};
         } else std.debug.print("Error: {s}\n", .{msg});
         return 10;
     }

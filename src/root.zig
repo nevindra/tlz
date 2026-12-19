@@ -14,6 +14,7 @@ pub const modules = @import("modules.zig");
 pub const value = @import("value.zig");
 pub const eval = @import("eval.zig");
 pub const guard_vm = @import("guard_vm.zig");
+pub const vm = @import("vm.zig");
 pub const check = @import("check.zig");
 pub const compile = @import("compile.zig");
 pub const liveness = @import("liveness.zig");
@@ -30,6 +31,7 @@ pub const stdlib = @import("stdlib.zig");
 pub const hint = @import("hint.zig");
 pub const evalcmd = @import("evalcmd.zig");
 pub const mcp = @import("mcp.zig");
+pub const daemon = @import("daemon.zig");
 pub const guide = @import("guide.zig");
 pub const tlz_parse = @import("tlz_parse.zig");
 pub const tlz_type = @import("tlz_type.zig");
@@ -811,4 +813,8 @@ test "tlz business-logic quick fixes: map-lit strict-pack, for-alias, per-entity
     defer sp3.deinit();
     const res3 = try sp3.runCheck(io, .{ .workers = 1 });
     try std.testing.expectEqual(check.Outcome.deadlock, res3.outcome);
+}
+
+test {
+    _ = daemon;
 }

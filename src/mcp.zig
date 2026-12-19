@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const rt = @import("rt.zig");
+const daemon = @import("daemon.zig");
+const guide = @import("guide.zig");
 
 const protocol_version = "2025-06-18";
 
@@ -233,7 +235,185 @@ fn toolResult(a: std.mem.Allocator, text: []const u8, force_error: ?bool) ![]con
     return out.written();
 }
 
-fn callTool(a: std.mem.Allocator, io: std.Io, self: []const u8, name: []const u8, args: std.json.ObjectMap) ![]const u8 {
+fn parseConstOverrides(a: std.mem.Allocator, args: std.json.ObjectMap) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    if (args.get("constants")) |cv| if (cv == .object) {
+        var it = cv.object.iterator();
+        while (it.next()) |kv| {
+            const k = kv.key_ptr.*;
+            const expr = switch (kv.value_ptr.*) {
+                .string => |s| blk: {
+                    const trimmed = std.mem.trimStart(u8, s, " \t");
+                    if (std.mem.startsWith(u8, trimmed, "<-"))
+                        break :blk try std.fmt.allocPrint(a, "{s} {s}", .{ k, trimmed });
+                    break :blk try std.fmt.allocPrint(a, "{s}={s}", .{ k, s });
+                },
+                .integer => |n| try std.fmt.allocPrint(a, "{s}={d}", .{ k, n }),
+                .bool => |b| try std.fmt.allocPrint(a, "{s}={s}", .{ k, if (b) "TRUE" else "FALSE" }),
+                else => continue,
+            };
+            try list.append(a, expr);
+        }
+    };
+    return list.items;
+}
+
+fn lastNonEmptyLine(text: []const u8) []const u8 {
+    var last: []const u8 = "";
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| if (std.mem.trim(u8, line, " \r").len > 0) {
+        last = line;
+    };
+    return last;
+}
+
+fn callToolInProcess(
+    a: std.mem.Allocator,
+    io: std.Io,
+    engine: *daemon.WarmEngine,
+    name: []const u8,
+    args: std.json.ObjectMap,
+) !?[]const u8 {
+    if (std.mem.eql(u8, name, "tlz_guide")) {
+        var topic: guide.Topic = .tlz;
+        if (str(args, "topic")) |tp| {
+            if (std.mem.eql(u8, tp, "tla")) topic = .tla else if (std.mem.eql(u8, tp, "mbt")) topic = .mbt else if (std.mem.eql(u8, tp, "patterns")) topic = .patterns;
+        }
+        var out: std.Io.Writer.Allocating = .init(a);
+        try guide.writeTo(&out.writer, topic, true);
+        const last = lastNonEmptyLine(out.written());
+        return try toolResult(a, last, null);
+    }
+
+    const spec = str(args, "spec") orelse return null;
+    const cfg_path = str(args, "config");
+    const profile = str(args, "profile");
+    const const_overrides = try parseConstOverrides(a, args);
+
+    if (std.mem.eql(u8, name, "tlz_lint")) {
+        const res = try engine.execLint(a, .{
+            .spec = spec,
+            .cfg_path = cfg_path,
+            .profile = profile,
+            .const_overrides = const_overrides,
+            .json = true,
+        });
+        const last = lastNonEmptyLine(res.stdout);
+        if (last.len == 0) return null;
+        return try toolResult(a, last, null);
+    }
+
+    if (std.mem.eql(u8, name, "tlz_inspect")) {
+        const res = try engine.execInspect(a, .{
+            .spec = spec,
+            .cfg_path = cfg_path,
+            .const_overrides = const_overrides,
+            .json = true,
+        });
+        const last = lastNonEmptyLine(res.stdout);
+        if (last.len == 0) return null;
+        return try toolResult(a, last, null);
+    }
+
+    if (std.mem.eql(u8, name, "tlz_eval")) {
+        const expr = str(args, "expr") orelse return null;
+        const res = try engine.execEval(a, .{
+            .spec = spec,
+            .expr = expr,
+            .state = str(args, "state"),
+            .cfg_path = cfg_path,
+            .profile = profile,
+            .const_overrides = const_overrides,
+            .why_not = flag(args, "whyNot"),
+            .json = true,
+        });
+        const last = lastNonEmptyLine(res.stdout);
+        if (last.len == 0) return null;
+        return try toolResult(a, last, null);
+    }
+
+    if (std.mem.eql(u8, name, "tlz_check")) {
+        const mode_str = str(args, "mode") orelse "auto";
+        if (std.mem.eql(u8, mode_str, "compiled")) return null;
+        if (flag(args, "verdict") or flag(args, "coverage")) return null;
+
+        var auto_sym = flag(args, "autoSymmetry");
+        var auto_canon = flag(args, "autoCanonicalize");
+        var por = flag(args, "por");
+        if (args.get("reduce")) |rv| switch (rv) {
+            .bool => |b| if (b) {
+                auto_sym = true;
+                auto_canon = true;
+                por = true;
+            },
+            .string => |s| {
+                var it = std.mem.splitScalar(u8, s, ',');
+                while (it.next()) |raw| {
+                    const part = std.mem.trim(u8, raw, " \t");
+                    if (std.mem.eql(u8, part, "all")) {
+                        auto_sym = true;
+                        auto_canon = true;
+                        por = true;
+                    } else if (std.mem.eql(u8, part, "none")) {
+                        auto_sym = false;
+                        auto_canon = false;
+                        por = false;
+                    } else if (std.mem.eql(u8, part, "sym") or std.mem.eql(u8, part, "symmetry")) {
+                        auto_sym = true;
+                    } else if (std.mem.eql(u8, part, "dead") or std.mem.eql(u8, part, "canonicalize")) {
+                        auto_canon = true;
+                    } else if (std.mem.eql(u8, part, "por")) {
+                        por = true;
+                    } else return null;
+                }
+            },
+            else => {},
+        };
+
+        var max_mem_bytes: ?u64 = null;
+        if (str(args, "maxMem")) |ms| {
+            max_mem_bytes = rt.parseMemLimit(io, ms) catch return null;
+        }
+        const workers_i = int(args, "workers");
+        const workers: usize = if (workers_i) |n| (if (n > 0) @intCast(n) else 1) else (std.Thread.getCpuCount() catch 1);
+        const max_states: ?u64 = if (int(args, "maxStates")) |n| (if (n >= 0) @intCast(n) else return null) else null;
+        const max_depth: ?u64 = if (int(args, "maxDepth")) |n| (if (n >= 0) @intCast(n) else return null) else null;
+        const seed: ?u64 = if (int(args, "seed")) |n| @bitCast(n) else null;
+
+        const res_opt = try engine.execCheck(a, .{
+            .spec = spec,
+            .cfg_path = cfg_path,
+            .profile = profile,
+            .const_overrides = const_overrides,
+            .workers = workers,
+            .no_deadlock = flag(args, "noDeadlock"),
+            .seed = seed,
+            .auto_symmetry = auto_sym,
+            .auto_canonicalize = auto_canon,
+            .por = por,
+            .fast = !flag(args, "deterministic"),
+            .max_states = max_states,
+            .max_depth = max_depth,
+            .budget = num(args, "budget"),
+            .timeout = num(args, "timeout") orelse 120,
+            .max_mem_bytes = max_mem_bytes,
+            .mode = if (std.mem.eql(u8, mode_str, "interp")) .interp else .auto,
+            .require_lock = flag(args, "requireLock"),
+            .strict_pack = flag(args, "strictPack"),
+            .no_witness = flag(args, "noWitness"),
+            .json = true,
+        });
+        const res = res_opt orelse return null;
+        const last = lastNonEmptyLine(res.stdout);
+        if (last.len == 0) return null;
+        return try toolResult(a, last, null);
+    }
+
+    return null;
+}
+
+fn callTool(a: std.mem.Allocator, io: std.Io, engine: *daemon.WarmEngine, self: []const u8, name: []const u8, args: std.json.ObjectMap) ![]const u8 {
+    if (callToolInProcess(a, io, engine, name, args) catch null) |res| return res;
     const argv = argvFor(a, self, name, args) catch |e| return toolResult(a, switch (e) {
         error.MissingSpec => "missing argument: spec",
         error.MissingTrace => "missing argument: trace",
@@ -244,11 +424,7 @@ fn callTool(a: std.mem.Allocator, io: std.Io, self: []const u8, name: []const u8
     const r = std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(64 << 20), .stderr_limit = .limited(1 << 20) }) catch |e|
         return toolResult(a, try std.fmt.allocPrint(a, "cannot run tlz: {s}", .{@errorName(e)}), true);
     // the result is the last non-empty line of stdout (progress lines come before it)
-    var last: []const u8 = "";
-    var it = std.mem.splitScalar(u8, r.stdout, '\n');
-    while (it.next()) |line| if (std.mem.trim(u8, line, " \r").len > 0) {
-        last = line;
-    };
+    const last = lastNonEmptyLine(r.stdout);
     if (last.len == 0) return toolResult(a, try std.fmt.allocPrint(a, "tlz printed no result; stderr: {s}", .{r.stderr[0..@min(r.stderr.len, 2000)]}), true);
     return toolResult(a, last, null);
 }
@@ -256,6 +432,8 @@ fn callTool(a: std.mem.Allocator, io: std.Io, self: []const u8, name: []const u8
 pub fn run(io: std.Io) !u8 {
     const gpa = std.heap.page_allocator;
     const self = try std.process.executablePathAlloc(io, gpa);
+    var engine = daemon.WarmEngine.init(gpa, io);
+    defer engine.deinit();
     var inbuf: [1 << 20]u8 = undefined;
     var in = std.Io.File.stdin().reader(io, &inbuf);
     var outbuf: [1 << 16]u8 = undefined;
@@ -310,7 +488,7 @@ pub fn run(io: std.Io) !u8 {
                 continue;
             };
             const args: std.json.ObjectMap = if (p.get("arguments")) |x| (if (x == .object) x.object else .empty) else .empty;
-            const res = try callTool(a, io, self, name, args);
+            const res = try callTool(a, io, &engine, self, name, args);
             try writeResponse(w, id, res);
         } else {
             try writeError(w, id, -32601, "method not found");

@@ -26,6 +26,9 @@ pub const Opts = struct {
     const_overrides: []const []const u8 = &.{},
     search_paths: []const []const u8 = &.{},
     json: bool = false,
+    out_w: ?*std.Io.Writer = null,
+    err_w: ?*std.Io.Writer = null,
+    deps_out: ?*std.ArrayList([]const u8) = null,
 };
 
 pub const Diagnostic = struct {
@@ -1029,10 +1032,7 @@ const TlzLinter = struct {
     }
 };
 
-fn writeOutput(io: std.Io, spath: []const u8, diags: []const Diagnostic, json: bool) !void {
-    var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
-    const w = &fw.interface;
+fn writeOutputTo(w: *std.Io.Writer, spath: []const u8, diags: []const Diagnostic, json: bool) !void {
     if (json) {
         const status = if (diags.len == 0) "ok" else "warn";
         try w.print("{{\"status\":\"{s}\",\"diagnostics\":[", .{status});
@@ -1061,10 +1061,21 @@ fn writeOutput(io: std.Io, spath: []const u8, diags: []const Diagnostic, json: b
             try w.print("{d} warning(s) found.\n", .{diags.len});
         }
     }
-    try w.flush();
+}
+
+fn writeOutput(io: std.Io, out_w: ?*std.Io.Writer, spath: []const u8, diags: []const Diagnostic, json: bool) !void {
+    if (out_w) |w| {
+        try writeOutputTo(w, spath, diags, json);
+        return;
+    }
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    try writeOutputTo(&fw.interface, spath, diags, json);
+    try fw.interface.flush();
 }
 
 fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []const u8) !u8 {
+    if (o.deps_out) |dl| try dl.append(a, spath);
     const src0 = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 24)) catch
         return rep.failAt("semantic", 150, .{ .file = spath }, "Cannot find source file {s}.", .{spath});
 
@@ -1096,6 +1107,7 @@ fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []c
             };
             lf_ptr = lp;
             lf_path = found.path;
+            if (o.deps_out) |dl| try dl.append(a, found.path);
         }
 
         var tdiag = tlz_type.Diag{};
@@ -1193,12 +1205,12 @@ fn runTlz(a: std.mem.Allocator, io: std.Io, o: Opts, rep: format.Rep, spath: []c
         }
     }
 
-    try writeOutput(io, spath, tl.diags.items, o.json);
+    try writeOutput(io, o.out_w, spath, tl.diags.items, o.json);
     return 0;
 }
 
 pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
-    const rep = format.Rep{ .a = a, .io = io, .json = o.json };
+    const rep = format.Rep{ .a = a, .io = io, .json = o.json, .out_w = o.out_w, .err_w = o.err_w };
     if (std.mem.endsWith(u8, o.spec, ".tlz")) {
         return runTlz(a, io, o, rep, o.spec);
     }
@@ -1222,6 +1234,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
 
     const src = std.Io.Dir.cwd().readFileAlloc(io, spath, a, .limited(1 << 26)) catch
         return rep.failAt("semantic", 150, .{ .file = spath }, "Cannot find source file {s}.", .{spath});
+    if (o.deps_out) |dl| try dl.append(a, spath);
 
     var diag: parser.Diag = .{};
     var module_m = parser.parse(a, src, &diag) catch
@@ -1231,6 +1244,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
     try files.append(a, .{ .path = spath, .module = module_m.name, .src = src });
     const lcode = try prep.loadModules(a, io, rep, spath, o.search_paths, &module_m, &files);
     if (lcode != 0) return lcode;
+    if (o.deps_out) |dl| for (files.items) |f| if (f.path.len > 0) try dl.append(a, f.path);
 
     // Optional cfg: parse if present (or required when explicitly given via -config).
     var cfg_opt: ?cfgp.Config = null;
@@ -1239,10 +1253,12 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
         cfg_opt = cfgp.parse(a, csrc, &cdiag) catch
             return rep.failAt("config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
     } else if (std.Io.Dir.cwd().readFileAlloc(io, cpath, a, .limited(1 << 22))) |csrc| {
+        if (o.deps_out) |dl| try dl.append(a, cpath);
         var cdiag: cfgp.Diag = .{};
         cfg_opt = cfgp.parse(a, csrc, &cdiag) catch
             return rep.failAt("config", 151, .{ .file = cpath, .line = cdiag.line, .col = cdiag.col }, "{s}: {s}", .{ cpath, cdiag.msg });
     } else |_| {
+        if (o.deps_out) |dl| try dl.append(a, cpath);
         if (o.cfg_path != null)
             return rep.failAt("config", 151, .{ .file = cpath }, "Cannot read configuration file {s}.", .{cpath});
     }
@@ -1356,6 +1372,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, o: Opts) !u8 {
     }
 
     // Output
-    try writeOutput(io, spath, linter.diags.items, o.json);
+    try writeOutput(io, o.out_w, spath, linter.diags.items, o.json);
     return 0;
 }

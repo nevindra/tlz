@@ -6718,7 +6718,7 @@ fn promoteWideBitSets(c: *Compiler) Err!bool {
     return promoted;
 }
 
-const IntBounds = struct {
+pub const IntBounds = struct {
     has: bool = false,
     lo: i64 = std.math.maxInt(i64),
     hi: i64 = std.math.minInt(i64),
@@ -7925,4 +7925,118 @@ fn varReadMaskRec(a: std.mem.Allocator, n: *const Node, visited: *std.AutoHashMa
         .fairness => |f| return (try varReadMaskRec(a, f.sub, visited)) | try varReadMaskRec(a, f.a, visited),
         .lambda => |d| return varReadMaskRec(a, d.body, visited),
     }
+}
+
+pub const DomInfo = struct {
+    elem: *const Ty,
+    vals: []const Value,
+    wide: bool,
+};
+
+pub const LayoutPlan = struct {
+    vty: []const *const Ty,
+    doms: []const DomInfo,
+    seq_max: []const ?u32,
+    hints: []const ?*Node,
+    var_b: []const IntBounds,
+    fn_b: []const IntBounds,
+    fn2_b: []const IntBounds,
+    field_b: std.AutoHashMapUnmanaged(u64, IntBounds),
+};
+
+/// Runs the static type, finite-domain, and packing-bound inference passes
+/// without emitting Zig source, so the packed-state bytecode VM shares the
+/// exact same state layout planner as `-compiled`.
+pub fn inferLayout(a: std.mem.Allocator, p: *E.Program) Err!?LayoutPlan {
+    var c = try Compiler.create(a, p);
+    findCands(&c) catch return null;
+    var filled = false;
+    var promoted_wide = false;
+    while (true) {
+        var iter: usize = 0;
+        while (true) : (iter += 1) {
+            c.changed = false;
+            c.restart = false;
+            if ((genOrDrop(&c) catch return null) == null) continue;
+            if (c.restart) {
+                if (iter > 200) return null;
+                @memset(c.vty, t_unknown);
+                @memset(c.wide_var_dom, null);
+                c.recops.clearRetainingCapacity();
+                continue;
+            }
+            if (!c.changed) break;
+            if (iter > 60) return null;
+        }
+        if (!filled) {
+            filled = true;
+            var some = false;
+            for (c.vty) |*t| if (t.*.* != .unknown) {
+                const u = c.fill(t.*) catch return null;
+                if (tyEql(u, t.*)) continue;
+                t.* = u;
+                some = true;
+            };
+            if (some) continue;
+        }
+        for (c.vty) |t| if (!known(t)) return null;
+        if (!promoted_wide) {
+            promoted_wide = true;
+            if (promoteWideBitSets(&c) catch return null) {
+                c.hoisted.clearRetainingCapacity();
+                c.hty.clearRetainingCapacity();
+                c.recops.clearRetainingCapacity();
+                c.recfns.clearRetainingCapacity();
+                continue;
+            }
+        }
+        break;
+    }
+
+    const hints = try a.alloc(?*Node, c.vty.len);
+    @memset(hints, null);
+    for (c.cands.items) |cd| {
+        if (cd.excluded) continue;
+        if (cd.in_cfg or std.mem.indexOf(u8, cd.name, "TypeOK") != null or std.mem.indexOf(u8, cd.name, "TypeInv") != null) {
+            collectDenseMemHints(&c, cd.node, 0, hints);
+        }
+    }
+    var pb = PackBounds{
+        .var_b = try a.alloc(IntBounds, c.vty.len),
+        .fn_b = try a.alloc(IntBounds, c.vty.len),
+        .fn2_b = try a.alloc(IntBounds, c.vty.len),
+        .seq_max = try a.alloc(?u32, c.vty.len),
+    };
+    @memset(pb.var_b, .{});
+    @memset(pb.fn_b, .{});
+    @memset(pb.fn2_b, .{});
+    @memset(pb.seq_max, null);
+    for (c.cands.items) |cd| {
+        if (cd.excluded) continue;
+        if (cd.in_cfg or std.mem.indexOf(u8, cd.name, "TypeOK") != null or std.mem.indexOf(u8, cd.name, "TypeInv") != null) {
+            collectSeqMaxBounds(&c, cd.node, 0, pb.seq_max);
+        }
+    }
+    for (c.p.constraints) |cn| collectSeqMaxBounds(&c, cn, 0, pb.seq_max);
+    collectPackBounds(&c, c.p.init, 0, &pb) catch {};
+    collectPackBounds(&c, c.p.next, 0, &pb) catch {};
+    for (c.cands.items) |cd| {
+        if (cd.excluded or !cd.in_cfg) continue;
+        collectPackBounds(&c, cd.node, 0, &pb) catch {};
+    }
+
+    const doms = try a.alloc(DomInfo, c.doms.items.len);
+    for (c.doms.items, doms) |d, *dst| {
+        dst.* = .{ .elem = d.elem, .vals = d.vals, .wide = d.wide };
+    }
+    return .{
+        .vty = c.vty,
+        .doms = doms,
+        .seq_max = pb.seq_max,
+        .hints = hints,
+        .var_b = pb.var_b,
+        .fn_b = pb.fn_b,
+        .fn2_b = pb.fn2_b,
+        .field_b = pb.field_b,
+    };
 }

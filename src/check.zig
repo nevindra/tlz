@@ -15,6 +15,7 @@ const L = @import("liveness.zig");
 const G = @import("graph.zig");
 const rt = @import("rt.zig");
 const guard_vm = @import("guard_vm.zig");
+const vm = @import("vm.zig");
 const Value = V.Value;
 
 pub const Options = struct {
@@ -37,6 +38,8 @@ pub const Options = struct {
     max_mem_bytes: ?u64 = null,
     /// called after each level
     progress: ?Progress = null,
+    /// disable the packed-state bytecode VM and force the AST interpreter (TLZ_NO_VM=1)
+    no_vm: bool = false,
 };
 
 /// The counts so far, for progress reports.
@@ -1189,6 +1192,17 @@ const Worker = struct {
 pub fn run(p: *const E.Program, opts: Options) !Result {
     if (p.por != null and opts.live == null and !opts.coverage) {
         return runPor(p, opts);
+    }
+    if (!opts.no_vm and opts.live == null and !opts.coverage and p.por == null and p.view == null and p.sym.isEmpty() and p.dead_rules.len == 0) {
+        if (vm.compile(std.heap.page_allocator, p)) |prog| {
+            defer prog.deinit();
+            if (prog.run(opts)) |vres| {
+                return vres;
+            } else |e| switch (e) {
+                error.VmBailout => {},
+                error.OutOfMemory => return error.OutOfMemory,
+            }
+        }
     }
     return runOnce(p, opts, false) catch |e| switch (e) {
         // a fairness action assigns only some variables (WF_x(A)): rare, and

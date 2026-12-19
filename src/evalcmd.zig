@@ -25,6 +25,8 @@ pub const Opts = struct {
     has_state: bool,
     why_not: bool = false,
     spath: []const u8 = "",
+    out_w: ?*std.Io.Writer = null,
+    err_w: ?*std.Io.Writer = null,
 };
 
 pub const FailedGuard = struct {
@@ -424,24 +426,34 @@ fn printState(w: *std.Io.Writer, p: *const E.Program, st: []const V.Value) !void
 
 const Failure = struct { msg: []const u8, line: u32 = 0, hint: ?[]const u8 = null };
 
+fn writeFailJson(w: *std.Io.Writer, f: Failure, in_expr: bool) !void {
+    try w.writeAll("{\"status\":\"error\",\"message\":");
+    try rt.jsonStr(w, f.msg);
+    if (f.line > 0) {
+        if (in_expr) try w.writeAll(",\"where\":\"expression\"") else try w.print(",\"line\":{d}", .{f.line});
+    }
+    if (f.hint) |h| {
+        try w.writeAll(",\"hint\":");
+        try rt.jsonStr(w, h);
+    }
+    try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
+}
+
 fn fail(io: std.Io, o: Opts, f: Failure, line_base: u32) !u8 {
     // a line inside the appended definitions is a line of the expression
     const in_expr = f.line >= line_base and line_base > 0;
-    var buf: [4096]u8 = undefined;
     if (o.json) {
-        var fw = std.Io.File.stdout().writer(io, &buf);
-        const w = &fw.interface;
-        try w.writeAll("{\"status\":\"error\",\"message\":");
-        try rt.jsonStr(w, f.msg);
-        if (f.line > 0) {
-            if (in_expr) try w.writeAll(",\"where\":\"expression\"") else try w.print(",\"line\":{d}", .{f.line});
+        if (o.out_w) |w| {
+            try writeFailJson(w, f, in_expr);
+        } else {
+            var buf: [4096]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &buf);
+            try writeFailJson(&fw.interface, f, in_expr);
+            try fw.interface.flush();
         }
-        if (f.hint) |h| {
-            try w.writeAll(",\"hint\":");
-            try rt.jsonStr(w, h);
-        }
-        try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
-        try w.flush();
+    } else if (o.err_w) |ew| {
+        if (f.line > 0 and !in_expr) try ew.print("Error: line {d}: {s}\n", .{ f.line, f.msg }) else try ew.print("Error: {s}\n", .{f.msg});
+        if (f.hint) |h| try ew.print("Hint: {s}\n", .{h});
     } else {
         if (f.line > 0 and !in_expr) std.debug.print("Error: line {d}: {s}\n", .{ f.line, f.msg }) else std.debug.print("Error: {s}\n", .{f.msg});
         if (f.hint) |h| std.debug.print("Hint: {s}\n", .{h});
@@ -497,10 +509,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
             try V.format(v, p.intern.names.items, w);
             try w.writeByte('\n');
         }
-        var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
-        try fw.interface.writeAll(out_buf.written());
-        try fw.interface.flush();
+        if (o.out_w) |ow| {
+            try ow.writeAll(out_buf.written());
+        } else {
+            var buf: [4096]u8 = undefined;
+            var fw = std.Io.File.stdout().writer(io, &buf);
+            try fw.interface.writeAll(out_buf.written());
+            try fw.interface.flush();
+        }
         return 0;
     }
 
@@ -623,10 +639,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
         }
         try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
     }
-    var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
-    try fw.interface.writeAll(out_buf.written());
-    try fw.interface.flush();
+    if (o.out_w) |ow| {
+        try ow.writeAll(out_buf.written());
+    } else {
+        var buf: [4096]u8 = undefined;
+        var fw = std.Io.File.stdout().writer(io, &buf);
+        try fw.interface.writeAll(out_buf.written());
+        try fw.interface.flush();
+    }
     return 0;
 }
 

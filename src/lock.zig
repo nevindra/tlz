@@ -371,10 +371,7 @@ pub fn verify(a: std.mem.Allocator, io: std.Io, cs: *const T.CheckedSpec, requir
     return .{ .ok = true, .locked = true, .lock_path = lpath };
 }
 
-pub fn printLockStatusJson(io: std.Io, st: VerifyStatus) !void {
-    var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
-    const w = &fw.interface;
+pub fn writeLockStatusJson(w: *std.Io.Writer, st: VerifyStatus) !void {
     try w.print("{{\"status\":\"{s}\",\"locked\":{},\"lockPath\":", .{
         if (st.ok) "ok" else "law-tampered",
         st.locked,
@@ -389,5 +386,11 @@ pub fn printLockStatusJson(io: std.Io, st: VerifyStatus) !void {
         try rt.jsonStr(w, ti);
     }
     try w.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
-    try w.flush();
+}
+
+pub fn printLockStatusJson(io: std.Io, st: VerifyStatus) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.stdout().writer(io, &buf);
+    try writeLockStatusJson(&fw.interface, st);
+    try fw.interface.flush();
 }
