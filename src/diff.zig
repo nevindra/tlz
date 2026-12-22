@@ -551,7 +551,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, old_p: *E.Program, new_p: *E.Progra
 
     // 4. Emit output
     var outbuf: [8192]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &outbuf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &outbuf);
     const w = &fw.interface;
 
     if (o.json) {

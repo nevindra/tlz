@@ -22,8 +22,11 @@ pub const Options = struct {
     threads: usize,
     check_deadlock: bool,
     io: std.Io,
-    /// give up (outcome .budget) once a level ends after this many seconds
+    /// give up (outcome .budget) after this many seconds
     budget_s: ?f64 = null,
+    /// give up (outcome .budget) as soon as this is set: the compiled checker
+    /// that an auto run builds alongside is ready
+    give_up: ?*const std.atomic.Value(bool) = null,
     /// temporal properties to check (builds the state graph while searching)
     live: ?*const L.Live = null,
     /// count, per action, the successors generated and the new states found
@@ -46,6 +49,14 @@ pub const Options = struct {
 };
 
 /// The counts so far, for progress reports.
+/// The interpreter's share of an auto run is over: its time ran out, or the
+/// compiled checker is ready.
+pub fn overBudget(opts: Options, t_start: i96) bool {
+    if (opts.give_up) |g| if (g.load(.monotonic)) return true;
+    const b = opts.budget_s orelse return false;
+    return @as(f64, @floatFromInt(nowNs(opts.io) - t_start)) / 1e9 > b;
+}
+
 pub const Stats = struct { depth: u64, generated: u64, distinct: u64, queue: u64 };
 
 pub const Progress = struct {
@@ -78,6 +89,9 @@ pub const Result = struct {
     depth: u64 = 0,
     queue_left: u64 = 0,
     bad_state: ?[]const Value = null,
+    /// a bound was reached before the way to `bad_state` was found again: there
+    /// is no trace, and `bad_state` need not be an initial state
+    no_path: bool = false,
     bad_fp: u64 = 0,
     /// States from an initial state to the bad one (invariant/deadlock), if it could be rebuilt.
     trace: ?[]const []const Value = null,
@@ -307,6 +321,9 @@ const Shared = struct {
     constrained: bool = false,
     cov_on: bool = false,
     cov_root: ?*ast.Def = null,
+    /// set by a worker that saw the interpreter's share end (see overBudget)
+    budget_hit: std.atomic.Value(bool) = .init(false),
+    t_start: i96 = 0,
     /// set by a worker that hit -maxstates, -timeout or -maxmem (a Bound)
     bound_hit: std.atomic.Value(u8) = .init(0),
     last_mem_check_ns: std.atomic.Value(i64) = .init(0),
@@ -1181,6 +1198,11 @@ const Worker = struct {
             if (start >= sh.frontier.len) break;
             // keyed: past the index of an error found, nothing smaller can come
             if (start > Key.index(sh.fail_key.load(.monotonic))) break;
+            if (overBudget(sh.opts, sh.t_start)) {
+                sh.budget_hit.store(true, .monotonic);
+                sh.stop.store(true, .release);
+                return;
+            }
             if (sh.opts.max_states != null or sh.opts.deadline_ns != null or sh.opts.max_mem_bytes != null) if (w.overBound()) |b| {
                 _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(b), .monotonic, .monotonic);
                 sh.stop.store(true, .release);
@@ -1244,8 +1266,8 @@ pub fn run(p: *const E.Program, opts: Options) !Result {
     if (!opts.collect_all and p.por != null and opts.live == null and !opts.coverage) {
         return runPor(p, opts);
     }
-    if (!opts.collect_all and !opts.no_vm and opts.live == null and !opts.coverage and p.por == null and p.view == null and p.sym.isEmpty() and p.dead_rules.len == 0) {
-        if (vm.compile(std.heap.page_allocator, p)) |prog| {
+    if (!opts.collect_all and !opts.no_vm and !opts.coverage) {
+        if (vm.compileLive(std.heap.page_allocator, p, opts.live)) |prog| {
             defer prog.deinit();
             if (prog.run(opts)) |vres| {
                 return vres;
@@ -1495,13 +1517,10 @@ fn runPor(p: *const E.Program, opts: Options) !Result {
             break;
         }
         if (opts.progress) |pr| pr.f(pr.ctx, .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = level_count });
-        if (opts.budget_s) |bs| {
-            const elapsed_s = @as(f64, @floatFromInt(nowNs(opts.io) - t_start)) / 1e9;
-            if (elapsed_s >= bs) {
-                res.outcome = .budget;
-                res.queue_left = level_count;
-                break;
-            }
+        if (overBudget(opts, t_start)) {
+            res.outcome = .budget;
+            res.queue_left = level_count;
+            break;
         }
         const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
             .maxdepth
@@ -1749,6 +1768,7 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
     for (p.invariants, inv_bc) |inv, *dst| dst.* = guard_vm.compilePred(bc_arena.allocator(), p, inv);
 
     var sh = Shared{ .p = p, .visited = &visited, .frontier = &.{}, .opts = opts, .nvars = nvars, .result = &res, .live = opts.live, .inv_bc = inv_bc };
+    sh.t_start = t_start;
     sh.constrained = p.constraints.len > 0 or p.action_constraints.len > 0;
     sh.cov_on = opts.coverage;
     sh.merges = reduced(p);
@@ -1868,11 +1888,11 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             res.queue_left = frontier.items.len;
             break;
         }
-        if (opts.budget_s) |b| if (@as(f64, @floatFromInt(nowNs(opts.io) - t_start)) / 1e9 > b) {
+        if (overBudget(opts, t_start)) {
             res.outcome = .budget;
             res.queue_left = frontier.items.len;
             break;
-        };
+        }
         if (opts.progress) |pg| pg.f(pg.ctx, .{ .depth = res.depth, .generated = res.generated, .distinct = res.distinct, .queue = frontier.items.len });
         const stop_at: Bound = if (opts.max_depth != null and res.depth >= opts.max_depth.?)
             .maxdepth
@@ -1963,9 +1983,10 @@ fn runOnce(p: *const E.Program, opts: Options, keep_h: bool) !Result {
             res.generated += w.generated;
             w.generated = 0;
         }
-        if (res.outcome == .ok and sh.bound_hit.load(.monotonic) != 0) {
-            res.outcome = .bound;
-            res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
+        const over_budget = sh.budget_hit.load(.monotonic);
+        if (res.outcome == .ok and (over_budget or sh.bound_hit.load(.monotonic) != 0)) {
+            res.outcome = if (over_budget) .budget else .bound;
+            if (!over_budget) res.bound = @fromBackingInt(@intCast(sh.bound_hit.load(.monotonic)));
             if (res.bound == .maxmem) {
                 res.peak_rss_bytes = rt.currentRssBytes();
                 res.max_mem_bytes = opts.max_mem_bytes orelse 0;

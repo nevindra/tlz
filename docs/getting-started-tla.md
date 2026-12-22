@@ -144,7 +144,7 @@ Reductions auto-disable when `PROPERTIES` or an unsafe `VIEW` is present.
 
 | Flag | When to use |
 |---|---|
-| *(default auto)* | Packed bytecode VM (fast, zero Zig dependency) with AST interpreter fallback, auto-compiling if `-budget` is exceeded |
+| *(default auto)* | Packed bytecode VM (fast, zero Zig dependency) with AST interpreter fallback; a longer run is compiled by Zig in the background, and the compiled checker takes over once built if the search is still going |
 | `--interp` | Small specs (~1–2 ms, ~12 MB RAM, zero compile latency, no Zig required) |
 | `--compiled` | Turbo multi-million-state BFS (~2–6 ms warm cache) or CI where missing Zig should fail fast (`exit 150`) |
 | `-deterministic` | Exact 1-worker counterexample tie-breaking across `--workers N` |
@@ -188,7 +188,7 @@ Passing `--trace -` streams from `stdin` and exits immediately on the first non-
 
 ## 6. Agent & CI Best Practices
 
-- **Safe defaults are built in:** `check` / `test` default to `--timeout 60 --max-mem 70%` (configure in `tlz.toml` or override on CLI; pass `--max-states` / `--max-depth` while exploring). Bound hits exit `98` with `"status":"incomplete"` and `reason` (`timeout`, `maxmem`, `maxstates`, `maxdepth`).
+- **Safe defaults are built in:** `check` / `test` default to `--timeout 60 --max-mem 70%` (a percentage is of the RAM, but at most 90% of what is free; configure in `tlz.toml` or override on CLI; pass `--max-states` / `--max-depth` while exploring). Bound hits exit `98` with `"status":"incomplete"` and `reason` (`timeout`, `maxmem`, `maxstates`, `maxdepth`).
 - **Read the last stdout line under `-json` / `-json=agent`:** every subcommand emits exactly one JSON object on the final line (use `-json=stream` for live progress lines).
 - **Avoid thread oversubscription in parallel test runners:** under `go test` (`t.Parallel()`) or `pytest -n`, pass `--interp --workers 1` for small specs so medium BFS levels don't spawn `N × N` threads.
 - **Remember `--no-deadlock`:** `--no-deadlock` (legacy TLC alias `-deadlock`) turns deadlock checking **off** (deadlock checking is on by default).

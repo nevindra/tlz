@@ -1079,7 +1079,7 @@ fn writeOutput(io: std.Io, out_w: ?*std.Io.Writer, spath: []const u8, diags: []c
         return;
     }
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     try writeOutputTo(&fw.interface, spath, diags, json);
     try fw.interface.flush();
 }

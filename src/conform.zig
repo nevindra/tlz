@@ -1509,7 +1509,7 @@ fn limitOut(r: Report, k: usize, obs: *const Obs, matched_line: ?usize, prev: us
 
 fn exitWrite(io: std.Io, out: []const u8) void {
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     fw.interface.writeAll(out) catch {};
     fw.interface.flush() catch {};
 }

@@ -639,7 +639,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *const E.Program, o: Options) !u
 
     // 8. Print output
     var outbuf: [8192]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &outbuf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &outbuf);
     const w = &fw.interface;
     if (o.json) {
         try w.print("{{\"status\":\"ok\",\"traces\":{d},\"actionsCovered\":{d},\"actionsTotal\":{d},\"uncovered\":[", .{

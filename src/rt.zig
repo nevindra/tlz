@@ -12,7 +12,7 @@ const builtin = @import("builtin");
 pub const G = @import("graph.zig");
 
 /// The tlz version, and the version of the JSON result format (`schema`).
-pub const version = "0.6.0";
+pub const version = "0.7.0";
 pub const schema = 2;
 
 pub const Str = enum(u32) { _ };
@@ -179,6 +179,37 @@ pub fn BoundedSeq(comptime Elem: type, comptime max_len: usize) type {
 pub inline fn asStrVal(v: anytype) Str {
     if (comptime isEnumStr(@TypeOf(v))) return v.toStr();
     return v;
+}
+
+/// What a value did not fit in, for the parent process (see `main`): 0 for
+/// nothing yet, else twice the number of a set's domain, or twice the number of
+/// a state variable plus one, plus 1. The first one found stays.
+var spilled: std.atomic.Value(u32) = .init(0);
+
+noinline fn noteSpill(code: u32) void {
+    @branchHint(.cold);
+    _ = spilled.cmpxchgStrong(0, code + 1, .monotonic, .monotonic);
+}
+
+/// `r`, noting the domain (its number in the compiler) that a value is not in.
+pub inline fn inDom(comptime id: u32, r: anytype) @TypeOf(r) {
+    return r catch |e| {
+        noteSpill(id * 2);
+        return e;
+    };
+}
+
+/// `r`, noting the state variable whose compact field a value does not fit in.
+pub inline fn inVar(comptime id: u32, r: anytype) @TypeOf(r) {
+    return r catch |e| {
+        noteSpill(id * 2 + 1);
+        return e;
+    };
+}
+
+pub fn outOfVar(comptime id: u32) error{BitSetOverflow} {
+    noteSpill(id * 2 + 1);
+    return error.BitSetOverflow;
 }
 
 /// Checked narrowing conversion from wide expression types to compact `State` field storage.
@@ -3258,26 +3289,47 @@ fn readProcFileLinux(path: [*:0]const u8, buf: []u8) ?[]const u8 {
     return buf[0..@min(n_rc, buf.len)];
 }
 
-/// Returns total available system memory in bytes, respecting Linux cgroup v2/v1
-/// container memory limits when present.
+/// A field of /proc/meminfo ("MemTotal:"), in bytes.
+fn memInfoLinux(field: []const u8) ?u64 {
+    var buf: [4096]u8 = undefined;
+    const text = readProcFileLinux("/proc/meminfo", &buf) orelse return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, field)) continue;
+        var it = std.mem.tokenizeAny(u8, line[field.len..], " \t\r");
+        const kb = std.fmt.parseInt(u64, it.next() orelse return null, 10) catch return null;
+        return kb *| 1024;
+    }
+    return null;
+}
+
+/// The smallest memory.max among this process's own cgroup and those around it
+/// (a systemd slice or scope outside a container: /sys/fs/cgroup itself has none).
+fn ownCgroupLimitLinux() ?u64 {
+    var buf: [4096]u8 = undefined;
+    const text = readProcFileLinux("/proc/self/cgroup", &buf) orelse return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var rel = while (lines.next()) |l| {
+        if (std.mem.startsWith(u8, l, "0::")) break l["0::".len..];
+    } else return null;
+    var min: ?u64 = null;
+    while (rel.len > 1) : (rel = rel[0 .. std.mem.lastIndexOfScalar(u8, rel, '/') orelse 0]) {
+        var pbuf: [4200]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&pbuf, "/sys/fs/cgroup{s}/memory.max", .{rel}, 0) catch return min;
+        var vbuf: [64]u8 = undefined;
+        const v = readProcFileLinux(path.ptr, &vbuf) orelse continue;
+        const lim = std.fmt.parseInt(u64, std.mem.trim(u8, v, " \t\r\n"), 10) catch continue; // "max"
+        if (lim > 0) min = if (min) |m| @min(m, lim) else lim;
+    }
+    return min;
+}
+
+/// Returns total system memory in bytes, respecting Linux cgroup v2/v1
+/// memory limits when present.
 pub fn totalMemBytes(_: std.Io) ?u64 {
     if (builtin.os.tag == .linux) {
-        var host_bytes: ?u64 = null;
-        var buf: [4096]u8 = undefined;
-        if (readProcFileLinux("/proc/meminfo", &buf)) |text| {
-            var lines = std.mem.splitScalar(u8, text, '\n');
-            while (lines.next()) |line| {
-                if (std.mem.startsWith(u8, line, "MemTotal:")) {
-                    var it = std.mem.tokenizeAny(u8, line["MemTotal:".len..], " \t\r");
-                    if (it.next()) |num_s| {
-                        if (std.fmt.parseInt(u64, num_s, 10)) |kb| {
-                            host_bytes = kb *| 1024;
-                        } else |_| {}
-                    }
-                    break;
-                }
-            }
-        }
+        var host_bytes: ?u64 = memInfoLinux("MemTotal:");
+        if (ownCgroupLimitLinux()) |lim| host_bytes = if (host_bytes) |hb| @min(hb, lim) else lim;
         var cbuf: [128]u8 = undefined;
         // cgroup v2 limit
         if (readProcFileLinux("/sys/fs/cgroup/memory.max", &cbuf)) |ctext| {
@@ -3303,8 +3355,17 @@ pub fn totalMemBytes(_: std.Io) ?u64 {
     return null;
 }
 
+/// A percentage of total RAM, but no more than what other processes leave free:
+/// 70% of a machine that is already half full would end in the OOM killer.
+fn cappedByAvailable(limit: u64, available: ?u64) u64 {
+    const av = available orelse return limit;
+    const floor: u64 = 256 << 20;
+    return @min(limit, @max(floor, av / 10 * 9));
+}
+
 /// Parses a memory limit string such as `"4G"`, `"2048M"`, `"512MiB"`, `"1.5G"`,
-/// `"1073741824"`, or `"50%"` (percentage of total/cgroup RAM).
+/// `"1073741824"`, or `"50%"` (percentage of total/cgroup RAM, at most 90% of
+/// what is available right now; an absolute size is taken as given).
 pub fn parseMemLimit(io: std.Io, raw0: []const u8) error{ InvalidMemLimit, UnknownTotalMem }!u64 {
     const raw = std.mem.trim(u8, raw0, " \t\r\n");
     if (raw.len == 0) return error.InvalidMemLimit;
@@ -3314,7 +3375,8 @@ pub fn parseMemLimit(io: std.Io, raw0: []const u8) error{ InvalidMemLimit, Unkno
         const total = totalMemBytes(io) orelse return error.UnknownTotalMem;
         const computed = @as(f64, @floatFromInt(total)) * (pct / 100.0);
         if (!std.math.isFinite(computed) or computed < 1.0) return error.InvalidMemLimit;
-        return @max(@as(u64, 1), @as(u64, @intFromFloat(computed)));
+        const limit = @max(@as(u64, 1), @as(u64, @intFromFloat(computed)));
+        return cappedByAvailable(limit, if (builtin.os.tag == .linux) memInfoLinux("MemAvailable:") else null);
     }
     var split: usize = 0;
     while (split < raw.len and (std.ascii.isDigit(raw[split]) or raw[split] == '.')) split += 1;
@@ -3924,6 +3986,21 @@ pub const Visited = struct {
             try v.growShard(si);
         }
         return insertOwnedFast(sd, fp);
+    }
+
+    /// insertOwned in a table that keeps parents: `parent` is normalised, or 0.
+    pub fn insertOwnedFrom(v: *Visited, fp0: u64, parent: u64) !bool {
+        const fp = normFp(fp0);
+        const si = shardIdx(fp);
+        const sd = &v.shards[si];
+        if (sd.rw.count.raw + 1 >= sd.ro.limit) try v.growShard(si);
+        const mask = sd.ro.slots.len - 1;
+        var i: usize = @intCast(fp & mask);
+        while (sd.ro.slots[i] != 0) : (i = (i + 1) & mask) if (sd.ro.slots[i] == fp) return false;
+        sd.ro.slots[i] = fp;
+        sd.ro.parents[i] = parent;
+        sd.rw.count.raw += 1;
+        return true;
     }
 
     inline fn insertOwnedFast(sd: *Shard, fp: u64) bool {
@@ -5768,7 +5845,7 @@ pub fn Search(comptime S: type) type {
             last.* = t;
             var buf: [512]u8 = undefined;
             if (o.json) {
-                var fw = std.Io.File.stdout().writer(o.io, &buf);
+                var fw = std.Io.File.stdout().writerStreaming(o.io, &buf);
                 fw.interface.print("{{\"event\":\"progress\",\"depth\":{d},\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"elapsed\":{d:.3}}}\n", .{ res.depth, res.generated, res.distinct, queue, t }) catch return;
                 fw.interface.flush() catch return;
             } else std.debug.print("Progress({d}) at {d:.1} s: {d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ res.depth, t, res.generated, res.distinct, queue });
@@ -7321,7 +7398,7 @@ pub fn jsonStr(w: *std.Io.Writer, s: []const u8) !void {
 /// The JSON for a search that ended in a setup problem (stdout, one line).
 pub fn jsonSetupError(io: std.Io, kind: []const u8, msg: []const u8) void {
     var buf: [1024]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
     w.writeAll("{\"status\":\"setup-error\",\"kind\":") catch return;
     jsonStr(w, kind) catch return;
@@ -7331,18 +7408,33 @@ pub fn jsonSetupError(io: std.Io, kind: []const u8, msg: []const u8) void {
     w.flush() catch return;
 }
 
+/// Where a compiled spec that ends with 97 says what did not fit.
+pub fn spillPath(a: std.mem.Allocator, consts: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}.spill", .{consts});
+}
+
 /// main() of a compiled spec: same output and exit codes as tlz.
 pub fn main(comptime S: type, init: std.process.Init) !u8 {
     return mainInner(S, init) catch |e| {
-        if (e == error.BitSetOverflow) return 97;
-        // with -json, even an internal error ends in one JSON object
         const args = init.minimal.args.toSlice(init.arena.allocator()) catch return e;
+        if (e == error.BitSetOverflow) {
+            // tlz compiles the spec again without what did not hold (see spillPath)
+            for (args, 0..) |x, i| if (std.mem.eql(u8, x, "-consts") and i + 1 < args.len) {
+                var nb: [16]u8 = undefined;
+                const code = spilled.load(.monotonic);
+                if (code == 0) break;
+                const path = spillPath(init.arena.allocator(), args[i + 1]) catch break;
+                std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = path, .data = std.fmt.bufPrint(&nb, "{d}", .{code - 1}) catch break }) catch {};
+            };
+            return 97;
+        }
+        // with -json, even an internal error ends in one JSON object
         const json = for (args) |x| {
             if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json") or std.mem.eql(u8, x, "-json=stream") or std.mem.eql(u8, x, "--json=stream")) break true;
         } else false;
         if (!json) return e;
         var buf: [512]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(init.io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(init.io, &buf);
         fw.interface.print("\n{{\"status\":\"error\",\"message\":\"internal error in the compiled checker: {s}\",\"hint\":\"OutOfMemory: add a CONSTRAINT or use -maxstates; otherwise a bug in tlz (rerun with -interp)\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ @errorName(e), version, schema }) catch return e;
         fw.interface.flush() catch return e;
         return 255;
@@ -7478,7 +7570,7 @@ fn mainInner(comptime S: type, init: std.process.Init) !u8 {
     S.sym_maps = maps;
     const fields = @typeInfo(S.State).@"struct";
     var obuf: [4096]u8 = undefined;
-    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &ofw.interface;
     {
         var c = Ctx{ .a = a };
@@ -8136,6 +8228,15 @@ test "Visited SimdBucket single-writer promotion, lossless rehash, and shardOwne
         const absent = (@as(u64, 42) << 56) | (mix(0x9999_aaaa, @intCast(k + 1)) & 0x00ff_ffff_ffff_ffff);
         try std.testing.expect(!v.contains(absent));
     }
+}
+
+test "a percentage memory limit leaves other processes their memory" {
+    const g: u64 = 1 << 30;
+    try std.testing.expectEqual(21 * g, cappedByAvailable(21 * g, null));
+    try std.testing.expectEqual(21 * g, cappedByAvailable(21 * g, 30 * g));
+    try std.testing.expectEqual(10 * g / 10 * 9, cappedByAvailable(21 * g, 10 * g));
+    try std.testing.expectEqual(@as(u64, 256 << 20), cappedByAvailable(21 * g, 1 << 20));
+    try std.testing.expectEqual(@as(u64, 1 << 20), cappedByAvailable(1 << 20, 1 << 20));
 }
 
 test "parseMemLimit and formatMemBytes" {

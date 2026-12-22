@@ -83,6 +83,12 @@ pub const Def = struct {
     /// Set before the search (eval.defNoAction): .yes when the body, and what
     /// it calls, assigns nothing and reads no next state
     no_action: enum { unknown, busy, yes, no } = .unknown,
+    /// made by byname.zig for calls of the definition of this name: not found by name
+    copy: bool = false,
+    /// a LET definition used under a prime (or another operator that reads a
+    /// different state), directly or through a later one: set by byname.zig.
+    /// Its value in the current state must not be kept for such a use
+    elsewhere: bool = false,
 
     pub fn opParam(d: *const Def, i: usize) bool {
         return d.arity.len > i and d.arity[i] > 0;
@@ -212,7 +218,7 @@ pub const Module = struct {
         var i = m.defs.len;
         while (i > 0) {
             i -= 1;
-            if (std.mem.eql(u8, m.defs[i].name, name)) return m.defs[i];
+            if (!m.defs[i].copy and std.mem.eql(u8, m.defs[i].name, name)) return m.defs[i];
         }
         return null;
     }

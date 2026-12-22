@@ -541,7 +541,7 @@ fn bindsClosed(bs: []ast.Bind, inner: u32, k: u32) bool {
     return true;
 }
 
-fn countBindNames(bs: []ast.Bind) u32 {
+pub fn countBindNames(bs: []ast.Bind) u32 {
     var k: u32 = 0;
     for (bs) |b| k += @intCast(b.names.len);
     return k;
@@ -597,7 +597,7 @@ fn hasAt(n: *const Node) bool {
 /// only in the later variables are skipped (act).
 ///   Spool(s, f, a) == ~queued /\ ..      under \E s, f, a: one test, not one per triple
 ///   \E s \in Specs, b \in Builds : Signable(s) /\ ..: one test per s, not per (s, b)
-const Hoist = struct {
+pub const Hoist = struct {
     /// the call (an operator name, or one applied to arguments) the body is,
     /// whose operator's body the guards start; null: they start the body itself
     call: ?*Node,
@@ -609,7 +609,7 @@ const Hoist = struct {
     max_level: i32,
 };
 
-const none_read: i32 = -1;
+pub const none_read: i32 = -1;
 
 fn hoistOf(a: std.mem.Allocator, q: ast.Quant) !*const Hoist {
     for (q.binds) |b| if (b.pattern != null) return error.NoHoist;
@@ -693,7 +693,7 @@ fn noActionIn(comptime T: type, x: T) bool {
     }
 }
 
-fn noActionNode(n: *Node) bool {
+pub fn noActionNode(n: *Node) bool {
     switch (n.data) {
         .prime, .action_sq, .action_angle, .fairness => return false,
         .unop => |u| if (u.op == .unchanged) return false,
@@ -1078,6 +1078,7 @@ pub const Ctx = struct {
     /// past precompute_max elements is left to be built (or only tested for
     /// membership, as SUBSET usually is) when the search needs it
     precompute: bool = false,
+    precompute_limit: usize = precompute_max,
     /// definitions without parameters already evaluated in this state (a Ctx
     /// belongs to one state); only those that read nothing of the next state
     memo: std.AutoHashMapUnmanaged(*ast.Def, Value) = .empty,
@@ -1177,7 +1178,7 @@ pub const Ctx = struct {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         // (in c's generation: scratch scopes it enters go deeper than c's)
-        var sc = Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = c.precompute, .gen = c.gen, .gen_allocs = c.gen_allocs };
+        var sc = Ctx{ .p = c.p, .a = scratch.allocator(), .next = &.{}, .precompute = c.precompute, .precompute_limit = c.precompute_limit, .gen = c.gen, .gen_allocs = c.gen_allocs };
         const v = sc.eval(d.body, null) catch |e| {
             if (e == error.EvalFailed) {
                 c.err_msg = try c.a.dupe(u8, sc.err_msg);
@@ -1452,7 +1453,7 @@ pub const Ctx = struct {
                     if (st.len == 0) empty = true else total = total *| st.len;
                 }
                 if (empty) return Value.empty_set;
-                if (c.precompute and total > precompute_max) return c.fail(n, not_precomputed ++ ": cartesian product of {d} elements", .{total});
+                if (c.precompute and total > c.precompute_limit) return c.fail(n, not_precomputed ++ ": cartesian product of {d} elements", .{total});
                 if (total > 10_000_000) return c.fail(n, "cartesian product too large", .{});
                 const out = try c.a.alloc(Value, total);
                 const idx = try c.a.alloc(usize, xs.len);
@@ -1497,6 +1498,11 @@ pub const Ctx = struct {
                 const idx = try c.a.alloc(usize, fs.len);
                 @memset(idx, 0);
                 for (sets) |s| if (s.len == 0) return Value.empty_set;
+                if (c.precompute) {
+                    var total: usize = 1;
+                    for (sets) |s| total *|= s.len;
+                    if (total > @max(c.precompute_limit, 1 << 20)) return c.fail(n, not_precomputed ++ ": {d} records", .{total});
+                }
                 const id: u32 = @intCast(n.cache);
                 while (true) {
                     const vs = try c.a.alloc(Value, fs.len);
@@ -1527,7 +1533,7 @@ pub const Ctx = struct {
                 var total: usize = 1;
                 for (dom) |_| {
                     total = std.math.mul(usize, total, rng.len) catch return c.fail(n, "function set too large", .{});
-                    if (c.precompute and total > precompute_max) return c.fail(n, not_precomputed ++ ": {d}+ functions", .{total});
+                    if (c.precompute and total > c.precompute_limit) return c.fail(n, not_precomputed ++ ": {d}+ functions", .{total});
                     if (total > 1_000_000) return c.fail(n, "function set too large to enumerate", .{});
                 }
                 if (rng.len == 0 and dom.len > 0) return Value.empty_set;
@@ -1694,7 +1700,7 @@ pub const Ctx = struct {
     }
 
     /// Sorted keys that are 1..n (n >= 0).
-    fn isOneToN(ks: []const Value) bool {
+    pub fn isOneToN(ks: []const Value) bool {
         for (ks, 0..) |k, i| if (k != .int or k.int != @as(i64, @intCast(i + 1))) return false;
         return true;
     }
@@ -1777,7 +1783,7 @@ pub const Ctx = struct {
             .subset => {
                 const s = try c.evalSet(e, env);
                 if (s.len > 20) return c.fail(n, "SUBSET of a set with {d} elements", .{s.len});
-                if (c.precompute and (@as(usize, 1) << @intCast(s.len)) > precompute_max) return c.fail(n, not_precomputed ++ ": SUBSET of {d} elements", .{s.len});
+                if (c.precompute and (@as(usize, 1) << @intCast(s.len)) > c.precompute_limit) return c.fail(n, not_precomputed ++ ": SUBSET of {d} elements", .{s.len});
                 const total = @as(usize, 1) << @intCast(s.len);
                 const out = try c.a.alloc(Value, total);
                 for (out, 0..) |*o, mask| {

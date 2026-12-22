@@ -70,7 +70,7 @@ Trace steps contain `action` (`null` on initial state), `changed`, JSON `state`,
 
 ## Engine Tiers & Warm Caching
 
-- **Packed-state bytecode VM** (default for safety runs without external Zig): zero-dependency flat-byte BFS with automatic fallback to the AST interpreter; set `TLZ_NO_VM=1` to force the AST interpreter.
+- **Packed-state bytecode VM** (default without external Zig; safety, `PROPERTIES` and `SYMMETRY`): zero-dependency flat-byte BFS with automatic fallback to the AST interpreter; set `TLZ_NO_VM=1` to force the AST interpreter.
 - **Warm local daemon** (`tlz daemon start|stop|status [-idle SECS] [-json]`): keeps parsed specs, type envs, and pre-compiled VM bytecode hot in memory (default idle exit: `600s`). Eligible CLI calls (`check`, `eval`, `lint`, `inspect`) automatically route through a running matching daemon and silently fall back if none is running; pass `--no-daemon` or set `TLZ_NO_DAEMON=1` to bypass. Every lookup re-hashes all dependent files via SHA-256 so edits invalidate immediately.
 
 ## MCP Server (`tlz mcp`)

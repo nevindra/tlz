@@ -8,6 +8,7 @@ const parser = @import("parser.zig");
 const modules = @import("modules.zig");
 const cfgp = @import("cfg.zig");
 const E = @import("eval.zig");
+const byname = @import("byname.zig");
 const V = @import("value.zig");
 const L = @import("liveness.zig");
 const Sym = @import("symmetry.zig");
@@ -594,6 +595,10 @@ pub fn prepareBuffers(
     for (p.m.assumes) |as| r.node(as.node) catch {
         const sl = specLoc(src, spath, p);
         return rep.failAt("semantic", 150, sl, "{s}:{d}: {s}", .{ sl.file.?, sl.line, p.err_msg });
+    };
+    byname.run(a, &p.m) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return rep.failAt("unsupported", 150, .{ .file = spath, .hint = "write the action out for the variable, or pass it the values it needs" }, "{s}: a recursive operator primes a parameter that keeps changing", .{spath}),
     };
 
     p.consts = try a.alloc(V.Value, p.m.constants.len);
@@ -1206,25 +1211,64 @@ pub fn notCompilable(pr: *const Prep) ?[]const u8 {
 }
 
 pub fn emitZig(a: std.mem.Allocator, pr: *Prep, why: *[]const u8) ?cache.Emitted {
+    var comp: compile.Compiler = undefined;
+    return emitZigWith(a, pr, .{}, &comp, why);
+}
+
+/// The Zig source without the compact layouts of `deny`; `comp` is what made it.
+pub fn emitZigWith(a: std.mem.Allocator, pr: *Prep, deny: compile.Deny, comp: *compile.Compiler, why: *[]const u8) ?cache.Emitted {
     if (notCompilable(pr)) |w| {
         why.* = w;
         return null;
     }
-    var comp = compile.Compiler.create(a, &pr.p) catch |e| {
+    comp.* = compile.Compiler.create(a, &pr.p) catch |e| {
         why.* = @errorName(e);
         return null;
     };
+    comp.deny = deny;
     if (pr.prop_nodes.len > 0) comp.live = &pr.live;
     comp.strict_pack = pr.strict_pack;
-    const code = compile.emit(&comp, pr.check_deadlock, pr.spath, pr.cpath) catch |e| {
+    const code = compile.emit(comp, pr.check_deadlock, pr.spath, pr.cpath) catch |e| {
         pr.strict_pack_err = comp.strict_pack_err;
         const fl = ast.fileLine(pr.p.src_files, pr.spath, comp.err_line);
         why.* = if (e == error.CompileFailed) std.fmt.allocPrint(a, "{s}:{d}: {s}", .{ fl.file, fl.line, comp.err_msg }) catch "compile failed" else @errorName(e);
         return null;
     };
-    const blob = compile.constsBlob(&comp, pr.check_deadlock) catch {
+    const blob = compile.constsBlob(comp, pr.check_deadlock) catch {
         why.* = comp.err_msg;
         return null;
     };
     return .{ .code = code, .blob = blob };
+}
+
+/// The Zig source of the layout to run: the first one without a note in the
+/// cache that a run left it (see cache.saveSpill).
+pub const Settled = struct {
+    comp: compile.Compiler,
+    em: cache.Emitted,
+    hash: []const u8,
+
+    /// Notes that a run with this layout ended with `spill`.
+    pub fn spilled(s: *const Settled, a: std.mem.Allocator, io: std.Io, cache_dir: []const u8, spill: u32) void {
+        cache.saveSpill(a, io, cache_dir, s.hash, spill);
+    }
+};
+
+/// Null with `why` empty: every layout was tried and left, use the interpreter.
+pub fn settle(a: std.mem.Allocator, io: std.Io, pr: *Prep, cache_dir: []const u8, mcpu: []const u8, why: *[]const u8) error{OutOfMemory}!?*Settled {
+    const s = try a.create(Settled);
+    var deny: compile.Deny = .{};
+    while (true) {
+        s.em = emitZigWith(a, pr, deny, &s.comp, why) orelse {
+            // the spec did compile with the layout before this one
+            if (deny.all or deny.vars.len + deny.doms.len > 0) why.* = "";
+            return null;
+        };
+        s.hash = try a.dupe(u8, &cache.cacheKeyFor(s.em.code, mcpu));
+        const spill = cache.readSpill(a, io, cache_dir, s.hash) orelse return s;
+        deny = (s.comp.denyMore(spill) catch return error.OutOfMemory) orelse {
+            why.* = "";
+            return null;
+        };
+    }
 }

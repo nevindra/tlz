@@ -2086,7 +2086,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         var ic = E.Ctx{ .p = p, .a = init_arena.allocator(), .next = next_opt, .init_mode = true, .trail = trail, .same = same, .level = 1 };
         ic.act(p.init, null, null, .{ .ctx = &inits, .emit = SuccList.emit }) catch |e| {
             var obuf: [2048]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &obuf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
             const msg = if (ic.err_msg.len > 0) ic.err_msg else @errorName(e);
             if (o.json) {
                 try fw.interface.writeAll("{\"status\":\"error\",\"mode\":\"mbt\",\"message\":");
@@ -2101,7 +2101,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
     }
     if (inits.states.items.len == 0) {
         var obuf: [1024]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &obuf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
         if (o.json) {
             try fw.interface.print("{{\"status\":\"setup-error\",\"kind\":\"semantic\",\"message\":\"spec has no initial states\",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
         } else {
@@ -2204,7 +2204,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
         // Deterministic replay of a saved .jsonl reproducer.
         const loaded = loadRepro(a, io, rpath) catch |e| {
             var obuf: [1024]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &obuf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
             const msg = try std.fmt.allocPrint(a, "cannot read replay file '{s}': {s}", .{ rpath, @errorName(e) });
             if (o.json) {
                 try fw.interface.writeAll("{\"status\":\"setup-error\",\"kind\":\"config\",\"message\":");
@@ -2465,7 +2465,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, pr: *prep.Prep, o: Options) !u8 {
 
     const elapsed = @as(f64, @floatFromInt(std.Io.Timestamp.now(io, .awake).nanoseconds - t0)) / 1e9;
     var obuf: [8192]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &obuf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &fw.interface;
 
     if (failure) |fail| {

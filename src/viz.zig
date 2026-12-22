@@ -758,7 +758,7 @@ pub fn runViz(
 
     if (std.mem.eql(u8, out_path, "-")) {
         var obuf: [16 * 1024]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &obuf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
         try fw.interface.writeAll(html);
         try fw.interface.flush();
         return 0;
@@ -770,7 +770,7 @@ pub fn runViz(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = html });
 
     var obuf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &obuf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &fw.interface;
     if (opts.json) {
         try w.writeAll("{\"status\":\"ok\",\"out\":");
@@ -935,7 +935,7 @@ pub fn runStudio(
     defer server.deinit(io);
 
     var obuf: [1024]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &obuf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
     try fw.interface.print("tlz studio running at http://127.0.0.1:{d}  (spec: {s}, Ctrl-C to stop)\n", .{ opts.port, opts.spec_path });
     try fw.interface.flush();
 

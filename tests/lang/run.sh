@@ -190,4 +190,55 @@ cmp_paths "SANY ASCII ops, radix literals, deferred primed reads" SanyOps.tla
 both "action composition (\\cdot)" 'r["status"] == "ok" and r["distinct"] == 10 and r["generated"] == 14' Cdot.tla
 cmp_paths "action composition (\\cdot)" Cdot.tla
 
+# --- operator arguments under a prime or a temporal operator are expressions, not
+# values: the VM, the interpreter and the compiled path agree with TLC
+every() { # name expr args...: the check on the bytecode VM, the interpreter and the compiled path
+  local name=$1 expr=$2; shift 2
+  jcheck "$name (vm)" "$expr" env TLZ_NO_VM=0 "$T" -json -interp "$@"
+  jcheck "$name (interp)" "$expr" env TLZ_NO_VM=1 "$T" -json -interp "$@"
+  jcheck "$name (compiled)" "$expr and r[\"path\"] == \"compiled\"" "$T" -json -compiled "$@"
+}
+case=0
+for want in 4,4 4,4 4,4 4,4 7,3 7,4 4,4 4,4 4,4 4,4 5,2 4,3 4,4 4,4; do
+  case=$((case + 1))
+  every "call by name, form $case" "r['status'] == 'ok' and (r['generated'], r['distinct']) == ($want)" -const Case=$case ByName.tla
+done
+every "call by name: [](a), a ~> b, [][v' # v]_v" 'r["status"] == "ok" and r["distinct"] == 4' ByNameLive.tla
+every "call by name: [](a) violated" 'r["status"] == "invariant" and r["name"] == "Below3" and len(r["trace"]) == 4' -config ByNameLiveBelow3.cfg ByNameLive.tla
+every "call by name: a ~> b violated" 'r["status"] == "liveness" and r["name"] == "Never7"' -config ByNameLiveNever7.cfg ByNameLive.tla
+every "call by name: [][v' > v]_v violated" 'r["status"] == "action-property" and r["name"] == "Climbing" and len(r["trace"]) == 5' -config ByNameLiveClimbing.cfg ByNameLive.tla
+
+# --- values without a fixed layout, and expressions without bytecode
+for vm in 0 1; do for w in 1 4; do
+  jcheck "loose values (TLZ_NO_VM=$vm, $w workers)" 'r["status"] == "ok" and r["generated"] == 36743 and r["distinct"] == 23768 and r["depth"] == 12' env TLZ_NO_VM=$vm "$T" -json -interp -workers $w Loose.tla
+  jcheck "loose values, violated (TLZ_NO_VM=$vm, $w workers)" 'r["status"] == "invariant" and r["name"] == "Bound" and len(r["trace"]) == 10' env TLZ_NO_VM=$vm "$T" -json -interp -workers $w -config LooseBad.cfg Loose.tla
+done; done
+
+# --- what the VM has a short cut for, and look-alikes; one step per way an action holds (counts from TLC)
+every "short cuts and look-alikes" 'r["status"] == "ok" and (r["generated"], r["distinct"], r["depth"]) == (22766, 2856, 7)' Shapes.tla
+case=0
+for want in 91 91 91 91 61 91 67 61 61 61 61 52 31; do
+  case=$((case + 1))
+  for vm in 0 1; do jcheck "steps of an action, form $case (TLZ_NO_VM=$vm)" "r['status'] == 'ok' and (r['generated'], r['distinct']) == ($want, 20)" env TLZ_NO_VM=$vm "$T" -json -interp -const Case=$case Steps.tla; done
+done
+
+# --- stdout and stderr in one file: neither writes over the other
+log=$(mktemp)
+echo "kept" > "$log"
+"$T" -interp Shapes.tla >> "$log" 2>&1
+"$T" -interp Shapes.tla > "$log.both" 2>&1
+if head -1 "$log" | grep -qx kept && ! grep -qP '\x00' "$log.both" && [ "$(tail -n +2 "$log" | wc -l)" = "$(wc -l < "$log.both")" ]; then ok "stdout and stderr in one file"; else bad "stdout and stderr in one file"; fi
+rm -f "$log" "$log.both"
+
+# --- the trace of a violation among the last states (once: a table that filled up, forever)
+jcheck "trace of a late violation" 'r["status"] == "invariant" and len(r["trace"]) == 5 and r["trace"][4]["state"] == {"a": 60, "b": 60, "c": 60, "d": 1}' timeout 60 "$T" -json -interp TailTrace.tla
+
+# --- a value the compiled layout has no room for: built again with a wider one,
+# which the next run starts from (#101)
+wide=$(mktemp -d)
+jcheck "a set that outgrows its bitset stays compiled" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 12' env TLZ_CACHE="$wide" "$T" -json -compiled GrowSet.tla
+jcheck "a set that outgrows its bitset, second run" 'r["status"] == "ok" and r["path"] == "compiled" and r["distinct"] == 12' env TLZ_CACHE="$wide" "$T" -json -compiled GrowSet.tla
+rm -rf "$wide"
+cmp_paths "functions over 1..n are sequences" FnSeqs.tla
+
 if [ $fail -eq 0 ]; then echo "ALL OK"; else echo "SOME FAILED"; exit 1; fi

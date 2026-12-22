@@ -232,6 +232,7 @@ pub fn lookupFastCache(
     if (bin_hash.len != 32) return null;
     const bin_path = std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, bin_hash }) catch return null;
     if (!exists(io, bin_path)) return null;
+    if (readSpill(a, io, cache_dir, bin_hash) != null) return null;
 
     var files: std.ArrayList(ast.SrcFile) = .empty;
     files.append(a, .{ .path = spath, .module = "", .src = "" }) catch return null;
@@ -247,6 +248,34 @@ pub fn lookupFastCache(
         files.append(a, .{ .path = fpath, .module = "", .src = "" }) catch return null;
     }
     return .{ .bin = bin_path, .consts = consts_path, .spath = spath, .src_files = files.items };
+}
+
+/// The file that says a value did not fit in the layout of a cached binary, and
+/// where (see rt.noteSpill): that binary is not run again.
+fn spillNote(a: std.mem.Allocator, cache_dir: []const u8, hash: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{s}/{s}/spill", .{ cache_dir, hash });
+}
+
+pub fn readSpill(a: std.mem.Allocator, io: std.Io, cache_dir: []const u8, hash: []const u8) ?u32 {
+    return readNumber(a, io, spillNote(a, cache_dir, hash) catch return null);
+}
+
+pub fn saveSpill(a: std.mem.Allocator, io: std.Io, cache_dir: []const u8, hash: []const u8, spill: u32) void {
+    const path = spillNote(a, cache_dir, hash) catch return;
+    const text = std.fmt.allocPrint(a, "{d}", .{spill}) catch return;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text }) catch {};
+}
+
+/// What the compiled spec run with `consts` says did not fit, taken once.
+pub fn takeSpill(a: std.mem.Allocator, io: std.Io, consts: []const u8) ?u32 {
+    const path = rt.spillPath(a, consts) catch return null;
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    return readNumber(a, io, path);
+}
+
+fn readNumber(a: std.mem.Allocator, io: std.Io, path: []const u8) ?u32 {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64)) catch return null;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, text, " \r\n"), 10) catch null;
 }
 
 pub fn saveFastCache(
@@ -341,7 +370,7 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
         const code = childCode(term);
         if (o.json) {
             var buf: [1024]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &buf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &buf);
             const w = &fw.interface;
             try w.print("\n{{\"status\":\"error\",\"message\":\"the compiled checker was killed by signal {d}\",\"hint\":\"often out of memory: add a CONSTRAINT, use -maxstates, or fewer -workers\",\"generated\":0,\"distinct\":0,\"queue\":0,\"depth\":0,\"path\":\"compiled\"", .{@backingInt(term.signal)});
             try format.jsonTail(w);
@@ -353,20 +382,23 @@ pub fn runBinary(a: std.mem.Allocator, io: std.Io, o: RunOpts, bin: []const u8, 
     return childCode(term);
 }
 
-/// Kills a child process (the zig build) at a deadline, unless it is done first.
+/// Kills a child process (the zig build) at a deadline, or when it is no longer
+/// wanted, unless it is done first.
 const Watchdog = struct {
     io: std.Io,
     pid: std.process.Child.Id,
     deadline_ns: ?i96,
+    cancel: ?*const std.atomic.Value(u32) = null,
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(d: *Watchdog) void {
         while (!d.done.load(.acquire)) {
-            if (std.Io.Timestamp.now(d.io, .awake).nanoseconds >= d.deadline_ns.?) {
+            const late = d.deadline_ns != null and std.Io.Timestamp.now(d.io, .awake).nanoseconds >= d.deadline_ns.?;
+            if (late or (d.cancel != null and d.cancel.?.load(.acquire) != 0)) {
                 std.posix.kill(d.pid, .KILL) catch {};
                 return;
             }
-            d.io.sleep(.fromMilliseconds(50), .awake) catch return;
+            d.io.sleep(.fromMilliseconds(if (d.cancel != null) 5 else 50), .awake) catch return;
         }
     }
 };
@@ -415,7 +447,7 @@ fn firstZigError(a: std.mem.Allocator, raw: []const u8, tmp_prefix: []const u8) 
 /// specs so Zig reuses compiled `std`/`compiler-rt` artifacts and targets `-mcpu=native`
 /// by default (override via `TLZ_MCPU`). When `err_out` is non-null and the build fails,
 /// it receives the first Zig compiler error line captured from stderr.
-pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, mcpu: []const u8, deadline_ns: ?i96, err_out: ?*?[]const u8) !?[]const u8 {
+pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []const u8, em: Emitted, mcpu: []const u8, deadline_ns: ?i96, cancel: ?*const std.atomic.Value(u32), err_out: ?*?[]const u8) !?[]const u8 {
     if (err_out) |eo| eo.* = null;
     const cwd = std.Io.Dir.cwd();
     var sfx: [8]u8 = undefined;
@@ -439,8 +471,8 @@ pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []
         cwd.deleteTree(io, tmp) catch {};
         return null;
     };
-    var dog = Watchdog{ .io = io, .pid = child.id.?, .deadline_ns = deadline_ns };
-    const dog_t: ?std.Thread = if (deadline_ns != null) std.Thread.spawn(.{}, Watchdog.run, .{&dog}) catch null else null;
+    var dog = Watchdog{ .io = io, .pid = child.id.?, .deadline_ns = deadline_ns, .cancel = cancel };
+    const dog_t: ?std.Thread = if (deadline_ns != null or cancel != null) std.Thread.spawn(.{}, Watchdog.run, .{&dog}) catch null else null;
     var stderr_buf: std.ArrayList(u8) = .empty;
     if (child.stderr) |ef| {
         var rbuf: [4096]u8 = undefined;
@@ -493,11 +525,63 @@ pub fn buildBinary(a: std.mem.Allocator, io: std.Io, cache: []const u8, hash: []
     return bin;
 }
 
+/// The compiled checker of an auto run, built while the interpreter already
+/// searches: whichever is done first gives the result.
+pub const Background = struct {
+    io: std.Io,
+    cache_dir: []const u8,
+    hash: []const u8,
+    em: Emitted,
+    mcpu: []const u8,
+    deadline_ns: ?i96,
+    arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    thread: ?std.Thread = null,
+    /// 1: the interpreter was done first (also a futex, to end the head start)
+    cancel: std.atomic.Value(u32) = .init(0),
+    /// the checker is there: the interpreter gives up (check.Options.give_up)
+    ready: std.atomic.Value(bool) = .init(false),
+    /// zig could not build it: the interpreter goes on to the end
+    failed: std.atomic.Value(bool) = .init(false),
+    bin: ?[]const u8 = null,
+    err: ?[]const u8 = null,
+    build_s: f64 = 0,
+
+    /// Most specs are done by then, without having started zig at all.
+    const head_start_ms = 150;
+
+    pub fn start(b: *Background) void {
+        b.thread = std.Thread.spawn(.{}, Background.run, .{b}) catch null;
+        if (b.thread == null) b.failed.store(true, .release);
+    }
+
+    fn run(b: *Background) void {
+        b.io.futexWaitTimeout(u32, &b.cancel.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(head_start_ms), .clock = .awake } }) catch {};
+        if (b.cancel.load(.acquire) != 0) return;
+        const t0 = std.Io.Timestamp.now(b.io, .awake);
+        std.Io.Dir.cwd().createDirPath(b.io, b.cache_dir) catch {};
+        b.bin = buildBinary(b.arena.allocator(), b.io, b.cache_dir, b.hash, b.em, b.mcpu, b.deadline_ns, &b.cancel, &b.err) catch null;
+        b.build_s = format.secsSince(b.io, t0);
+        if (b.bin != null) b.ready.store(true, .release) else b.failed.store(true, .release);
+    }
+
+    /// Ends the build if it still runs, and waits for its thread.
+    pub fn stop(b: *Background) void {
+        b.cancel.store(1, .release);
+        b.io.futexWake(u32, &b.cancel.raw, 1);
+        b.join();
+    }
+
+    pub fn join(b: *Background) void {
+        if (b.thread) |t| t.join();
+        b.thread = null;
+    }
+};
+
 /// -timeout ran out while the compiled checker was being built.
 pub fn timedOutBuilding(rep: format.Rep, json: bool, stats: check.Stats, secs: f64) u8 {
     if (json) {
         var buf: [1024]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(rep.io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(rep.io, &buf);
         const w = &fw.interface;
         w.print("{{\"status\":\"incomplete\",\"reason\":\"timeout\",\"hint\":\"-timeout ran out while compiling the spec (the interpreter alone did not finish within -budget). Raise -timeout, or use -interp\",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d},\"path\":\"interp\",\"elapsed\":{d:.3}", .{ stats.generated, stats.distinct, stats.queue, stats.depth, secs }) catch return 98;
         format.jsonTail(w) catch return 98;
@@ -534,7 +618,7 @@ pub fn runCmd(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     for (args) |x| {
         if (std.mem.eql(u8, x, "-json") or std.mem.eql(u8, x, "--json")) json = true else if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "-help") or std.mem.eql(u8, x, "--help")) {
             var hb: [1024]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &hb);
+            var fw = std.Io.File.stdout().writerStreaming(io, &hb);
             try fw.interface.writeAll(
                 \\Usage:
                 \\  tlz cache path [-json]   print the compiled-checker cache directory
@@ -549,7 +633,7 @@ pub fn runCmd(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     }
     const dir_path = try cacheDir(a, io, env);
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
 
     if (std.mem.eql(u8, sub, "path")) {

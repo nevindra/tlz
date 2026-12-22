@@ -24,7 +24,7 @@ tlz check --trace-diff Spec.tla                              # 6. Inspect compac
 2. **Parse only the last line of stdout under `-json` / `-json=agent`.** Every subcommand emits one JSON object on the final line (Schema 2 for `-json`; Schema 3 for `-json=agent` with delta-only transitions, COI-sliced initial states, static lints, and dead actions).
 3. **Never copy or regex-mutate `.cfg` files.** Use repeatable `-const NAME=VALUE` (or `-D`, or `-const Op<-AltOp`) for parameter sweeps and planted-bug checks, or `-config -` for stdin cfg.
 4. **Pick the right execution mode:**
-   - Default safety runs: zero-dependency packed-state bytecode VM with automatic fallback to the AST interpreter (`TLZ_NO_VM=1` forces AST interpreter).
+   - Default runs (safety, `PROPERTIES`, `SYMMETRY`): zero-dependency packed-state bytecode VM with automatic fallback to the AST interpreter (`TLZ_NO_VM=1` forces AST interpreter).
    - Small specs / tight edit loop: `--interp` (~1–2 ms, no Zig required).
    - Large specs / repeated checks / CI with Zig 0.17.1: `--compiled` (fails fast with exit `150` and first Zig compiler error line if build fails).
    - Parallel test suites (`t.Parallel()`, `pytest -n`): `--interp --workers 1` to avoid `N × N` thread oversubscription.

@@ -6,9 +6,16 @@
 //! `rt.Visited` (`SimdBucket` single-writer partitioned-owner mode for fast
 //! safety runs, automatic `keep_parents = true` replay on invariant/deadlock).
 //!
-//! Any unsupported AST construct or runtime overflow (narrow-int bounds,
-//! bounded-seq capacity, out-of-domain bitset/dom_fn index) returns `null` /
-//! `error.VmBailout` so callers fall back transparently to the AST interpreter.
+//! A value with no compact form is `boxed`: the state holds its number in a
+//! `BoxPool`. An expression the VM has no code for is left to the interpreter
+//! (`AstEval`), on the variables it reads. Temporal properties are recorded as
+//! the search goes (`LiveRec`) and checked by `graph.zig`; SYMMETRY dedups
+//! states by the fingerprint of their orbit (`stateFp`).
+//!
+//! What is left (VIEW, SYMMETRY with a temporal property, ...) and a runtime
+//! overflow (narrow-int bounds, bounded-seq capacity, out-of-domain
+//! bitset/dom_fn index) returns `null` / `error.VmBailout`, so callers fall back
+//! transparently to the AST interpreter.
 
 const std = @import("std");
 const ast = @import("ast.zig");
@@ -19,6 +26,9 @@ const E = @import("eval.zig");
 const C = @import("compile.zig");
 const rt = @import("rt.zig");
 const check = @import("check.zig");
+const L = @import("liveness.zig");
+const G = @import("graph.zig");
+const Sym = @import("symmetry.zig");
 
 pub const Error = error{
     VmBailout,
@@ -26,7 +36,11 @@ pub const Error = error{
 };
 
 const max_vars = 64;
-const max_regs = 128;
+/// The first registers hold what actions bind (\E, LET, arguments), the others
+/// the steps of one expression. They are kept apart: what follows an \E in a
+/// conjunction runs inside its loop, before the other values are tried.
+const act_regs = 64;
+const max_regs = act_regs + 128;
 const max_state_bytes = 4096;
 const max_scratch_bytes = 8192;
 const max_seq_inline = 64;
@@ -119,8 +133,8 @@ pub const TypeDesc = struct {
     pub const Tag = union(enum) {
         boolean,
         int: IntKind,
-        /// `is_model`: true for model values, false for interned strings.
-        str_atom: bool,
+        /// A string or a model value, by its number (see `atomRaw`).
+        str_atom,
         /// 1-byte index into `doms[dom_idx]`.
         enum_str: u32,
         /// 1/2/4/8-byte bitmask into `doms[dom_idx]` (<= 64 elements).
@@ -133,11 +147,15 @@ pub const TypeDesc = struct {
         rec: struct { fields: []const RecFieldDesc, is_variant: bool },
         /// Inline bounded sequence: `len_bytes` (1 or 2) followed by `max_len * elem.size`.
         bounded_seq: struct { elem: *const TypeDesc, max_len: u32, len_bytes: u8 },
+        /// A value with no fixed layout (a set or function without a known
+        /// domain, an unbounded sequence): its number in `pool`, equal exactly
+        /// for equal values. `elem`: of a set, the type its elements fit in.
+        boxed: struct { pool: *BoxPool, elem: ?*const TypeDesc = null },
     };
 
     pub inline fn isScalar(td: *const TypeDesc) bool {
         return switch (td.tag) {
-            .boolean, .int, .str_atom, .enum_str, .bitset => true,
+            .boolean, .int, .str_atom, .enum_str, .bitset, .boxed => true,
             else => false,
         };
     }
@@ -150,7 +168,7 @@ pub const TypeDesc = struct {
         return switch (td.tag) {
             .boolean => ptr[0],
             .int => |k| @bitCast(k.read(ptr)),
-            .str_atom => std.mem.readInt(u32, ptr[0..4], .little),
+            .str_atom, .boxed => std.mem.readInt(u32, ptr[0..4], .little),
             .enum_str => ptr[0],
             .bitset => |b| switch (b.width) {
                 1 => ptr[0],
@@ -170,7 +188,7 @@ pub const TypeDesc = struct {
                 return true;
             },
             .int => |k| return k.write(ptr, @bitCast(raw)),
-            .str_atom => {
+            .str_atom, .boxed => {
                 std.mem.writeInt(u32, ptr[0..4], @truncate(raw), .little);
                 return true;
             },
@@ -198,9 +216,8 @@ pub const TypeDesc = struct {
         if (a.size != b.size) return false;
         if (std.meta.activeTag(a.tag) != std.meta.activeTag(b.tag)) return false;
         return switch (a.tag) {
-            .boolean => true,
+            .boolean, .boxed, .str_atom => true,
             .int => |k| k == b.tag.int,
-            .str_atom => |m| m == b.tag.str_atom,
             .enum_str => |d| d == b.tag.enum_str,
             .bitset => |x| x.dom == b.tag.bitset.dom and x.width == b.tag.bitset.width,
             .wide_bitset => |x| x.dom == b.tag.wide_bitset.dom and x.words == b.tag.wide_bitset.words,
@@ -220,6 +237,16 @@ pub const TypeDesc = struct {
                 break :blk true;
             },
             .bounded_seq => |x| x.max_len == b.tag.bounded_seq.max_len and x.elem.eql(b.tag.bounded_seq.elem),
+        };
+    }
+
+    /// Every value an expression of this kind can have has a register form: one
+    /// that does not fit is not to be expected (see ExprCompiler.must_fit).
+    fn isTotal(td: *const TypeDesc) bool {
+        return switch (td.tag) {
+            .boolean, .boxed => true,
+            .int => |k| k == .i64,
+            else => false,
         };
     }
 
@@ -247,6 +274,19 @@ pub const TypeDesc = struct {
     }
 };
 
+/// The number of a string or a model value, as in the compiled path.
+fn atomRaw(v: Value) ?u32 {
+    return switch (v) {
+        .str => |x| x,
+        .model => |x| x | rt.model_bit,
+        else => null,
+    };
+}
+
+fn atomValue(raw: u32) Value {
+    return if (raw & rt.model_bit != 0) .{ .model = raw & ~rt.model_bit } else .{ .str = raw };
+}
+
 pub const DomTable = struct {
     vals: []const Value,
     elem_td: ?*const TypeDesc = null,
@@ -255,8 +295,8 @@ pub const DomTable = struct {
     int_lo: i64 = 0,
     int_hi: i64 = 0,
     is_contig_int: bool = false,
-    /// Non-null when all elements are strs or all are models.
-    atom_kind: enum { none, str, model } = .none,
+    /// All elements are strings or model values.
+    atoms: bool = false,
     /// O(1) direct LUT for atom ids in `[atom_lut_base, atom_lut_base + atom_lut.len)`.
     atom_lut_base: u32 = 0,
     atom_lut: []const u8 = &.{},
@@ -297,7 +337,7 @@ pub const DomTable = struct {
             if (x < d.int_lo or x > d.int_hi) return null;
             return @intCast(x - d.int_lo);
         }
-        if (d.atom_kind != .none) {
+        if (d.atoms) {
             const id: u32 = @truncate(raw);
             if (d.atom_lut.len > 0) {
                 const delta = id -% d.atom_lut_base;
@@ -366,14 +406,25 @@ pub const DomTable = struct {
         return null;
     }
 
+    /// Does indexOfScalar find what a register of type td holds? `dom`: this domain.
+    fn takesKey(d: *const DomTable, td: *const TypeDesc, dom: u32) bool {
+        const etd = d.elem_td orelse return false;
+        return switch (td.tag) {
+            .str_atom => d.atoms,
+            .enum_str => |di| di == dom and !d.atoms and etd.tag == .enum_str,
+            .int => !d.atoms and etd.tag == .int,
+            .boolean => !d.atoms and etd.tag == .boolean,
+            else => false,
+        };
+    }
+
     pub fn scalarAt(d: *const DomTable, idx: usize) u64 {
         if (d.is_contig_int) return @bitCast(d.int_lo + @as(i64, @intCast(idx)));
         const v = d.vals[idx];
         return switch (v) {
             .boolean => |b| @intFromBool(b),
             .int => |x| @bitCast(x),
-            .str => |s| s,
-            .model => |m| m,
+            .str, .model => atomRaw(v).?,
             else => idx,
         };
     }
@@ -387,11 +438,7 @@ pub const DomTable = struct {
             .enum_str => idx,
             .boolean => @intFromBool(d.vals[idx].boolean),
             .int => @bitCast(d.vals[idx].int),
-            .str_atom => switch (d.vals[idx]) {
-                .str => |s| s,
-                .model => |m| m,
-                else => 0,
-            },
+            .str_atom => atomRaw(d.vals[idx]) orelse 0,
             else => d.scalarAt(idx),
         };
     }
@@ -410,6 +457,95 @@ pub const Layout = struct {
     all_vars_mask: u64,
 };
 
+// ============================================================ Boxed values
+
+/// The values of `boxed` types, each once: two numbers are equal exactly when
+/// the values are. Nothing is removed before the end of the run, so there is a
+/// limit to the memory it may take; past it the interpreter takes over.
+pub const BoxPool = struct {
+    const nshards = 64;
+    const chunk_len = 1024;
+    const nchunks = 4096;
+    const seed: u64 = 0x5bd1_e995_9e37_79b9;
+
+    shards: [nshards]Shard,
+    limit_bytes: usize,
+
+    const Slot = struct { hash: u64 = 0, idx: u32 = 0 }; // idx + 1, 0: free
+
+    const Shard = struct {
+        lock: std.atomic.Value(bool) = .init(false),
+        arena: std.heap.ArenaAllocator,
+        slots: []Slot = &.{},
+        len: u32 = 0,
+        /// a chunk never moves: a number that was handed out is read without the lock
+        chunks: [nchunks]std.atomic.Value(?[*]Value) = @splat(.init(null)),
+
+        fn grow(sh: *Shard) error{OutOfMemory}!void {
+            const pa = std.heap.page_allocator;
+            const new = try pa.alloc(Slot, @max(64, sh.slots.len * 2));
+            @memset(new, .{});
+            const mask = new.len - 1;
+            for (sh.slots) |e| if (e.idx != 0) {
+                var pos: usize = @intCast(e.hash & mask);
+                while (new[pos].idx != 0) pos = (pos + 1) & mask;
+                new[pos] = e;
+            };
+            if (sh.slots.len > 0) pa.free(sh.slots);
+            sh.slots = new;
+        }
+    };
+
+    fn create(a: std.mem.Allocator) error{OutOfMemory}!*BoxPool {
+        const bp = try a.create(BoxPool);
+        bp.limit_bytes = 1 << 30;
+        for (&bp.shards) |*sh| sh.* = .{ .arena = .init(std.heap.page_allocator) };
+        return bp;
+    }
+
+    fn deinit(bp: *BoxPool) void {
+        for (&bp.shards) |*sh| {
+            if (sh.slots.len > 0) std.heap.page_allocator.free(sh.slots);
+            sh.arena.deinit();
+        }
+    }
+
+    pub fn get(bp: *const BoxPool, id: u32) Value {
+        const i = id / nshards;
+        return bp.shards[id % nshards].chunks[i / chunk_len].load(.acquire).?[i % chunk_len];
+    }
+
+    /// The number of v; null when the pool is full.
+    pub fn intern(bp: *BoxPool, v: Value) ?u32 {
+        const h = V.hash(seed, v);
+        const si: u32 = @intCast(h >> 58);
+        const sh = &bp.shards[si];
+        while (sh.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer sh.lock.store(false, .release);
+        if ((sh.len + 1) * 4 > sh.slots.len * 3) sh.grow() catch return null;
+        const mask = sh.slots.len - 1;
+        var pos: usize = @intCast(h & mask);
+        while (sh.slots[pos].idx != 0) : (pos = (pos + 1) & mask) {
+            const e = sh.slots[pos];
+            if (e.hash != h) continue;
+            const id = (e.idx - 1) * nshards + si;
+            if (V.eql(bp.get(id), v)) return id;
+        }
+        const i = sh.len;
+        if (i / chunk_len >= nchunks) return null;
+        if (sh.arena.queryCapacity() > bp.limit_bytes / nshards) return null;
+        const c = &sh.chunks[i / chunk_len];
+        if (c.load(.monotonic) == null) {
+            const xs = sh.arena.allocator().alloc(Value, chunk_len) catch return null;
+            c.store(xs.ptr, .release);
+        }
+        c.load(.monotonic).?[i % chunk_len] = V.copyTo(sh.arena.allocator(), v) catch return null;
+        sh.slots[pos] = .{ .hash = h, .idx = i + 1 };
+        sh.len = i + 1;
+        return i * nshards + si;
+    }
+};
+
 // ============================================================ Value <-> Bytes
 
 pub fn encodeValue(td: *const TypeDesc, doms: []const DomTable, v: Value, dst: []u8) bool {
@@ -424,8 +560,8 @@ pub fn encodeValue(td: *const TypeDesc, doms: []const DomTable, v: Value, dst: [
             if (v != .int) return false;
             return k.write(dst.ptr, v.int);
         },
-        .str_atom => |is_model| {
-            const id: u32 = if (is_model) (if (v == .model) v.model else return false) else (if (v == .str) v.str else return false);
+        .str_atom => {
+            const id = atomRaw(v) orelse return false;
             std.mem.writeInt(u32, dst[0..4], id, .little);
             return true;
         },
@@ -518,6 +654,11 @@ pub fn encodeValue(td: *const TypeDesc, doms: []const DomTable, v: Value, dst: [
             }
             return true;
         },
+        .boxed => |bx| {
+            const id = bx.pool.intern(v) orelse return false;
+            std.mem.writeInt(u32, dst[0..4], id, .little);
+            return true;
+        },
     }
 }
 
@@ -526,15 +667,18 @@ fn findValIndex(vals: []const Value, target: Value) ?usize {
     return null;
 }
 
+/// The value of `src`. It lives in `a` alone.
 pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomTable, src: []const u8) std.mem.Allocator.Error!Value {
+    return unpackAs(false, a, td, doms, src);
+}
+
+/// With `share`, parts of the program's own tables are not copied.
+fn unpackAs(comptime share: bool, a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomTable, src: []const u8) std.mem.Allocator.Error!Value {
     return switch (td.tag) {
         .boolean => .{ .boolean = src[0] != 0 },
         .int => |k| .{ .int = k.read(src.ptr) },
-        .str_atom => |is_model| blk: {
-            const id = std.mem.readInt(u32, src[0..4], .little);
-            break :blk if (is_model) .{ .model = id } else .{ .str = id };
-        },
-        .enum_str => |di| try V.copyTo(a, doms[di].vals[src[0]]),
+        .str_atom => atomValue(std.mem.readInt(u32, src[0..4], .little)),
+        .enum_str => |di| if (share) doms[di].vals[src[0]] else try V.copyTo(a, doms[di].vals[src[0]]),
         .bitset => |b| blk: {
             const d = &doms[b.dom];
             const bits = td.readScalar(src.ptr);
@@ -544,7 +688,7 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
             var out: usize = 0;
             while (rem != 0) : (rem &= rem - 1) {
                 const bi: usize = @ctz(rem);
-                xs[out] = try V.copyTo(a, d.vals[bi]);
+                xs[out] = if (share) d.vals[bi] else try V.copyTo(a, d.vals[bi]);
                 out += 1;
             }
             break :blk .{ .set = V.normalize(xs) };
@@ -562,7 +706,7 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
                 while (rem != 0) : (rem &= rem - 1) {
                     const bi: usize = wi * 64 + @ctz(rem);
                     if (bi < d.vals.len) {
-                        xs[out] = try V.copyTo(a, d.vals[bi]);
+                        xs[out] = if (share) d.vals[bi] else try V.copyTo(a, d.vals[bi]);
                         out += 1;
                     }
                 }
@@ -575,8 +719,8 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
             for (d.vals, 0..) |dv, i| {
                 const off = i * df.elem.size;
                 pairs[i] = .{
-                    .k = try V.copyTo(a, dv),
-                    .v = try unpackValue(a, df.elem, doms, src[off..][0..df.elem.size]),
+                    .k = if (share) dv else try V.copyTo(a, dv),
+                    .v = try unpackAs(share, a, df.elem, doms, src[off..][0..df.elem.size]),
                 };
             }
             std.mem.sort(@TypeOf(pairs[0]), pairs, {}, struct {
@@ -590,14 +734,17 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
                 k.* = pr.k;
                 vl.* = pr.v;
             }
+            // as the interpreter has it: sets look their elements up in order
+            if (E.Ctx.isOneToN(keys)) break :blk .{ .seq = vals };
             const fn_obj = try a.create(V.Func);
-            fn_obj.* = .{ .keys = keys, .vals = vals, .shape = V.shapes.intern(keys) };
+            fn_obj.* = .{ .keys = keys, .vals = vals };
+            V.shaped(fn_obj); // copies share the keys then, not these
             break :blk .{ .func = fn_obj };
         },
         .tuple => |tp| blk: {
             const xs = try a.alloc(Value, tp.elems.len);
             for (tp.elems, tp.offsets, xs) |etd, off, *x| {
-                x.* = try unpackValue(a, etd, doms, src[off..][0..etd.size]);
+                x.* = try unpackAs(share, a, etd, doms, src[off..][0..etd.size]);
             }
             break :blk .{ .seq = xs };
         },
@@ -613,7 +760,7 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
                 if (rc.is_variant and (has_mask & fd.bit) == 0) continue;
                 pairs[out] = .{
                     .k = .{ .str = fd.id },
-                    .v = try unpackValue(a, fd.td, doms, src[fd.offset..][0..fd.td.size]),
+                    .v = try unpackAs(share, a, fd.td, doms, src[fd.offset..][0..fd.td.size]),
                 };
                 out += 1;
             }
@@ -629,7 +776,8 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
                 vl.* = pr.v;
             }
             const fn_obj = try a.create(V.Func);
-            fn_obj.* = .{ .keys = keys, .vals = vals, .shape = V.shapes.intern(keys) };
+            fn_obj.* = .{ .keys = keys, .vals = vals };
+            V.shaped(fn_obj); // copies share the keys then, not these
             break :blk .{ .func = fn_obj };
         },
         .bounded_seq => |bs| blk: {
@@ -637,9 +785,13 @@ pub fn unpackValue(a: std.mem.Allocator, td: *const TypeDesc, doms: []const DomT
             const xs = try a.alloc(Value, len);
             for (0..len) |i| {
                 const off = @as(usize, bs.len_bytes) + i * bs.elem.size;
-                xs[i] = try unpackValue(a, bs.elem, doms, src[off..][0..bs.elem.size]);
+                xs[i] = try unpackAs(share, a, bs.elem, doms, src[off..][0..bs.elem.size]);
             }
             break :blk .{ .seq = xs };
+        },
+        .boxed => |bx| blk: {
+            const v = bx.pool.get(std.mem.readInt(u32, src[0..4], .little));
+            break :blk if (share) v else try V.copyTo(a, v);
         },
     };
 }
@@ -698,6 +850,8 @@ pub const ExprOp = union(enum) {
     load_var_scalar: struct { dst: u8, offset: u32, td: *const TypeDesc, primed: bool },
     load_var_ptr: struct { dst: u8, offset: u32, primed: bool },
     move: struct { dst: u8, src: u8 },
+    /// ast_evals[id], by the interpreter
+    interp: struct { dst: u8, id: u32 },
 
     // Checked i64 arithmetic
     i_add: struct { dst: u8, a: u8, b: u8 },
@@ -824,6 +978,7 @@ pub const OpCode = enum(u8) {
     load_imm_u32,
     load_imm_s32,
     load_imm64,
+    interp,
     load_const_ptr,
     ld_cur_u8,
     ld_cur_i8,
@@ -993,6 +1148,7 @@ pub const IterKind = enum(u8) {
     dom_all, // all elements of doms[dom]
     seq_elems, // elements of a bounded_seq
     setminus_one, // const_set \ {excl_expr}
+    boxed_set, // elements of a boxed set
 };
 
 pub const IterDesc = struct {
@@ -1050,6 +1206,10 @@ pub const CompiledProgram = struct {
     const_sets: []const ConstSet,
     op_aux: []const OpAux = &.{},
     imm64_pool: []const u64 = &.{},
+    pool: *BoxPool,
+    ast_evals: []const AstEval = &.{},
+    /// of all programs compiled by this process (see Eval.get)
+    serial: u64,
     exprs: []const ExprCode,
     act_nodes: []const ActNode,
     act_children: []const u32,
@@ -1061,9 +1221,12 @@ pub const CompiledProgram = struct {
     invariants: []const u32,
     invariant_names: []const []const u8,
     cov_root: ?*ast.Def,
+    /// temporal properties that need more than invariants
+    live: ?LiveCode = null,
 
     pub fn deinit(self: *CompiledProgram) void {
         const pa = self.arena.child_allocator;
+        self.pool.deinit();
         self.arena.deinit();
         pa.destroy(self);
     }
@@ -1165,7 +1328,8 @@ fn evalConstExpr(a: std.mem.Allocator, p: *const E.Program, n: *Node) ?Value {
     if (!nodeIsConst(n, 0)) return null;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var c = E.Ctx{ .p = p, .a = arena.allocator(), .next = &.{} };
+    // what is larger than this is the interpreter's: a copy of it takes too much
+    var c = E.Ctx{ .p = p, .a = arena.allocator(), .next = &.{}, .precompute = true, .precompute_limit = 1 << 20 };
     const v = c.eval(n, null) catch return null;
     return V.copyTo(a, v) catch null;
 }
@@ -1197,6 +1361,231 @@ fn buildIntBoundsFromHint(a: std.mem.Allocator, p: *const E.Program, hint_n: ?*N
     return b;
 }
 
+var next_serial: std.atomic.Value(u64) = .init(1);
+
+/// An expression the VM has no code for, evaluated by the interpreter: on the
+/// variables it reads, unpacked, and the locals it is in the scope of.
+const AstEval = struct {
+    n: *Node,
+    /// what its value is packed as
+    td: *const TypeDesc,
+    env: []const EnvDesc,
+    /// the variables it reads, in the current state or in the next one
+    reads: u64,
+    /// it reads the next state (or, in Init, the state being built)
+    next: bool,
+    primed: bool,
+    at: ?struct { reg: u8, td: *const TypeDesc } = null,
+    where: enum { action, pred, init },
+};
+
+/// What an expression, with all it calls, reads.
+const Scan = struct {
+    a: std.mem.Allocator,
+    seen: std.AutoHashMapUnmanaged(*const ast.Def, void) = .empty,
+    reads: u64 = 0,
+    prime: bool = false,
+    /// @ of an EXCEPT around it
+    at: bool = false,
+    /// depends on when, or how often, it is evaluated
+    impure: bool = false,
+    in_except: bool = false,
+
+    fn def(s: *Scan, d: *const ast.Def) Error!void {
+        if ((try s.seen.getOrPut(s.a, d)).found_existing) return;
+        const saved = s.in_except;
+        s.in_except = false;
+        defer s.in_except = saved;
+        if (d.fn_binds) |bs| try s.walk([]ast.Bind, bs);
+        try s.node(d.body);
+    }
+
+    fn ref(s: *Scan, x: ast.Ref) Error!void {
+        switch (x) {
+            .variable => |i| s.reads |= @as(u64, 1) << @intCast(i),
+            .op => |d| try s.def(d),
+            .builtin => |b| switch (b) {
+                .print, .print_t, .tlc_get, .tlc_set, .random_element => s.impure = true,
+                else => {},
+            },
+            .constant, .local, .unresolved => {},
+        }
+    }
+
+    fn node(s: *Scan, n: *const Node) Error!void {
+        if (n.kval != null) return;
+        switch (n.data) {
+            .at => if (!s.in_except) {
+                s.at = true;
+            },
+            .ident => |x| try s.ref(x.ref),
+            .app => |x| {
+                try s.ref(x.ref);
+                for (x.args) |e| try s.node(e);
+            },
+            .except => |x| {
+                try s.node(x.f);
+                for (x.updates) |u| {
+                    try s.walk(@TypeOf(u.path), u.path);
+                    const saved = s.in_except;
+                    s.in_except = true;
+                    defer s.in_except = saved;
+                    try s.node(u.val);
+                }
+            },
+            .unop => |x| {
+                if (x.op == .unchanged) s.prime = true;
+                if (x.op == .enabled) {
+                    // the next states it speaks of are its own
+                    s.reads = ~@as(u64, 0);
+                    const saved = s.prime;
+                    defer s.prime = saved;
+                    return s.node(x.e);
+                }
+                try s.node(x.e);
+            },
+            .prime, .action_sq, .action_angle, .fairness => {
+                s.prime = true;
+                switch (n.data) {
+                    inline .prime, .action_sq, .action_angle, .fairness => |x| try s.walk(@TypeOf(x), x),
+                    else => unreachable,
+                }
+            },
+            inline else => |x| try s.walk(@TypeOf(x), x),
+        }
+    }
+
+    /// The nodes and definitions in x, a node's payload or a part of it.
+    fn walk(s: *Scan, comptime T: type, x: T) Error!void {
+        switch (@typeInfo(T)) {
+            .pointer => |p| switch (p.size) {
+                .one => if (p.child == Node) try s.node(x) else if (p.child == ast.Def) try s.def(x),
+                .slice => if (p.child != u8 and p.child != []const u8) for (x) |e| try s.walk(p.child, e),
+                else => {},
+            },
+            .optional => |o| if (x) |v| try s.walk(o.child, v),
+            .@"struct" => |st| inline for (st.field_names, st.field_types) |f, FT| try s.walk(FT, @field(x, f)),
+            .@"union" => switch (x) {
+                inline else => |payload| try s.walk(@TypeOf(payload), payload),
+            },
+            else => {},
+        }
+    }
+};
+
+const EnvDesc = union(enum) {
+    /// no expression evaluated with this scope reads it
+    unused,
+    reg: struct { reg: u8, td: *const TypeDesc },
+    /// a LET definition: it sees the first `env_len` locals of its own scope
+    def: struct { d: *ast.Def, env_len: usize },
+    /// an argument, evaluated where it is read
+    arg: struct { n: *Node, env: []const EnvDesc },
+};
+
+/// The expressions and actions of the temporal properties and of the fairness
+/// conditions (liveness.Live), compiled.
+const LiveCode = struct {
+    lv: *const L.Live,
+    preds: []const u32,
+    acts: []const Step,
+    atoms: []const Step,
+    fair: []const Fair,
+
+    /// An action read as a Boolean on a step; `same`: v' = v for its subscript
+    /// v (null: v is all the variables, or there is none).
+    const Step = struct { a: u32, same: ?u32 };
+    const Fair = struct { root: u32, same: ?u32, sub_reads: u64 };
+
+    fn compile(cs: *CompilerState, lv: *const L.Live) Error!LiveCode {
+        const a = cs.a;
+        const preds = try a.alloc(u32, lv.preds.len);
+        for (lv.preds, preds) |x, *o| o.* = try predicate(cs, x.node, x.env);
+        const acts = try a.alloc(Step, lv.acts.len);
+        for (lv.acts, acts) |x, *o| {
+            const env = try constLocals(cs, x.env);
+            o.* = .{ .a = try step(cs, x.a, env), .same = if (x.all_vars) null else try same(cs, x.sub, env) };
+        }
+        const atoms = try a.alloc(Step, lv.atoms.len);
+        for (lv.atoms, atoms) |x, *o| {
+            const env = try constLocals(cs, x.env);
+            o.* = .{ .a = try step(cs, x.a, env), .same = if (x.kind == .plain) null else try same(cs, x.sub.?, env) };
+        }
+        const fair = try a.alloc(Fair, lv.fair.len);
+        for (lv.fair, fair) |x, *o| {
+            const env = try constLocals(cs, x.env);
+            var ac = ActCompiler{ .cs = cs, .init_mode = false, .cov_root = null };
+            var assigned: u64 = 0;
+            var scan = Scan{ .a = a };
+            try scan.node(x.sub);
+            o.* = .{
+                .root = try ac.compile(x.a, env, &assigned, .settled),
+                .same = if (x.all_vars) null else try same(cs, x.sub, env),
+                // what the subscript's operator arguments read is not in the scan
+                .sub_reads = if (env.len == 0) scan.reads else ~@as(u64, 0),
+            };
+        }
+        return .{ .lv = lv, .preds = preds, .acts = acts, .atoms = atoms, .fair = fair };
+    }
+
+    fn predicate(cs: *CompilerState, n: *Node, env: E.Env) Error!u32 {
+        return compileExprToPool(cs, n, cs.td_bool, try constLocals(cs, env), false, true, false, ~@as(u64, 0));
+    }
+
+    fn step(cs: *CompilerState, n: *Node, env: []const LocalBind) Error!u32 {
+        return compileExprToPool(cs, n, cs.td_bool, env, false, false, false, ~@as(u64, 0));
+    }
+
+    fn same(cs: *CompilerState, sub: *Node, env: []const LocalBind) Error!u32 {
+        const n = try cs.a.create(Node);
+        n.* = .{ .line = sub.line, .data = .{ .unop = .{ .op = .unchanged, .e = sub } } };
+        return step(cs, n, env);
+    }
+
+    /// The scope of a property: the bound variables of the \A it was expanded
+    /// from, as constants, and operators and their arguments.
+    fn constLocals(cs: *CompilerState, env: E.Env) Error![]const LocalBind {
+        var n: usize = 0;
+        var e = env;
+        while (e) |fr| : (e = fr.next) n += 1;
+        if (n > max_regs / 4) return error.VmBailout;
+        const out = try cs.a.alloc(LocalBind, n);
+        e = env;
+        var i = n;
+        while (e) |fr| : (e = fr.next) {
+            i -= 1;
+            out[i] = .{ .reg = 0, .td = cs.td_bool };
+            switch (fr.b) {
+                .val => |v| {
+                    const kv = try cs.a.create(Value);
+                    kv.* = v;
+                    const node = try cs.a.create(Node);
+                    node.* = .{ .line = 0, .data = .at, .kval = kv };
+                    out[i].arg = .{ .n = node, .env = &.{} };
+                },
+                .expr => |x| out[i].arg = .{ .n = x.n, .env = try constLocals(cs, x.env) },
+                .op => |x| {
+                    var len: usize = 0;
+                    var oe = x.env;
+                    while (oe) |f2| : (oe = f2.next) len += 1;
+                    // a definition sees the start of its own scope
+                    if (len > i or (len > 0 and x.env.? != frameAt(env, n, len))) return error.VmBailout;
+                    out[i].op_def = x.def;
+                    out[i].op_env_len = len;
+                },
+            }
+        }
+        return out;
+    }
+
+    /// The frame with `len` frames from it to the end of the scope.
+    fn frameAt(env: E.Env, n: usize, len: usize) *E.Frame {
+        var fr = env.?;
+        for (0..n - len) |_| fr = fr.next.?;
+        return fr;
+    }
+};
+
 const LocalBind = struct {
     reg: u8,
     td: *const TypeDesc,
@@ -1210,6 +1599,9 @@ const LocalBind = struct {
     let_def: ?*ast.Def = null,
     let_env_len: usize = 0,
     is_expr_alias: bool = false,
+    /// an argument the VM cannot keep in a register, in the scope of the call:
+    /// compiled again wherever it is read
+    arg: ?struct { n: *Node, env: []const LocalBind } = null,
 };
 
 const CompilerState = struct {
@@ -1231,8 +1623,12 @@ const CompilerState = struct {
     // Cached common TypeDescs
     td_bool: *const TypeDesc,
     td_i64: *const TypeDesc,
-    td_str: *const TypeDesc,
-    td_model: *const TypeDesc,
+    td_atom: *const TypeDesc,
+
+    pool: *BoxPool,
+    /// while a type must have a layout of its own
+    no_box: bool = false,
+    ast_evals: std.ArrayList(AstEval) = .empty,
 
     fn mkTd(cs: *CompilerState, tag: TypeDesc.Tag, size: u32) Error!*const TypeDesc {
         const td = try cs.a.create(TypeDesc);
@@ -1280,10 +1676,7 @@ const CompilerState = struct {
         const hn = unwrapOp(hint_n orelse return null, 0);
         const v = evalConstExpr(cs.a, cs.p, hn) orelse return null;
         if (v != .set or v.set.len == 0 or v.set.len > 255) return null;
-        const first = v.set[0];
-        if (first != .str and first != .model) return null;
-        const kind = std.meta.activeTag(first);
-        for (v.set) |e| if (std.meta.activeTag(e) != kind) return null;
+        for (v.set) |e| if (atomRaw(e) == null) return null;
         return try cs.addEnumDom(v.set);
     }
 
@@ -1298,7 +1691,13 @@ const CompilerState = struct {
     ) Error!?*const TypeDesc {
         const hn: ?*Node = if (hint_n) |h| unwrapOp(h, 0) else null;
         switch (ty.*) {
-            .unknown, .any, .set, .func => return null,
+            .unknown => return null,
+            .any, .func => return cs.boxedTd(null),
+            .set => |et| {
+                if (cs.no_box) return null;
+                const elem_hint: ?*Node = if (hn) |h| (if (h.data == .unop and h.data.unop.op == .subset) h.data.unop.e else null) else null;
+                return cs.boxedTd(try cs.buildTypeDesc(et, elem_hint, .{}, vi, 99, null));
+            },
             .boolean => return cs.td_bool,
             .int => {
                 var eff_b = ib;
@@ -1319,11 +1718,11 @@ const CompilerState = struct {
                 if (try cs.inferEnumHint(hn)) |di| {
                     return try cs.mkTd(.{ .enum_str = di }, 1);
                 }
-                return if (ty.* == .model) cs.td_model else cs.td_str;
+                return cs.td_atom;
             },
             .bitset => |di| {
                 const d = cs.plan.doms[di];
-                if (d.vals.len == 0 or d.vals.len > max_dom_wide) return null;
+                if (d.vals.len == 0 or d.vals.len > max_dom_wide) return cs.boxedTd(null);
                 if (d.vals.len <= 64 and !d.wide) {
                     const width: u8 = if (d.vals.len <= 8) 1 else if (d.vals.len <= 16) 2 else if (d.vals.len <= 32) 4 else 8;
                     return try cs.mkTd(.{ .bitset = .{ .dom = di, .width = width } }, width);
@@ -1333,12 +1732,12 @@ const CompilerState = struct {
             },
             .dom_fn => |df| {
                 const d = cs.plan.doms[df.dom];
-                if (d.vals.len == 0 or d.vals.len > 64) return null;
+                if (d.vals.len == 0 or d.vals.len > 64) return cs.boxedTd(null);
                 const rng_hint: ?*Node = if (hn) |h| (if (h.data == .func_set) h.data.func_set.rng else null) else null;
                 const sub_ib: C.IntBounds = if (fn_depth == 0) cs.plan.fn_b[vi] else if (fn_depth == 1) cs.plan.fn2_b[vi] else .{};
                 const elem_td = (try cs.buildTypeDesc(df.v, rng_hint, sub_ib, vi, fn_depth + 1, in_seq_max)) orelse return null;
                 const total: u64 = @as(u64, d.vals.len) * @as(u64, elem_td.size);
-                if (total > max_state_bytes) return null;
+                if (total > max_state_bytes) return cs.boxedTd(null);
                 return try cs.mkTd(.{ .dom_fn = .{ .dom = df.dom, .dom_len = @intCast(d.vals.len), .elem = elem_td } }, @intCast(total));
             },
             .tuple => |xs| {
@@ -1396,21 +1795,13 @@ const CompilerState = struct {
                                 if (!ok) break;
                             }
                             if (ok and vals.items.len > 0 and vals.items.len <= 255) {
-                                const k0 = std.meta.activeTag(vals.items[0]);
-                                var same_k = true;
-                                for (vals.items) |ev| if (std.meta.activeTag(ev) != k0) {
-                                    same_k = false;
-                                    break;
-                                };
-                                if (same_k) {
-                                    std.mem.sort(Value, vals.items, {}, struct {
-                                        fn lt(_: void, a: Value, b: Value) bool {
-                                            return V.cmp(a, b) == .lt;
-                                        }
-                                    }.lt);
-                                    if (try cs.addEnumDom(vals.items)) |di| {
-                                        ftd_opt = try cs.mkTd(.{ .enum_str = di }, 1);
+                                std.mem.sort(Value, vals.items, {}, struct {
+                                    fn lt(_: void, a: Value, b: Value) bool {
+                                        return V.cmp(a, b) == .lt;
                                     }
+                                }.lt);
+                                if (try cs.addEnumDom(vals.items)) |di| {
+                                    ftd_opt = try cs.mkTd(.{ .enum_str = di }, 1);
                                 }
                             }
                         } else if (rf.ty.* == .int) {
@@ -1458,40 +1849,38 @@ const CompilerState = struct {
                 return try cs.mkTd(.{ .rec = .{ .fields = fields, .is_variant = is_variant } }, off);
             },
             .seq => |et| {
-                const cap = in_seq_max orelse return null;
-                if (cap > max_seq_inline) return null;
+                const cap = in_seq_max orelse return cs.boxedTd(null);
+                if (cap > max_seq_inline) return cs.boxedTd(null);
                 const elem_hint: ?*Node = if (hn) |h| (if (h.data == .app and h.data.app.ref == .builtin and h.data.app.ref.builtin == .seq_set and h.data.app.args.len == 1) h.data.app.args[0] else null) else null;
                 const etd = (try cs.buildTypeDesc(et, elem_hint, .{}, vi, fn_depth, null)) orelse return null;
                 const len_bytes: u8 = if (cap <= 255) 1 else 2;
                 const total: u64 = @as(u64, len_bytes) + @as(u64, cap) * @as(u64, etd.size);
-                if (total > max_state_bytes) return null;
+                if (total > max_state_bytes) return cs.boxedTd(null);
                 return try cs.mkTd(.{ .bounded_seq = .{ .elem = etd, .max_len = cap, .len_bytes = len_bytes } }, @intCast(total));
             },
         }
     }
 
+    /// The type of the values of a domain of strings and model values.
+    fn atomTd(cs: *const CompilerState, dom: u32) ?*const TypeDesc {
+        return if (cs.doms.items[dom].atoms) cs.td_atom else null;
+    }
+
+    fn boxedTd(cs: *CompilerState, elem: ?*const TypeDesc) Error!?*const TypeDesc {
+        if (cs.no_box) return null;
+        return try cs.mkTd(.{ .boxed = .{ .pool = cs.pool, .elem = elem } }, 4);
+    }
+
     fn inferDomElemTd(cs: *CompilerState, pd: C.DomInfo) Error!?*const TypeDesc {
-        const dt = &cs.doms.items[0];
-        _ = dt;
-        // Prefer exact Value.str / Value.model tags from actual domain values!
+        // the elements of a domain are looked up by their bytes or their number
+        const saved = cs.no_box;
+        cs.no_box = true;
+        defer cs.no_box = saved;
         if (pd.vals.len > 0) {
-            if (pd.vals[0] == .model) {
-                var all_m = true;
-                for (pd.vals) |v| if (v != .model) {
-                    all_m = false;
-                    break;
-                };
-                if (all_m) return cs.td_model;
-            }
-            if (pd.vals[0] == .str) {
-                var all_s = true;
-                for (pd.vals) |v| if (v != .str) {
-                    all_s = false;
-                    break;
-                };
-                if (all_s) return cs.td_str;
-            }
-            // Variant or fixed records: infer exact field types (distinguishing str vs model) from domain values.
+            for (pd.vals) |v| {
+                if (atomRaw(v) == null) break;
+            } else return cs.td_atom;
+            // Variant or fixed records: infer exact field types from domain values.
             if (pd.vals[0] == .func and pd.elem.* == .rec) {
                 const rec = pd.elem.rec;
                 const is_variant = rec.len > 0 and rec[0].opt;
@@ -1504,7 +1893,7 @@ const CompilerState = struct {
                         if (dv != .func) continue;
                         for (dv.func.keys, dv.func.vals) |k, fv| {
                             if (k == .str and k.str == rf.id) {
-                                if (fv == .model) ftd = cs.td_model else if (fv == .str) ftd = cs.td_str;
+                                if (atomRaw(fv) != null) ftd = cs.td_atom;
                                 break;
                             }
                         }
@@ -1531,8 +1920,7 @@ const CompilerState = struct {
         return switch (v) {
             .boolean => cs.td_bool,
             .int => cs.td_i64,
-            .str => cs.td_str,
-            .model => cs.td_model,
+            .str, .model => cs.td_atom,
             .func => |f| blk: {
                 if (f.keys.len == 0) break :blk null;
                 // Record if all keys are strings
@@ -1587,7 +1975,7 @@ const CompilerState = struct {
             return id;
         }
         // Check contiguous integer range first
-        if (vals[0] == .int) {
+        if (vals[0] == .int and (elem_td_hint == null or elem_td_hint.?.tag == .int)) {
             var ok = true;
             const lo = vals[0].int;
             for (vals, 0..) |v, i| {
@@ -1707,45 +2095,22 @@ fn finalizeDomSimple(a: std.mem.Allocator, d: *DomTable) Error!void {
             return;
         }
     }
-    // Check all strs or all models
-    if (d.vals[0] == .str or d.vals[0] == .model) {
-        const is_model = d.vals[0] == .model;
-        var ok = true;
-        for (d.vals) |v| {
-            if ((v == .model) != is_model or (v != .str and v != .model)) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) {
-            d.atom_kind = if (is_model) .model else .str;
-            var min_id: u32 = std.math.maxInt(u32);
-            var max_id: u32 = 0;
-            for (d.vals) |v| {
-                const id = if (is_model) v.model else v.str;
-                min_id = @min(min_id, id);
-                max_id = @max(max_id, id);
-            }
-            if (d.vals.len <= 255 and (max_id - min_id) < 256) {
-                const lut = try a.alloc(u8, (max_id - min_id) + 1);
-                @memset(lut, 255);
-                for (d.vals, 0..) |v, i| {
-                    const id = if (is_model) v.model else v.str;
-                    lut[id - min_id] = @intCast(i);
-                }
-                d.atom_lut_base = min_id;
-                d.atom_lut = lut;
-            } else if (d.vals.len <= 16) {
-                const ids = try a.alloc(u32, d.vals.len);
-                for (d.vals, ids) |v, *dst| dst.* = if (is_model) v.model else v.str;
-                d.atom_ids = ids;
-            } else {
-                for (d.vals, 0..) |v, i| {
-                    const id = if (is_model) v.model else v.str;
-                    try d.atom_map.put(a, id, @intCast(i));
-                }
-            }
-        }
+    // Check all strings or model values
+    const ids = try a.alloc(u32, d.vals.len);
+    for (d.vals, ids) |v, *id| id.* = atomRaw(v) orelse return;
+    d.atoms = true;
+    const min_id = std.mem.min(u32, ids);
+    const max_id = std.mem.max(u32, ids);
+    if (ids.len <= 255 and max_id - min_id < 256) {
+        const lut = try a.alloc(u8, (max_id - min_id) + 1);
+        @memset(lut, 255);
+        for (ids, 0..) |id, i| lut[id - min_id] = @intCast(i);
+        d.atom_lut_base = min_id;
+        d.atom_lut = lut;
+    } else if (ids.len <= 16) {
+        d.atom_ids = ids;
+    } else {
+        for (ids, 0..) |id, i| try d.atom_map.put(a, id, @intCast(i));
     }
 }
 
@@ -1771,6 +2136,10 @@ const ExprCompiler = struct {
     at_reg: ?u8 = null,
     at_td: ?*const TypeDesc = null,
     inline_depth: u8 = 0,
+    /// The value of the node being compiled goes where only values of the
+    /// expected type have a place (an assignment): evaluating it can give up on
+    /// others. Elsewhere the type is a guess, and `x = e` is FALSE for them.
+    must_fit: bool = false,
 
     fn allocReg(ec: *ExprCompiler) Error!u8 {
         if (ec.next_reg >= max_regs) return error.VmBailout;
@@ -1794,8 +2163,134 @@ const ExprCompiler = struct {
     }
 
     fn compileWith(ec: *ExprCompiler, n: *Node, expected: ?*const TypeDesc) Error!ExprVal {
+        const st = ec.mark();
         const v = try ec.compileExpr(n, expected);
-        return try ec.coerce(v, expected);
+        return ec.coerce(v, expected) catch |e| {
+            if (e != error.VmBailout) return e;
+            ec.back(st);
+            return ec.interpreted(n, expected orelse return e);
+        };
+    }
+
+    const Mark = struct { ops: usize, reg: u8, locals: []const LocalBind, primed: bool, depth: u8, must_fit: bool, at_reg: ?u8, at_td: ?*const TypeDesc };
+
+    fn mark(ec: *const ExprCompiler) Mark {
+        return .{ .ops = ec.ops.items.len, .reg = ec.next_reg, .locals = ec.locals, .primed = ec.primed, .depth = ec.inline_depth, .must_fit = ec.must_fit, .at_reg = ec.at_reg, .at_td = ec.at_td };
+    }
+
+    /// Drops what was compiled since `m`.
+    fn back(ec: *ExprCompiler, m: Mark) void {
+        ec.ops.shrinkRetainingCapacity(m.ops);
+        ec.next_reg = m.reg;
+        ec.locals = m.locals;
+        ec.primed = m.primed;
+        ec.inline_depth = m.depth;
+        ec.must_fit = m.must_fit;
+        ec.at_reg = m.at_reg;
+        ec.at_td = m.at_td;
+    }
+
+    fn compileExpr(ec: *ExprCompiler, n: *Node, expected: ?*const TypeDesc) Error!ExprVal {
+        const st = ec.mark();
+        ec.must_fit = st.must_fit and switch (n.data) {
+            .if_, .case_, .let, .record, .tuple, .except, .func, .set_enum, .app, .ident => true,
+            .binop => |b| b.op == .cup,
+            else => false,
+        };
+        defer ec.must_fit = st.must_fit;
+        return ec.compileNative(n, expected) catch |e| {
+            if (e != error.VmBailout) return e;
+            ec.back(st);
+            return ec.interpreted(n, expected orelse ec.plainType(n) orelse return e);
+        };
+    }
+
+    /// The type of an expression that is a Boolean or a number in every case.
+    fn plainType(ec: *const ExprCompiler, n: *const Node) ?*const TypeDesc {
+        return switch (n.data) {
+            .boolean, .conj, .disj, .forall, .exists => ec.cs.td_bool,
+            .num => ec.cs.td_i64,
+            .unop => |u| switch (u.op) {
+                .lnot => ec.cs.td_bool,
+                .neg => ec.cs.td_i64,
+                else => null,
+            },
+            .binop => |b| switch (b.op) {
+                .eq, .neq, .lt, .le, .gt, .ge, .in, .notin, .subseteq, .implies, .equiv => ec.cs.td_bool,
+                .plus, .minus, .times, .div, .mod, .pow => ec.cs.td_i64,
+                else => null,
+            },
+            .app => |ap| switch (ap.ref) {
+                .builtin => |bi| if (bi == .cardinality or bi == .len) ec.cs.td_i64 else null,
+                else => null,
+            },
+            .prime => |e| ec.plainType(e),
+            .let => |l| ec.plainType(l.body),
+            .if_ => |x| ec.plainType(x.t) orelse ec.plainType(x.e),
+            else => null,
+        };
+    }
+
+    /// Leaves n to the interpreter, its value packed as `td`.
+    fn interpreted(ec: *ExprCompiler, n: *Node, td: *const TypeDesc) Error!ExprVal {
+        if (!td.isTotal() and !ec.must_fit) return error.VmBailout;
+        var scan = Scan{ .a = ec.cs.a };
+        try scan.node(n);
+        const env = try ec.envDescs(ec.locals, n, &scan);
+        if (scan.impure or (scan.at and ec.at_reg == null)) return error.VmBailout;
+        const id: u32 = @intCast(ec.cs.ast_evals.items.len);
+        try ec.cs.ast_evals.append(ec.cs.a, .{
+            .n = n,
+            .td = td,
+            .env = env,
+            .reads = scan.reads,
+            .next = scan.prime or ec.primed or ec.state_in_next,
+            .primed = ec.primed,
+            .at = if (scan.at) .{ .reg = ec.at_reg.?, .td = ec.at_td.? } else null,
+            .where = if (ec.state_in_next) .init else if (ec.init_mode) .pred else .action,
+        });
+        const dst = try ec.allocReg();
+        _ = try ec.emit(.{ .interp = .{ .dst = dst, .id = id } });
+        return .{ .reg = dst, .td = td };
+    }
+
+    /// The scope `locals` for n and what n calls; `scan` has them all after it.
+    fn envDescs(ec: *ExprCompiler, locals: []const LocalBind, n: *const Node, scan: *Scan) Error![]const EnvDesc {
+        const used = try ec.cs.a.alloc(bool, locals.len);
+        @memset(used, false);
+        try markLocals(used, locals, n, 0, scan);
+        const out = try ec.cs.a.alloc(EnvDesc, locals.len);
+        for (locals, used, out) |lb, u, *d| {
+            d.* = if (!u or lb.is_expr_alias)
+                .unused
+            else if (lb.op_def) |x|
+                .{ .def = .{ .d = x, .env_len = lb.op_env_len } }
+            else if (lb.arg) |x|
+                .{ .arg = .{ .n = x.n, .env = try ec.envDescs(x.env, x.n, scan) } }
+            else if (lb.let_def != null and (ec.primed or scan.prime))
+                // read under a prime, it is evaluated anew
+                .{ .def = .{ .d = lb.let_def.?, .env_len = lb.let_env_len } }
+            else
+                .{ .reg = .{ .reg = lb.reg, .td = lb.td } };
+        }
+        return out;
+    }
+
+    /// Marks the locals n reads, `inner` binders inside their scope, itself or
+    /// in the LET definitions among them.
+    fn markLocals(used: []bool, locals: []const LocalBind, n: *const Node, inner: u32, scan: *Scan) Error!void {
+        for (0..locals.len) |k| {
+            const i = locals.len - 1 - k;
+            if (used[i] or E.closedIn(n, inner + @as(u32, @intCast(k)), 1)) continue;
+            used[i] = true;
+            const lb = locals[i];
+            if (lb.arg) |x| try scan.node(x.n);
+            const d, const len = if (lb.op_def) |d| .{ d, lb.op_env_len } else if (lb.let_def) |d| .{ d, lb.let_env_len } else continue;
+            try scan.def(d);
+            const extra: u32 = @intCast(d.params.len + if (d.fn_binds) |bs| E.countBindNames(bs) else 0);
+            try markLocals(used[0..len], locals[0..len], d.body, extra, scan);
+            if (d.fn_binds) |bs| for (bs) |b| try markLocals(used[0..len], locals[0..len], b.set, @intCast(d.params.len), scan);
+        }
     }
 
     fn coerce(ec: *ExprCompiler, v: ExprVal, expected: ?*const TypeDesc) Error!ExprVal {
@@ -1803,12 +2298,14 @@ const ExprCompiler = struct {
         if (v.td.eql(exp)) return v;
         // enum_str -> str_atom
         if (v.td.tag == .enum_str and exp.tag == .str_atom) {
+            if (ec.cs.atomTd(v.td.tag.enum_str) != exp) return error.VmBailout;
             const dst = try ec.allocReg();
             _ = try ec.emit(.{ .dom_idx_to_scalar = .{ .dst = dst, .src = v.reg, .dom = v.td.tag.enum_str, .etd = exp } });
             return .{ .reg = dst, .td = exp };
         }
         // str_atom -> enum_str
         if (v.td.tag == .str_atom and exp.tag == .enum_str) {
+            if (ec.cs.atomTd(exp.tag.enum_str) != v.td) return error.VmBailout;
             const dst = try ec.allocReg();
             _ = try ec.emit(.{ .scalar_to_dom_idx = .{ .dst = dst, .src = v.reg, .dom = exp.tag.enum_str } });
             return .{ .reg = dst, .td = exp };
@@ -1832,28 +2329,36 @@ const ExprCompiler = struct {
             return try ec.emitConst(cv, exp);
         }
         // record -> record with same/subset fields (handles int width narrowing and enum/str coercion)
-        if (v.td.tag == .rec and exp.tag == .rec and (exp.tag.rec.is_variant or (!v.td.tag.rec.is_variant and v.td.tag.rec.fields.len == exp.tag.rec.fields.len))) {
+        if (v.td.tag == .rec and exp.tag == .rec and !v.td.tag.rec.is_variant and (exp.tag.rec.is_variant or v.td.tag.rec.fields.len == exp.tag.rec.fields.len)) {
             const src_rc = v.td.tag.rec;
             const dst_rc = exp.tag.rec;
             var has_mask: u64 = 0;
             for (src_rc.fields) |sf| {
                 const df = exp.fieldById(sf.id) orelse return error.VmBailout;
-                if (!sf.td.eql(df.td) and !(sf.td.tag == .int and df.td.tag == .int) and !(sf.td.tag == .enum_str and df.td.tag == .str_atom) and !(sf.td.tag == .str_atom and df.td.tag == .enum_str)) return error.VmBailout;
                 has_mask |= df.bit;
             }
             const dst = try ec.allocReg();
             _ = try ec.emit(.{ .rec_alloc = .{ .dst = dst, .size = exp.size, .has_mask = has_mask, .is_variant = dst_rc.is_variant } });
             for (src_rc.fields) |sf| {
                 const df = exp.fieldById(sf.id).?;
-                const tmp = try ec.allocReg();
-                if (sf.td.isScalar()) {
-                    _ = try ec.emit(.{ .rec_get_scalar = .{ .dst = tmp, .rec = v.reg, .offset = sf.offset, .td = sf.td, .bit = 0 } });
-                    const cv = try ec.coerce(.{ .reg = tmp, .td = sf.td }, df.td);
-                    _ = try ec.emit(.{ .rec_set_scalar = .{ .rec = dst, .offset = df.offset, .val = cv.reg, .td = df.td } });
-                } else {
-                    _ = try ec.emit(.{ .rec_get_ptr = .{ .dst = tmp, .rec = v.reg, .offset = sf.offset, .bit = 0 } });
-                    _ = try ec.emit(.{ .rec_set_bytes = .{ .rec = dst, .offset = df.offset, .val = tmp, .size = df.td.size } });
-                }
+                const free = ec.next_reg;
+                const cv = try ec.coerce(try ec.loadField(v.reg, .{ .id = sf.id, .offset = sf.offset, .td = sf.td, .bit = 0 }), df.td);
+                try ec.storeAt(dst, df.offset, cv);
+                ec.next_reg = free;
+            }
+            return .{ .reg = dst, .td = exp };
+        }
+        // tuple -> tuple, the same way
+        if (v.td.tag == .tuple and exp.tag == .tuple and v.td.tag.tuple.elems.len == exp.tag.tuple.elems.len) {
+            const from = v.td.tag.tuple;
+            const to = exp.tag.tuple;
+            const dst = try ec.allocReg();
+            _ = try ec.emit(.{ .rec_alloc = .{ .dst = dst, .size = exp.size, .has_mask = 0, .is_variant = false } });
+            for (from.elems, from.offsets, to.elems, to.offsets) |ftd, foff, ttd, toff| {
+                const free = ec.next_reg;
+                const cv = try ec.coerce(try ec.loadField(v.reg, .{ .id = 0, .offset = foff, .td = ftd, .bit = 0 }), ttd);
+                try ec.storeAt(dst, toff, cv);
+                ec.next_reg = free;
             }
             return .{ .reg = dst, .td = exp };
         }
@@ -1876,11 +2381,7 @@ const ExprCompiler = struct {
                     return .{ .reg = r, .td = exp, .const_val = v };
                 },
                 .str_atom => {
-                    const id: u32 = switch (v) {
-                        .str => |s| s,
-                        .model => |m| m,
-                        else => return error.VmBailout,
-                    };
+                    const id = atomRaw(v) orelse return error.VmBailout;
                     const r = try ec.allocReg();
                     _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = id } });
                     return .{ .reg = r, .td = exp, .const_val = v };
@@ -1902,6 +2403,12 @@ const ExprCompiler = struct {
                     }
                     const r = try ec.allocReg();
                     _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = bits } });
+                    return .{ .reg = r, .td = exp, .const_val = v };
+                },
+                .boxed => |bx| {
+                    const id = bx.pool.intern(v) orelse return error.VmBailout;
+                    const r = try ec.allocReg();
+                    _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = id } });
                     return .{ .reg = r, .td = exp, .const_val = v };
                 },
                 .wide_bitset, .dom_fn, .tuple, .rec, .bounded_seq => {
@@ -1926,15 +2433,10 @@ const ExprCompiler = struct {
                 _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = @bitCast(x) } });
                 break :blk .{ .reg = r, .td = ec.cs.td_i64, .const_val = v };
             },
-            .str => |s| blk: {
+            .str, .model => blk: {
                 const r = try ec.allocReg();
-                _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = s } });
-                break :blk .{ .reg = r, .td = ec.cs.td_str, .const_val = v };
-            },
-            .model => |m| blk: {
-                const r = try ec.allocReg();
-                _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = m } });
-                break :blk .{ .reg = r, .td = ec.cs.td_model, .const_val = v };
+                _ = try ec.emit(.{ .load_imm = .{ .dst = r, .val = atomRaw(v).? } });
+                break :blk .{ .reg = r, .td = ec.cs.td_atom, .const_val = v };
             },
             .func, .seq => blk: {
                 const td = (try ec.cs.buildTypeDescForValue(v)) orelse return error.VmBailout;
@@ -1949,7 +2451,7 @@ const ExprCompiler = struct {
         };
     }
 
-    fn compileExpr(ec: *ExprCompiler, n: *Node, expected: ?*const TypeDesc) Error!ExprVal {
+    fn compileNative(ec: *ExprCompiler, n: *Node, expected: ?*const TypeDesc) Error!ExprVal {
         // Fast constant fold for pre-evaluated `kval`
         if (n.kval) |kp| {
             const v = @as(*const Value, @ptrCast(@alignCast(kp))).*;
@@ -1988,6 +2490,12 @@ const ExprCompiler = struct {
                     const lb = ec.locals[ec.locals.len - 1 - db];
                     if (lb.op_def) |def| {
                         return ec.inlineDef(def, &.{}, expected, lb.op_env_len);
+                    }
+                    if (lb.arg) |x| {
+                        const saved_locals = ec.locals;
+                        defer ec.locals = saved_locals;
+                        ec.locals = x.env;
+                        return ec.compileExpr(x.n, expected);
                     }
                     if (lb.is_expr_alias) return error.VmBailout; // recursive self-ref in LET value
                     if (ec.primed and lb.let_def != null) {
@@ -2039,8 +2547,11 @@ const ExprCompiler = struct {
     fn compileBoolChain(ec: *ExprCompiler, xs: []*Node, is_conj: bool) Error!ExprVal {
         if (xs.len == 0) return ec.emitConst(.{ .boolean = is_conj }, ec.cs.td_bool);
         const dst = try ec.allocReg();
+        // what a step computed is done with once it is in dst
+        const free = ec.next_reg;
         var jumps: std.ArrayList(u32) = .empty;
         for (xs, 0..) |x, i| {
+            ec.next_reg = free;
             const v = try ec.compileWith(x, ec.cs.td_bool);
             if (v.td.tag != .boolean) return error.VmBailout;
             _ = try ec.emit(.{ .move = .{ .dst = dst, .src = v.reg } });
@@ -2050,6 +2561,7 @@ const ExprCompiler = struct {
             }
         }
         const end_ip: u32 = @intCast(ec.ops.items.len);
+        ec.next_reg = free;
         for (jumps.items) |j| {
             if (is_conj) ec.ops.items[j].jmp_if_false.target = end_ip else ec.ops.items[j].jmp_if_true.target = end_ip;
         }
@@ -2057,18 +2569,38 @@ const ExprCompiler = struct {
     }
 
     fn compileIf(ec: *ExprCompiler, c_n: *Node, t_n: *Node, e_n: *Node, expected: ?*const TypeDesc) Error!ExprVal {
+        const dst = try ec.allocReg();
+        const free = ec.next_reg;
         const cv = try ec.compileWith(c_n, ec.cs.td_bool);
         if (cv.td.tag != .boolean) return error.VmBailout;
-        const dst = try ec.allocReg();
         const j_else = try ec.emit(.{ .jmp_if_false = .{ .cond = cv.reg, .target = 0 } });
+        ec.next_reg = free;
         const tv = try ec.compileWith(t_n, expected);
         _ = try ec.emit(.{ .move = .{ .dst = dst, .src = tv.reg } });
         const j_end = try ec.emit(.{ .jmp = 0 });
         ec.ops.items[j_else].jmp_if_false.target = @intCast(ec.ops.items.len);
+        ec.next_reg = free;
+        if (expected == null and ec.isAtom(tv.td)) {
+            // strings of two domains
+            const st = ec.mark();
+            const ev = try ec.compileExpr(e_n, null);
+            const known = tv.td.tag == .enum_str and if (ev.const_val) |c| findValIndex(ec.cs.doms.items[tv.td.tag.enum_str].vals, c) != null else false;
+            if (!ev.td.eql(tv.td) and !known and ec.isAtom(ev.td)) {
+                const str = ec.cs.td_atom;
+                _ = try ec.emit(.{ .move = .{ .dst = dst, .src = (try ec.coerce(ev, str)).reg } });
+                const over = try ec.emit(.{ .jmp = 0 });
+                ec.ops.items[j_end].jmp = @intCast(ec.ops.items.len);
+                _ = try ec.emit(.{ .move = .{ .dst = dst, .src = (try ec.coerce(.{ .reg = dst, .td = tv.td }, str)).reg } });
+                ec.ops.items[over].jmp = @intCast(ec.ops.items.len);
+                return .{ .reg = dst, .td = str };
+            }
+            ec.back(st);
+        }
         const ev = try ec.compileWith(e_n, if (expected != null) expected else tv.td);
         if (!tv.td.eql(ev.td)) return error.VmBailout;
         _ = try ec.emit(.{ .move = .{ .dst = dst, .src = ev.reg } });
         ec.ops.items[j_end].jmp = @intCast(ec.ops.items.len);
+        ec.next_reg = free;
         return .{ .reg = dst, .td = tv.td };
     }
 
@@ -2078,9 +2610,11 @@ const ExprCompiler = struct {
             return ec.compileWith(o, expected);
         }
         const dst = try ec.allocReg();
+        const free = ec.next_reg;
         var end_jumps: std.ArrayList(u32) = .empty;
         var res_td: ?*const TypeDesc = expected;
         for (arms) |arm| {
+            ec.next_reg = free;
             const cv = try ec.compileWith(arm.cond, ec.cs.td_bool);
             if (cv.td.tag != .boolean) return error.VmBailout;
             const j_next = try ec.emit(.{ .jmp_if_false = .{ .cond = cv.reg, .target = 0 } });
@@ -2090,6 +2624,7 @@ const ExprCompiler = struct {
             try end_jumps.append(ec.cs.a, try ec.emit(.{ .jmp = 0 }));
             ec.ops.items[j_next].jmp_if_false.target = @intCast(ec.ops.items.len);
         }
+        ec.next_reg = free;
         if (other) |o| {
             const ov = try ec.compileWith(o, res_td);
             res_td = ov.td;
@@ -2097,6 +2632,7 @@ const ExprCompiler = struct {
         } else {
             _ = try ec.emit(.bail);
         }
+        ec.next_reg = free;
         const end_ip: u32 = @intCast(ec.ops.items.len);
         for (end_jumps.items) |j| ec.ops.items[j].jmp = end_ip;
         return .{ .reg = dst, .td = res_td orelse return error.VmBailout };
@@ -2119,7 +2655,11 @@ const ExprCompiler = struct {
                 @memcpy(nl[0..ec.locals.len], ec.locals);
                 nl[ec.locals.len] = .{ .reg = 0, .td = ec.cs.td_bool, .is_expr_alias = true };
                 ec.locals = nl;
-                const vv = try ec.compileExpr(d.body, null);
+                const vv = ec.compileExpr(d.body, null) catch |e| {
+                    if (e != error.VmBailout) return e;
+                    nl[env_len_for_self] = .{ .reg = 0, .td = ec.cs.td_bool, .op_def = d, .op_env_len = env_len_for_self + 1 };
+                    continue;
+                };
                 nl[env_len_for_self] = .{
                     .reg = vv.reg,
                     .td = vv.td,
@@ -2142,14 +2682,17 @@ const ExprCompiler = struct {
             ec.locals = saved_locals;
         }
         // Evaluate args in caller environment BEFORE truncating locals to def's closure env.
-        var arg_vals = try ec.cs.a.alloc(ExprVal, args.len);
-        for (args, 0..) |an, i| {
-            arg_vals[i] = try ec.compileExpr(an, null);
+        const arg_locals = try ec.cs.a.alloc(LocalBind, args.len);
+        for (args, arg_locals) |an, *lb| {
+            lb.* = if (ec.compileExpr(an, null)) |av|
+                .{ .reg = av.reg, .td = av.td }
+            else |e| switch (e) {
+                error.VmBailout => .{ .reg = 0, .td = ec.cs.td_bool, .arg = .{ .n = an, .env = saved_locals } },
+                else => return e,
+            };
         }
         ec.locals = saved_locals[0..env_len];
-        for (arg_vals) |av| {
-            ec.locals = try ec.pushLocal(.{ .reg = av.reg, .td = av.td });
-        }
+        for (arg_locals) |lb| ec.locals = try ec.pushLocal(lb);
         return ec.compileWith(def.body, expected);
     }
 
@@ -2213,7 +2756,7 @@ const ExprCompiler = struct {
             .boolean => {
                 if (negate) _ = try ec.emit(.{ .b_neq = .{ .dst = dst, .a = a.reg, .b = b.reg } }) else _ = try ec.emit(.{ .b_eq = .{ .dst = dst, .a = a.reg, .b = b.reg } });
             },
-            .int, .str_atom, .enum_str, .bitset => {
+            .int, .str_atom, .enum_str, .bitset, .boxed => {
                 if (negate) _ = try ec.emit(.{ .i_neq = .{ .dst = dst, .a = a.reg, .b = b.reg } }) else _ = try ec.emit(.{ .i_eq = .{ .dst = dst, .a = a.reg, .b = b.reg } });
             },
             .wide_bitset, .dom_fn, .tuple, .rec, .bounded_seq => {
@@ -2439,10 +2982,37 @@ const ExprCompiler = struct {
         return error.VmBailout;
     }
 
+    /// n, to be looked up among the values of a domain.
+    fn domElem(ec: *ExprCompiler, n: *Node, dom: u32) Error!ExprVal {
+        return ec.domKey(try ec.compileExpr(n, ec.cs.doms.items[dom].elem_td), dom);
+    }
+
+    /// The argument of a function over a domain: also its place there.
+    fn fnKey(ec: *ExprCompiler, n: *Node, dom: u32) Error!ExprVal {
+        const v = try ec.compileExpr(n, null);
+        if (v.td.tag == .enum_str and v.td.tag.enum_str == dom) return v;
+        return ec.domKey(v, dom);
+    }
+
+    /// A value the domain's lookups can be given: a number, string or model
+    /// value as it is, any other as the domain has its values packed.
+    fn domKey(ec: *ExprCompiler, v: ExprVal, dom: u32) Error!ExprVal {
+        const d = &ec.cs.doms.items[dom];
+        if (d.takesKey(v.td, dom)) return v;
+        if (v.td.tag == .enum_str) {
+            // looked up by the string or model value itself
+            const atom = ec.cs.atomTd(v.td.tag.enum_str) orelse return error.VmBailout;
+            if (!d.takesKey(atom, dom)) return error.VmBailout;
+            return ec.coerce(v, atom);
+        }
+        if (v.td.isScalar() and v.td.tag != .bitset) return error.VmBailout;
+        return ec.coerce(v, d.elem_td orelse return error.VmBailout);
+    }
+
     fn emitSetToggle(ec: *ExprCompiler, set_v: ExprVal, elem_n: *Node, add: bool) Error!ExprVal {
         switch (set_v.td.tag) {
             .bitset => |b| {
-                const ev = try ec.compileExpr(elem_n, ec.cs.doms.items[b.dom].elem_td);
+                const ev = try ec.domElem(elem_n, b.dom);
                 const dst = try ec.allocReg();
                 if (ev.td.isScalar()) {
                     if (add) {
@@ -2485,9 +3055,8 @@ const ExprCompiler = struct {
             .bitset => |b| {
                 const dst = try ec.allocReg();
                 _ = try ec.emit(.{ .load_imm = .{ .dst = dst, .val = 0 } });
-                const etd = ec.cs.doms.items[b.dom].elem_td;
                 for (xs) |xn| {
-                    const ev = try ec.compileExpr(xn, etd);
+                    const ev = try ec.domElem(xn, b.dom);
                     if (ev.td.isScalar()) {
                         _ = try ec.emit(.{ .bs_set_bit_scalar = .{ .dst = dst, .set = dst, .elem = ev.reg, .dom = b.dom } });
                     } else {
@@ -2660,9 +3229,11 @@ const ExprCompiler = struct {
                 },
                 .string_set => {
                     const ev = try ec.compileExpr(elem_n, null);
-                    if (ev.td.tag != .str_atom and ev.td.tag != .enum_str) return error.VmBailout;
+                    if (!ec.isAtom(ev.td)) return error.VmBailout;
+                    const atom = try ec.coerce(ev, ec.cs.td_atom);
                     const dst = try ec.allocReg();
-                    _ = try ec.emit(.{ .load_imm = .{ .dst = dst, .val = 1 } });
+                    _ = try ec.emit(.{ .load_imm = .{ .dst = dst, .val = rt.model_bit } });
+                    _ = try ec.emit(.{ .i_lt = .{ .dst = dst, .a = atom.reg, .b = dst } });
                     return dst;
                 },
                 else => {},
@@ -2735,8 +3306,7 @@ const ExprCompiler = struct {
         if (ec.compileExpr(set_n, null)) |sv| {
             if (sv.td.tag == .bitset) {
                 const b = sv.td.tag.bitset;
-                const d = &ec.cs.doms.items[b.dom];
-                const ev = try ec.compileExpr(elem_n, d.elem_td);
+                const ev = try ec.domElem(elem_n, b.dom);
                 const dst = try ec.allocReg();
                 if (ev.td.isScalar()) {
                     _ = try ec.emit(.{ .bs_in_scalar = .{ .dst = dst, .elem = ev.reg, .set = sv.reg, .dom = b.dom } });
@@ -2748,8 +3318,7 @@ const ExprCompiler = struct {
             }
             if (sv.td.tag == .wide_bitset) {
                 const wb = sv.td.tag.wide_bitset;
-                const d = &ec.cs.doms.items[wb.dom];
-                const ev = try ec.compileExpr(elem_n, d.elem_td);
+                const ev = try ec.domElem(elem_n, wb.dom);
                 const dst = try ec.allocReg();
                 if (ev.td.isScalar()) {
                     _ = try ec.emit(.{ .wbs_in_scalar = .{ .dst = dst, .elem = ev.reg, .set = sv.reg, .dom = wb.dom } });
@@ -2786,12 +3355,12 @@ const ExprCompiler = struct {
         if (evalConstExpr(ec.cs.a, ec.cs.p, set_n)) |csv| {
             if (csv == .set) {
                 const ev = try ec.compileExpr(elem_n, null);
-                const hint_td: ?*const TypeDesc = if (ev.td.isScalar() and ev.td.tag != .enum_str) ev.td else if (ev.td.tag == .rec or ev.td.tag == .tuple) ev.td else null;
+                const hint_td = if (ev.td.tag == .enum_str) ec.cs.atomTd(ev.td.tag.enum_str) orelse return error.VmBailout else ev.td;
                 const set_id = (try ec.cs.buildConstSet(csv.set, hint_td)) orelse return error.VmBailout;
                 const dst = try ec.allocReg();
                 if (ev.td.tag == .enum_str) {
                     const str_r = try ec.allocReg();
-                    _ = try ec.emit(.{ .dom_idx_to_scalar = .{ .dst = str_r, .src = ev.reg, .dom = ev.td.tag.enum_str, .etd = ec.cs.td_str } });
+                    _ = try ec.emit(.{ .dom_idx_to_scalar = .{ .dst = str_r, .src = ev.reg, .dom = ev.td.tag.enum_str, .etd = hint_td } });
                     _ = try ec.emit(.{ .in_const_set_scalar = .{ .dst = dst, .elem = str_r, .set_id = set_id } });
                 } else if (ev.td.isScalar()) {
                     _ = try ec.emit(.{ .in_const_set_scalar = .{ .dst = dst, .elem = ev.reg, .set_id = set_id } });
@@ -3027,12 +3596,12 @@ const ExprCompiler = struct {
         }
         if (evalConstExpr(ec.cs.a, ec.cs.p, set_n)) |csv| {
             if (csv == .set) {
-                const hint_td: ?*const TypeDesc = if (ev.td.isScalar() and ev.td.tag != .enum_str) ev.td else if (ev.td.tag == .rec or ev.td.tag == .tuple) ev.td else null;
+                const hint_td = if (ev.td.tag == .enum_str) ec.cs.atomTd(ev.td.tag.enum_str) orelse return error.VmBailout else ev.td;
                 const set_id = (try ec.cs.buildConstSet(csv.set, hint_td)) orelse return error.VmBailout;
                 const dst = try ec.allocReg();
                 if (ev.td.tag == .enum_str) {
                     const str_r = try ec.allocReg();
-                    _ = try ec.emit(.{ .dom_idx_to_scalar = .{ .dst = str_r, .src = ev.reg, .dom = ev.td.tag.enum_str, .etd = ec.cs.td_str } });
+                    _ = try ec.emit(.{ .dom_idx_to_scalar = .{ .dst = str_r, .src = ev.reg, .dom = ev.td.tag.enum_str, .etd = hint_td } });
                     _ = try ec.emit(.{ .in_const_set_scalar = .{ .dst = dst, .elem = str_r, .set_id = set_id } });
                 } else if (ev.td.isScalar()) {
                     _ = try ec.emit(.{ .in_const_set_scalar = .{ .dst = dst, .elem = ev.reg, .set_id = set_id } });
@@ -3076,35 +3645,61 @@ const ExprCompiler = struct {
     }
 
     /// Recognizes `Rng(a, b) == {i \in D : a <= i /\ i <= b}` or `a..b` on contiguous int domains.
-    fn matchRangeBounds(ec: *ExprCompiler, set_n0: *Node) ?struct { lo: *Node, hi: *Node, dom_lo: ?i64, dom_hi: ?i64 } {
+    const Bounds = struct { lo: *Node, hi: *Node, dom: ?*Node = null };
+
+    /// The integers from lo to hi: `lo..hi`, `{x \in dom : lo <= x /\ x <= hi}`,
+    /// or a call of an operator that is defined so.
+    fn matchRangeBounds(set_n0: *Node) ?Bounds {
         const set_n = unwrapOp(set_n0, 0);
-        if (set_n.data == .binop and set_n.data.binop.op == .dotdot) {
-            return .{ .lo = set_n.data.binop.l, .hi = set_n.data.binop.r, .dom_lo = null, .dom_hi = null };
-        }
-        // Unwrap zero-arg or parameterized `Rng(a, b)` style `set_filter`
-        if (set_n.data == .set_filter) {
-            const sf = set_n.data.set_filter;
-            if (sf.pred.data == .conj and sf.pred.data.conj.len == 2) {
+        switch (set_n.data) {
+            .binop => |b| return if (b.op == .dotdot) .{ .lo = b.l, .hi = b.r } else null,
+            .app => |ap| {
+                if (ap.ref != .op or ap.args.len != 2) return null;
+                return .{ .lo = ap.args[0], .hi = ap.args[1], .dom = intervalOf(ap.ref.op) orelse return null };
+            },
+            .set_filter => |sf| {
+                if (sf.pred.data != .conj or sf.pred.data.conj.len != 2) return null;
                 const c0 = sf.pred.data.conj[0];
                 const c1 = sf.pred.data.conj[1];
-                if (c0.data == .binop and c1.data == .binop and c0.data.binop.op == .le and c1.data.binop.op == .le) {
-                    if (c0.data.binop.r.data == .ident and c0.data.binop.r.data.ident.ref == .local and c0.data.binop.r.data.ident.ref.local == 0 and
-                        c1.data.binop.l.data == .ident and c1.data.binop.l.data.ident.ref == .local and c1.data.binop.l.data.ident.ref.local == 0)
-                    {
-                        var dom_lo: ?i64 = null;
-                        var dom_hi: ?i64 = null;
-                        if (evalConstExpr(ec.cs.a, ec.cs.p, sf.set)) |dv| {
-                            if (dv == .set and dv.set.len > 0 and dv.set[0] == .int) {
-                                dom_lo = dv.set[0].int;
-                                dom_hi = dv.set[dv.set.len - 1].int;
-                            }
-                        }
-                        return .{ .lo = c0.data.binop.l, .hi = c1.data.binop.r, .dom_lo = dom_lo, .dom_hi = dom_hi };
-                    }
-                }
-            }
+                if (c0.data != .binop or c1.data != .binop or c0.data.binop.op != .le or c1.data.binop.op != .le) return null;
+                if (!isLocal(c0.data.binop.r, 0) or !isLocal(c1.data.binop.l, 0)) return null;
+                const lo = c0.data.binop.l;
+                const hi = c1.data.binop.r;
+                // they stand in the scope of x, but are compiled outside it
+                const all = std.math.maxInt(u16);
+                if (!E.closedIn(lo, 0, all) or !E.closedIn(hi, 0, all)) return null;
+                return .{ .lo = lo, .hi = hi, .dom = sf.set };
+            },
+            else => return null,
         }
-        return null;
+    }
+
+    /// The registers with the bounds of rb; null if its domain is no interval.
+    fn emitBounds(ec: *ExprCompiler, rb: Bounds) Error!?struct { lo: u8, hi: u8 } {
+        var ends: ?[2]i64 = null;
+        if (rb.dom) |dn| {
+            const dv = evalConstExpr(ec.cs.a, ec.cs.p, dn) orelse return null;
+            if (dv != .set or dv.set.len == 0) return null;
+            for (dv.set, 0..) |x, i| if (x != .int or dv.set[0] != .int or x.int != dv.set[0].int + @as(i64, @intCast(i))) return null;
+            ends = .{ dv.set[0].int, dv.set[dv.set.len - 1].int };
+        }
+        const lo_v = try ec.compileExpr(rb.lo, null);
+        const hi_v = try ec.compileExpr(rb.hi, null);
+        if (lo_v.td.tag != .int or hi_v.td.tag != .int) return error.VmBailout;
+        const e = ends orelse return .{ .lo = lo_v.reg, .hi = hi_v.reg };
+        return .{ .lo = try ec.emitClamp(lo_v.reg, e[0], false), .hi = try ec.emitClamp(hi_v.reg, e[1], true) };
+    }
+
+    /// max(x, end), or min(x, end) for an upper bound.
+    fn emitClamp(ec: *ExprCompiler, x: u8, end: i64, upper: bool) Error!u8 {
+        const dst = try ec.allocReg();
+        const over = try ec.allocReg();
+        _ = try ec.emit(.{ .load_imm = .{ .dst = dst, .val = @bitCast(end) } });
+        _ = try ec.emit(if (upper) .{ .i_lt = .{ .dst = over, .a = dst, .b = x } } else .{ .i_lt = .{ .dst = over, .a = x, .b = dst } });
+        const keep = try ec.emit(.{ .jmp_if_true = .{ .cond = over, .target = 0 } });
+        _ = try ec.emit(.{ .move = .{ .dst = dst, .src = x } });
+        ec.ops.items[keep].jmp_if_true.target = @intCast(ec.ops.items.len);
+        return dst;
     }
 
     /// Compiles `S \ {excl}` in `\A` / `\E` quantifiers.
@@ -3114,7 +3709,7 @@ const ExprCompiler = struct {
         const set_id = (try ec.cs.buildConstSet(csv.set, null)) orelse return null;
         const cs_info = ec.cs.const_sets.items[set_id];
         if (!cs_info.is_scalar) return null;
-        const excl_v = try ec.compileExpr(excl_n, cs_info.elem_td);
+        const excl_v = try ec.compileWith(excl_n, cs_info.elem_td);
         const elem_r = try ec.allocReg();
         const idx_r = try ec.allocReg();
         const eq_r = try ec.allocReg();
@@ -3150,46 +3745,11 @@ const ExprCompiler = struct {
         if (set_n.data == .binop and set_n.data.binop.op == .setminus and set_n.data.binop.r.data == .set_enum and set_n.data.binop.r.data.set_enum.len == 1) {
             if (try ec.compileQuantLevelSetMinusOne(set_n.data.binop.l, set_n.data.binop.r.data.set_enum[0], binds, bi, body, is_forall, dst)) |_| return;
         }
-        // 0b. `Rng(a, b)` parameterized app (inline body to expose `set_filter`)
-        if (set_n.data == .app and set_n.data.app.ref == .op and !set_n.data.app.ref.op.higherOrder() and set_n.data.app.ref.op.params.len == set_n.data.app.args.len) {
-            const def = set_n.data.app.ref.op;
-            if (def.body.data == .set_filter and def.body.data.set_filter.pred.data == .conj and def.body.data.set_filter.pred.data.conj.len == 2 and def.params.len == 2) {
-                const sf = def.body.data.set_filter;
-                const c0 = sf.pred.data.conj[0];
-                const c1 = sf.pred.data.conj[1];
-                if (c0.data == .binop and c1.data == .binop and c0.data.binop.op == .le and c1.data.binop.op == .le and
-                    c0.data.binop.l.data == .ident and c0.data.binop.l.data.ident.ref == .local and
-                    c1.data.binop.r.data == .ident and c1.data.binop.r.data.ident.ref == .local)
-                {
-                    const lo_v = try ec.compileExpr(set_n.data.app.args[0], null);
-                    const hi_v = try ec.compileExpr(set_n.data.app.args[1], null);
-                    if (lo_v.td.tag == .int and hi_v.td.tag == .int) {
-                        const iter_r = try ec.allocReg();
-                        const lim_r = try ec.allocReg();
-                        const j_init = try ec.emit(.{ .loop_init_range = .{ .iter = iter_r, .limit = lim_r, .lo = lo_v.reg, .hi = hi_v.reg, .end_ip = 0 } });
-                        const body_ip: u32 = @intCast(ec.ops.items.len);
-                        const saved = ec.locals;
-                        ec.locals = try ec.pushLocal(.{ .reg = iter_r, .td = ec.cs.td_i64 });
-                        try ec.compileQuantLevel(binds, bi + 1, body, is_forall, dst);
-                        ec.locals = saved;
-                        const j_short = try ec.emit(if (is_forall) .{ .jmp_if_false = .{ .cond = dst, .target = 0 } } else .{ .jmp_if_true = .{ .cond = dst, .target = 0 } });
-                        _ = try ec.emit(.{ .loop_step_range = .{ .iter = iter_r, .limit = lim_r, .body_ip = body_ip } });
-                        const end_ip: u32 = @intCast(ec.ops.items.len);
-                        ec.ops.items[j_init].loop_init_range.end_ip = end_ip;
-                        if (is_forall) ec.ops.items[j_short].jmp_if_false.target = end_ip else ec.ops.items[j_short].jmp_if_true.target = end_ip;
-                        return;
-                    }
-                }
-            }
-        }
         // 1. Dynamic range `lo..hi` or `set_filter` range
-        if (ec.matchRangeBounds(set_n)) |rb| {
-            const lo_v = try ec.compileExpr(rb.lo, null);
-            const hi_v = try ec.compileExpr(rb.hi, null);
-            if (lo_v.td.tag != .int or hi_v.td.tag != .int) return error.VmBailout;
+        if (matchRangeBounds(set_n)) |rb| if (try ec.emitBounds(rb)) |at| {
             const iter_r = try ec.allocReg();
             const lim_r = try ec.allocReg();
-            const j_init = try ec.emit(.{ .loop_init_range = .{ .iter = iter_r, .limit = lim_r, .lo = lo_v.reg, .hi = hi_v.reg, .end_ip = 0 } });
+            const j_init = try ec.emit(.{ .loop_init_range = .{ .iter = iter_r, .limit = lim_r, .lo = at.lo, .hi = at.hi, .end_ip = 0 } });
             const body_ip: u32 = @intCast(ec.ops.items.len);
             const saved = ec.locals;
             ec.locals = try ec.pushLocal(.{ .reg = iter_r, .td = ec.cs.td_i64 });
@@ -3201,7 +3761,7 @@ const ExprCompiler = struct {
             ec.ops.items[j_init].loop_init_range.end_ip = end_ip;
             if (is_forall) ec.ops.items[j_short].jmp_if_false.target = end_ip else ec.ops.items[j_short].jmp_if_true.target = end_ip;
             return;
-        }
+        };
         // 2. Dynamic bitset / wide_bitset
         if (ec.compileExpr(set_n, null)) |sv| {
             if (sv.td.tag == .bitset) {
@@ -3397,7 +3957,7 @@ const ExprCompiler = struct {
         const fv = try ec.compileExpr(f_n, null);
         switch (fv.td.tag) {
             .dom_fn => |df| {
-                const kv = try ec.compileExpr(args[0], null);
+                const kv = try ec.fnKey(args[0], df.dom);
                 const dst = try ec.allocReg();
                 if (kv.td.isScalar()) {
                     const key_is_enum = (kv.td.tag == .enum_str and kv.td.tag.enum_str == df.dom);
@@ -3440,8 +4000,70 @@ const ExprCompiler = struct {
                 }
                 return .{ .reg = dst, .td = etd };
             },
+            .rec => return ec.recAt(fv, args[0]),
             else => return error.VmBailout,
         }
+    }
+
+    /// r[k] of a record r: the field named k.
+    fn recAt(ec: *ExprCompiler, r: ExprVal, key_n: *Node) Error!ExprVal {
+        const fields = r.td.tag.rec.fields;
+        if (evalConstExpr(ec.cs.a, ec.cs.p, key_n)) |k| {
+            const fd = r.td.fieldById(if (k == .str) k.str else return error.VmBailout) orelse return error.VmBailout;
+            return ec.loadField(r.reg, fd);
+        }
+        // the fields have one type, or are all strings
+        if (fields.len == 0 or fields.len > 16) return error.VmBailout;
+        const td = for (fields[1..]) |fd| {
+            if (!fd.td.eql(fields[0].td)) break ec.cs.td_atom;
+        } else fields[0].td;
+        for (fields) |fd| if (!td.eql(fd.td) and !ec.isAtom(fd.td)) return error.VmBailout;
+        const k = try ec.compileExpr(key_n, null);
+        if (!ec.isAtom(k.td)) return error.VmBailout;
+        const key = try ec.coerce(k, ec.cs.td_atom);
+        const dst = try ec.allocReg();
+        const name = try ec.allocReg();
+        const same = try ec.allocReg();
+        const ends = try ec.cs.a.alloc(u32, fields.len);
+        for (fields, ends) |fd, *end| {
+            const reg = ec.next_reg;
+            _ = try ec.emit(.{ .load_imm = .{ .dst = name, .val = fd.id } });
+            _ = try ec.emit(.{ .i_eq = .{ .dst = same, .a = key.reg, .b = name } });
+            const miss = try ec.emit(.{ .jmp_if_false = .{ .cond = same, .target = 0 } });
+            const x = try ec.coerce(try ec.loadField(r.reg, fd), td);
+            _ = try ec.emit(.{ .move = .{ .dst = dst, .src = x.reg } });
+            end.* = try ec.emit(.{ .jmp = 0 });
+            ec.ops.items[miss].jmp_if_false.target = @intCast(ec.ops.items.len);
+            ec.next_reg = reg;
+        }
+        _ = try ec.emit(.bail);
+        for (ends) |j| ec.ops.items[j].jmp = @intCast(ec.ops.items.len);
+        return .{ .reg = dst, .td = td };
+    }
+
+    fn storeAt(ec: *ExprCompiler, rec: u8, offset: u32, v: ExprVal) Error!void {
+        _ = try ec.emit(if (v.td.isScalar())
+            .{ .rec_set_scalar = .{ .rec = rec, .offset = offset, .val = v.reg, .td = v.td } }
+        else
+            .{ .rec_set_bytes = .{ .rec = rec, .offset = offset, .val = v.reg, .size = v.td.size } });
+    }
+
+    fn loadField(ec: *ExprCompiler, rec: u8, fd: RecFieldDesc) Error!ExprVal {
+        const dst = try ec.allocReg();
+        _ = try ec.emit(if (fd.td.isScalar())
+            .{ .rec_get_scalar = .{ .dst = dst, .rec = rec, .offset = fd.offset, .td = fd.td, .bit = fd.bit } }
+        else
+            .{ .rec_get_ptr = .{ .dst = dst, .rec = rec, .offset = fd.offset, .bit = fd.bit } });
+        return .{ .reg = dst, .td = fd.td };
+    }
+
+    /// Are the values of td strings and model values?
+    fn isAtom(ec: *const ExprCompiler, td: *const TypeDesc) bool {
+        return switch (td.tag) {
+            .str_atom => true,
+            .enum_str => |d| ec.cs.atomTd(d) != null,
+            else => false,
+        };
     }
 
     fn compileExcept(ec: *ExprCompiler, f_n: *Node, updates: []const ast.Update, expected: ?*const TypeDesc) Error!ExprVal {
@@ -3462,7 +4084,7 @@ const ExprCompiler = struct {
         switch (target_td.tag) {
             .dom_fn => |df| {
                 if (pe != .index or pe.index.len != 1) return error.VmBailout;
-                const kv = try ec.compileExpr(pe.index[0], null);
+                const kv = try ec.fnKey(pe.index[0], df.dom);
                 if (!kv.td.isScalar()) return error.VmBailout;
                 const key_is_enum = (kv.td.tag == .enum_str and kv.td.tag.enum_str == df.dom);
                 const old_r = try ec.allocReg();
@@ -3595,16 +4217,41 @@ const ExprCompiler = struct {
     }
 
     fn tryCompileFoldSum(ec: *ExprCompiler, def: *ast.Def, args: []*Node) Error!?ExprVal {
-        // Intercept `FoldFunctionOnSet(+, 0, f, S)` and `Sum(f, S)`.
-        if (std.mem.eql(u8, def.name, "Sum") and args.len == 2) {
-            return ec.emitDomFnSum(args[0], args[1]);
-        }
-        if (std.mem.eql(u8, def.name, "FoldFunctionOnSet") and args.len == 4) {
-            const is_plus = (args[0].data == .ident and std.mem.eql(u8, args[0].data.ident.name, "+"));
-            const is_zero = (args[1].data == .num and args[1].data.num == 0);
-            if (is_plus and is_zero) return ec.emitDomFnSum(args[2], args[3]);
-        }
-        return null;
+        // Intercept `FoldFunctionOnSet(+, 0, f, S)` and `Sum(f, S)` defined as that.
+        if (isPlusFold(def, args)) return ec.emitDomFnSum(args[2], args[3]);
+        if (args.len != 2 or def.params.len != 2 or def.higherOrder() or def.body.data != .app) return null;
+        const fold = def.body.data.app;
+        if (fold.ref != .op or !isPlusFold(fold.ref.op, fold.args)) return null;
+        if (!isLocal(fold.args[2], 1) or !isLocal(fold.args[3], 0)) return null;
+        return ec.emitDomFnSum(args[0], args[1]);
+    }
+
+    fn isPlusFold(def: *const ast.Def, args: []*Node) bool {
+        return std.mem.eql(u8, def.name, "FoldFunctionOnSet") and args.len == 4 and def.opParam(0) and
+            args[0].data == .ident and std.mem.eql(u8, args[0].data.ident.name, "+") and
+            args[1].data == .num and args[1].data.num == 0;
+    }
+
+    fn isLocal(n: *const Node, k: u32) bool {
+        return n.data == .ident and n.data.ident.ref == .local and n.data.ident.ref.local == k;
+    }
+
+    /// The domain D when def is Rng(a, b) == {x \in D : a <= x /\ x <= b}.
+    fn intervalOf(def: *const ast.Def) ?*Node {
+        if (def.params.len != 2 or def.higherOrder() or def.fn_binds != null or def.body.data != .set_filter) return null;
+        const sf = def.body.data.set_filter;
+        if (sf.pred.data != .conj or sf.pred.data.conj.len != 2) return null;
+        const lo = sf.pred.data.conj[0];
+        const hi = sf.pred.data.conj[1];
+        if (lo.data != .binop or hi.data != .binop or lo.data.binop.op != .le or hi.data.binop.op != .le) return null;
+        if (!isLocal(lo.data.binop.l, 2) or !isLocal(lo.data.binop.r, 0) or !isLocal(hi.data.binop.l, 0) or !isLocal(hi.data.binop.r, 1)) return null;
+        return sf.set;
+    }
+
+    /// Is n the domain dom, whatever the state?
+    fn isDomain(ec: *ExprCompiler, n: *Node, dom: u32) bool {
+        const v = evalConstExpr(ec.cs.a, ec.cs.p, n) orelse return false;
+        return v == .set and V.eql(v, .{ .set = ec.cs.doms.items[dom].vals });
     }
 
     fn emitDomFnSum(ec: *ExprCompiler, f_n: *Node, set_n0: *Node) Error!?ExprVal {
@@ -3614,25 +4261,14 @@ const ExprCompiler = struct {
         if (df.elem.tag != .int) return null;
         const set_n = unwrapOp(set_n0, 0);
         // Full domain sum
-        if (evalConstExpr(ec.cs.a, ec.cs.p, set_n)) |sv| {
-            const d = &ec.cs.doms.items[df.dom];
-            if (sv == .set and sv.set.len == d.vals.len) {
-                var all_eq = true;
-                for (sv.set, d.vals) |x, y| if (!V.eql(x, y)) {
-                    all_eq = false;
-                    break;
-                };
-                if (all_eq) {
-                    const dst = try ec.allocReg();
-                    _ = try ec.emit(.{ .df_sum_all = .{ .dst = dst, .df = fv.reg, .dom_len = df.dom_len, .etd = df.elem } });
-                    return .{ .reg = dst, .td = ec.cs.td_i64 };
-                }
-            }
+        if (ec.isDomain(set_n, df.dom)) {
+            const dst = try ec.allocReg();
+            _ = try ec.emit(.{ .df_sum_all = .{ .dst = dst, .df = fv.reg, .dom_len = df.dom_len, .etd = df.elem } });
+            return .{ .reg = dst, .td = ec.cs.td_i64 };
         }
         // Range sum: `Rng(a, b)` or `lo..hi`
-        if (set_n.data == .app and set_n.data.app.ref == .op and set_n.data.app.args.len == 2 and set_n.data.app.ref.op.body.data == .set_filter) {
-            const sf = set_n.data.app.ref.op.body.data.set_filter;
-            if (sf.pred.data == .conj and sf.pred.data.conj.len == 2) {
+        if (set_n.data == .app and set_n.data.app.ref == .op and set_n.data.app.args.len == 2) {
+            if (intervalOf(set_n.data.app.ref.op)) |dom_n| if (ec.isDomain(dom_n, df.dom)) {
                 const lo_v = try ec.compileExpr(set_n.data.app.args[0], null);
                 const hi_v = try ec.compileExpr(set_n.data.app.args[1], null);
                 if (lo_v.td.tag == .int and hi_v.td.tag == .int and ec.cs.doms.items[df.dom].is_contig_int) {
@@ -3640,7 +4276,7 @@ const ExprCompiler = struct {
                     _ = try ec.emit(.{ .df_sum_range = .{ .dst = dst, .df = fv.reg, .lo = lo_v.reg, .hi = hi_v.reg, .dom = df.dom, .etd = df.elem } });
                     return .{ .reg = dst, .td = ec.cs.td_i64 };
                 }
-            }
+            };
         }
         return null;
     }
@@ -3775,7 +4411,7 @@ fn lowerExprOps(cs: *CompilerState, ops: []const ExprOp) Error![]const Inst {
             .load_var_scalar => |x| blk: {
                 const opc: OpCode = switch (x.td.tag) {
                     .boolean, .enum_str => if (x.primed) .ld_next_u8 else .ld_cur_u8,
-                    .str_atom => if (x.primed) .ld_next_u32 else .ld_cur_u32,
+                    .str_atom, .boxed => if (x.primed) .ld_next_u32 else .ld_cur_u32,
                     .bitset => |bs| switch (bs.width) {
                         1 => if (x.primed) .ld_next_u8 else .ld_cur_u8,
                         2 => if (x.primed) .ld_next_u16 else .ld_cur_u16,
@@ -3819,6 +4455,7 @@ fn lowerExprOps(cs: *CompilerState, ops: []const ExprOp) Error![]const Inst {
             .jmp_if_false => |x| .{ .op = .jmp_if_false, .a = x.cond, .imm = x.target },
             .jmp_if_true => |x| .{ .op = .jmp_if_true, .a = x.cond, .imm = x.target },
             .ret => |r| .{ .op = .ret, .a = r },
+            .interp => |x| .{ .op = .interp, .dst = x.dst, .imm = x.id },
             .bail => .{ .op = .bail },
             .mem_eq => |x| .{ .op = .mem_eq, .dst = x.dst, .a = x.a, .b = x.b, .imm = x.len },
             .mem_neq => |x| .{ .op = .mem_neq, .dst = x.dst, .a = x.a, .b = x.b, .imm = x.len },
@@ -3900,7 +4537,7 @@ fn lowerExprOps(cs: *CompilerState, ops: []const ExprOp) Error![]const Inst {
                 if (x.bit == 0) {
                     const opc: OpCode = switch (x.td.tag) {
                         .boolean, .enum_str => .rec_get_u8,
-                        .str_atom => .rec_get_u32,
+                        .str_atom, .boxed => .rec_get_u32,
                         .bitset => |bs| switch (bs.width) {
                             1 => .rec_get_u8,
                             2 => .rec_get_u16,
@@ -3954,10 +4591,7 @@ fn compileExprToPool(
     init_mode: bool,
     state_in_next: bool,
     assigned_mask: u64,
-    min_temp_reg: u8,
 ) Error!u32 {
-    var start_reg: u8 = @intCast(locals.len);
-    if (min_temp_reg > start_reg) start_reg = min_temp_reg;
     var ec = ExprCompiler{
         .cs = cs,
         .locals = locals,
@@ -3965,7 +4599,8 @@ fn compileExprToPool(
         .init_mode = init_mode,
         .state_in_next = state_in_next,
         .assigned_mask = assigned_mask,
-        .next_reg = start_reg,
+        .next_reg = act_regs,
+        .must_fit = expected != null,
     };
     const res = try ec.compileWith(n, expected);
     _ = try ec.emit(.{ .ret = res.reg });
@@ -3989,7 +4624,7 @@ const ActCompiler = struct {
     next_act_reg: u8 = 0,
 
     fn allocActReg(ac: *ActCompiler) Error!u8 {
-        if (ac.next_act_reg >= max_regs / 2) return error.VmBailout;
+        if (ac.next_act_reg >= act_regs) return error.VmBailout;
         const r = ac.next_act_reg;
         ac.next_act_reg += 1;
         return r;
@@ -4010,8 +4645,8 @@ const ActCompiler = struct {
         const set_n = unwrapOp(set_n0, 0);
         // 1. Dynamic integer range `lo..hi`
         if (set_n.data == .binop and set_n.data.binop.op == .dotdot) {
-            const lo_e = try compileExprToPool(ac.cs, set_n.data.binop.l, null, locals, false, ac.init_mode, ac.init_mode, assigned, ac.next_act_reg);
-            const hi_e = try compileExprToPool(ac.cs, set_n.data.binop.r, null, locals, false, ac.init_mode, ac.init_mode, assigned, ac.next_act_reg);
+            const lo_e = try compileExprToPool(ac.cs, set_n.data.binop.l, null, locals, false, ac.init_mode, ac.init_mode, assigned);
+            const hi_e = try compileExprToPool(ac.cs, set_n.data.binop.r, null, locals, false, ac.init_mode, ac.init_mode, assigned);
             return .{
                 .kind = .range,
                 .expr = lo_e,
@@ -4020,7 +4655,7 @@ const ActCompiler = struct {
             };
         }
         // 2. Dynamic bitset / wide_bitset / bounded_seq
-        if (compileExprToPool(ac.cs, set_n, null, locals, false, ac.init_mode, ac.init_mode, assigned, ac.next_act_reg)) |eid| {
+        if (compileExprToPool(ac.cs, set_n0, null, locals, false, ac.init_mode, ac.init_mode, assigned)) |eid| {
             const ret_td = ac.cs.exprs.items[eid].ret_td;
             switch (ret_td.tag) {
                 .bitset => |b| {
@@ -4033,6 +4668,10 @@ const ActCompiler = struct {
                     const etd = d.elem_td orelse return error.VmBailout;
                     if (!etd.isScalar() and !try ac.cs.ensureDomEncoded(wb.dom)) return error.VmBailout;
                     return .{ .kind = .wide_bitset, .expr = eid, .dom = wb.dom, .elem_td = etd, .words = wb.words };
+                },
+                .boxed => |bx| {
+                    const etd = hint_td orelse bx.elem orelse (try ac.cs.boxedTd(null)).?;
+                    return .{ .kind = .boxed_set, .expr = eid, .elem_td = etd };
                 },
                 .bounded_seq => |bs| {
                     return .{ .kind = .seq_elems, .expr = eid, .elem_td = bs.elem, .len_bytes = bs.len_bytes };
@@ -4047,7 +4686,7 @@ const ActCompiler = struct {
                     const set_id = (try ac.cs.buildConstSet(csv.set, null)) orelse return error.VmBailout;
                     const cs_info = ac.cs.const_sets.items[set_id];
                     if (cs_info.is_scalar) {
-                        const excl_e = try compileExprToPool(ac.cs, set_n.data.binop.r.data.set_enum[0], cs_info.elem_td, locals, false, ac.init_mode, ac.init_mode, assigned, ac.next_act_reg);
+                        const excl_e = try compileExprToPool(ac.cs, set_n.data.binop.r.data.set_enum[0], cs_info.elem_td, locals, false, ac.init_mode, ac.init_mode, assigned);
                         return .{ .kind = .setminus_one, .expr = excl_e, .set_id = set_id, .elem_td = cs_info.elem_td };
                     }
                 }
@@ -4068,15 +4707,77 @@ const ActCompiler = struct {
                 }
             };
         }
-        if (evalConstExpr(ac.cs.a, ac.cs.p, set_n)) |csv| {
+        // (through the definition, which then keeps the value)
+        if (evalConstExpr(ac.cs.a, ac.cs.p, set_n0) orelse evalConstExpr(ac.cs.a, ac.cs.p, set_n)) |csv| {
             if (csv == .set) {
-                const use_hint: ?*const TypeDesc = if (hint_td) |ht| (if (ht.tag == .int or ht.tag == .enum_str or ht.tag == .boolean or ht.tag == .str_atom) ht else null) else null;
-                const set_id = (try ac.cs.buildConstSet(csv.set, use_hint)) orelse return error.VmBailout;
-                const cs_info = ac.cs.const_sets.items[set_id];
-                return .{ .kind = .const_set, .expr = 0, .set_id = set_id, .elem_td = cs_info.elem_td };
+                const use_hint: ?*const TypeDesc = if (hint_td) |ht| (if (ht.tag == .int or ht.tag == .enum_str or ht.tag == .boolean or ht.tag == .str_atom or ht.tag == .boxed) ht else null) else null;
+                if (try ac.cs.buildConstSet(csv.set, use_hint)) |set_id| {
+                    const cs_info = ac.cs.const_sets.items[set_id];
+                    return .{ .kind = .const_set, .expr = 0, .set_id = set_id, .elem_td = cs_info.elem_td };
+                }
             }
         }
-        return error.VmBailout;
+        // 5. Any other set, built by the interpreter
+        if (ac.init_mode and nodeIsConst(set_n0, 0)) return error.VmBailout; // too large
+        return ac.boxedIter(set_n0, locals, assigned, hint_td);
+    }
+
+    fn boxedIter(ac: *ActCompiler, set_n: *Node, locals: []const LocalBind, assigned: u64, hint_td: ?*const TypeDesc) Error!IterDesc {
+        const any_set = (try ac.cs.boxedTd(null)) orelse return error.VmBailout;
+        const eid = try compileExprToPool(ac.cs, set_n, any_set, locals, false, ac.init_mode, ac.init_mode, assigned);
+        const etd = hint_td orelse (try ac.elemType(set_n)) orelse any_set;
+        return .{ .kind = .boxed_set, .expr = eid, .elem_td = etd };
+    }
+
+    /// Whether `choose_var` can write the elements of `iter` in a variable of type td.
+    fn fits(ac: *const ActCompiler, iter: IterDesc, td: *const TypeDesc) bool {
+        if (iter.kind == .boxed_set) return true;
+        if (iter.kind == .bitset or iter.kind == .wide_bitset) switch (td.tag) {
+            .enum_str => |d| return d == iter.dom,
+            .str_atom => return ac.cs.atomTd(iter.dom) == td,
+            else => {},
+        };
+        return iter.elem_td.eql(td) or (iter.elem_td.tag == .int and td.tag == .int);
+    }
+
+    /// A type that all elements of the set n surely fit in, if one shows.
+    fn elemType(ac: *ActCompiler, n0: *Node) Error!?*const TypeDesc {
+        const n = unwrapOp(n0, 0);
+        if (evalConstExpr(ac.cs.a, ac.cs.p, n)) |cv| {
+            if (cv != .set or cv.set.len == 0) return null;
+            const td = (try ac.cs.buildTypeDescForValue(cv.set[0])) orelse return null;
+            const buf = try ac.cs.a.alloc(u8, td.size);
+            for (cv.set) |v| if (!encodeValue(td, ac.cs.doms.items, v, buf)) return null;
+            return td;
+        }
+        return switch (n.data) {
+            .set_filter => |x| ac.elemType(x.set),
+            .binop => |b| switch (b.op) {
+                .setminus, .cap => ac.elemType(b.l),
+                .cup => blk: {
+                    const l = (try ac.elemType(b.l)) orelse break :blk null;
+                    const r = (try ac.elemType(b.r)) orelse break :blk null;
+                    break :blk if (l.eql(r)) l else null;
+                },
+                else => null,
+            },
+            .ident => |x| if (x.ref == .variable) setElem(ac.cs, ac.cs.vars[x.ref.variable].td) else null,
+            .apply => |x| blk: {
+                if (x.f.data != .ident or x.f.data.ident.ref != .variable) break :blk null;
+                const td = ac.cs.vars[x.f.data.ident.ref.variable].td;
+                break :blk if (td.tag == .dom_fn) setElem(ac.cs, td.tag.dom_fn.elem) else null;
+            },
+            else => null,
+        };
+    }
+
+    fn setElem(cs: *CompilerState, td: *const TypeDesc) ?*const TypeDesc {
+        return switch (td.tag) {
+            .boxed => |bx| bx.elem,
+            .bitset => |x| cs.doms.items[x.dom].elem_td,
+            .wide_bitset => |x| cs.doms.items[x.dom].elem_td,
+            else => null,
+        };
     }
 
     fn buildFuncSetConstSet(ac: *ActCompiler, dom_n: *Node, rng_n: *Node, df_td: *const TypeDesc) Error!?u32 {
@@ -4187,13 +4888,14 @@ const ActCompiler = struct {
         return ac.pushNode(.{ .unchanged = mask });
     }
 
-    fn resolveScalarLocal(ac: *const ActCompiler, n: *Node, locals: []const LocalBind) ?struct { reg: u8, td: *const TypeDesc } {
-        _ = ac;
+    /// A local in a register that can be looked up in domain `dom` as it is.
+    fn resolveKey(ac: *const ActCompiler, n: *Node, locals: []const LocalBind, dom: u32) ?struct { reg: u8, td: *const TypeDesc } {
         if (n.data != .ident or n.data.ident.ref != .local) return null;
         const db = n.data.ident.ref.local;
         if (db >= locals.len) return null;
         const lb = locals[locals.len - 1 - db];
-        if (lb.op_def != null or lb.is_expr_alias or !lb.td.isScalar()) return null;
+        if (lb.op_def != null or lb.arg != null or lb.is_expr_alias) return null;
+        if (!ac.cs.doms.items[dom].takesKey(lb.td, dom)) return null;
         return .{ .reg = lb.reg, .td = lb.td };
     }
 
@@ -4213,7 +4915,7 @@ const ActCompiler = struct {
                 const vi = ap.f.data.ident.ref.variable;
                 const vinfo = ac.cs.vars[vi];
                 if (vinfo.td.tag == .dom_fn and vinfo.td.tag.dom_fn.elem.tag == .boolean) {
-                    if (ac.resolveScalarLocal(ap.args[0], locals)) |kl| {
+                    if (ac.resolveKey(ap.args[0], locals, vinfo.td.tag.dom_fn.dom)) |kl| {
                         return try ac.pushNode(.{ .guard_df_u8_eq_imm = .{
                             .df_off = @intCast(vinfo.offset),
                             .key_reg = kl.reg,
@@ -4230,7 +4932,7 @@ const ActCompiler = struct {
             const vi = n.data.apply.f.data.ident.ref.variable;
             const vinfo = ac.cs.vars[vi];
             if (vinfo.td.tag == .dom_fn and vinfo.td.tag.dom_fn.elem.tag == .boolean) {
-                if (ac.resolveScalarLocal(n.data.apply.args[0], locals)) |kl| {
+                if (ac.resolveKey(n.data.apply.args[0], locals, vinfo.td.tag.dom_fn.dom)) |kl| {
                     return try ac.pushNode(.{ .guard_df_u8_eq_imm = .{
                         .df_off = @intCast(vinfo.offset),
                         .key_reg = kl.reg,
@@ -4248,7 +4950,7 @@ const ActCompiler = struct {
             const vi = b.r.data.ident.ref.variable;
             const vinfo = ac.cs.vars[vi];
             if (vinfo.td.tag == .bitset) {
-                if (ac.resolveScalarLocal(b.l, locals)) |kl| {
+                if (ac.resolveKey(b.l, locals, vinfo.td.tag.bitset.dom)) |kl| {
                     return try ac.pushNode(.{ .guard_bs_has_reg = .{
                         .bs_off = @intCast(vinfo.offset),
                         .width = vinfo.td.tag.bitset.width,
@@ -4328,7 +5030,7 @@ const ActCompiler = struct {
             const vinfo = ac.cs.vars[vi];
             if (vinfo.td.tag == .dom_fn) {
                 const df = vinfo.td.tag.dom_fn;
-                if (ac.resolveScalarLocal(b.l.data.apply.args[0], locals)) |kl| {
+                if (ac.resolveKey(b.l.data.apply.args[0], locals, df.dom)) |kl| {
                     if (df.elem.size == 1 and (cmp == .eq or cmp == .neq) and (df.elem.tag == .enum_str or df.elem.tag == .boolean or df.elem.tag == .int)) {
                         if (encodeScalarImm(ac.cs, df.elem, b.r)) |imm| {
                             return try ac.pushNode(.{ .guard_df_u8_eq_imm = .{
@@ -4391,7 +5093,7 @@ const ActCompiler = struct {
             const bl = rhs.data.binop.l;
             const br = rhs.data.binop.r;
             if (bl.data == .ident and bl.data.ident.ref == .variable and bl.data.ident.ref.variable == vi and br.data == .set_enum and br.data.set_enum.len == 1) {
-                if (ac.resolveScalarLocal(br.data.set_enum[0], locals)) |kl| {
+                if (ac.resolveKey(br.data.set_enum[0], locals, vinfo.td.tag.bitset.dom)) |kl| {
                     return try ac.pushNode(.{ .assign_bs_toggle_reg = .{
                         .vi = @intCast(vi),
                         .bs_off = @intCast(vinfo.offset),
@@ -4410,7 +5112,7 @@ const ActCompiler = struct {
                 const upd = ex.updates[0];
                 if (upd.path.len == 1 and upd.path[0] == .index and upd.path[0].index.len == 1) {
                     const df = vinfo.td.tag.dom_fn;
-                    if (ac.resolveScalarLocal(upd.path[0].index[0], locals)) |kl| {
+                    if (ac.resolveKey(upd.path[0].index[0], locals, df.dom)) |kl| {
                         if (df.elem.size == 1 and (df.elem.tag == .enum_str or df.elem.tag == .boolean)) {
                             if (encodeScalarImm(ac.cs, df.elem, upd.val)) |imm| {
                                 return try ac.pushNode(.{ .assign_df_u8_except = .{
@@ -4448,12 +5150,51 @@ const ActCompiler = struct {
         return null;
     }
 
-    fn compile(ac: *ActCompiler, n: *Node, locals: []const LocalBind, assigned: *u64, track_label: bool) Error!u32 {
+    /// How the action a step takes is named, as the interpreter names it
+    /// (see eval.passesName and actWithDefer).
+    const Naming = enum {
+        /// what is below does not change the name
+        settled,
+        /// no name yet: Next itself
+        root,
+        /// no name yet, in a branch of Next: its line, unless an operator follows
+        branch,
+        /// the operator around it, unless another one follows
+        named,
+    };
+
+    fn labelled(ac: *ActCompiler, label: u32, body: u32) Error!u32 {
+        return ac.pushNode(.{ .label = .{ .cov_id = label, .body = body } });
+    }
+
+    fn localAt(ref: ast.Ref, locals: []const LocalBind) ?LocalBind {
+        if (ref != .local or ref.local >= locals.len) return null;
+        return locals[locals.len - 1 - ref.local];
+    }
+
+    /// A condition: it holds or not, once.
+    fn guard(ac: *ActCompiler, n: *Node, locals: []const LocalBind, assigned: u64) Error!u32 {
+        if (enumerates(n, 0)) return error.VmBailout;
+        const id = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned);
+        return ac.pushNode(.{ .guard = id });
+    }
+
+    /// The body of an operator Next reaches.
+    fn compileDefBody(ac: *ActCompiler, def: *ast.Def, locals: []const LocalBind, assigned: *u64, naming: Naming) Error!u32 {
+        if (naming == .settled or def == ac.cov_root) return ac.compile(def.body, locals, assigned, naming);
+        return ac.labelled(E.defLabel(def), try ac.compile(def.body, locals, assigned, .named));
+    }
+
+    fn compile(ac: *ActCompiler, n: *Node, locals: []const LocalBind, assigned: *u64, naming: Naming) Error!u32 {
+        if (naming != .settled and !E.passesName(n)) {
+            const body = try ac.compile(n, locals, assigned, .settled);
+            return if (naming == .branch) ac.labelled(E.lineLabel(n.line), body) else body;
+        }
         switch (n.data) {
             .conj => |xs| {
                 var children: std.ArrayList(u32) = .empty;
                 for (xs) |x| {
-                    const cid = try ac.compile(x, locals, assigned, track_label);
+                    const cid = try ac.compile(x, locals, assigned, naming);
                     switch (ac.cs.act_nodes.items[cid]) {
                         .seq => |sq| try children.appendSlice(ac.cs.a, ac.cs.act_children.items[sq.start..][0..sq.len]),
                         .noop => {},
@@ -4471,7 +5212,7 @@ const ActCompiler = struct {
                 var union_assigned = assigned.*;
                 for (xs, 0..) |x, i| {
                     var br_assigned = assigned.*;
-                    const cid = try ac.compile(x, locals, &br_assigned, track_label);
+                    const cid = try ac.compile(x, locals, &br_assigned, if (naming == .root) .branch else naming);
                     try children.append(ac.cs.a, cid);
                     if (i == 0) union_assigned = br_assigned else union_assigned &= br_assigned;
                 }
@@ -4481,18 +5222,41 @@ const ActCompiler = struct {
                 return ac.pushNode(.{ .branch = .{ .start = start, .len = @intCast(children.items.len) } });
             },
             .exists => |q| {
-                if (q.binds.len == 0) return ac.compile(q.body, locals, assigned, track_label);
+                if (q.binds.len == 0) return ac.compile(q.body, locals, assigned, naming);
                 const flat = try ExprCompiler.expandBinds(ac.cs.a, q.binds);
-                return ac.compileExistsBinds(flat, 0, q.body, locals, assigned, track_label);
+                const pre: Pre = if (ac.init_mode) .{} else .{
+                    .hoist = if (n.aux) |x| @ptrCast(@alignCast(x)) else null,
+                    .scope = locals,
+                    .names = flat.len,
+                };
+                return ac.compileExistsBinds(flat, 0, q.body, pre, locals, assigned, if (naming == .root) .branch else naming);
             },
             .if_ => |x| {
-                const cond = try compileExprToPool(ac.cs, x.c, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
+                const cond = try compileExprToPool(ac.cs, x.c, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*);
                 var t_as = assigned.*;
                 var e_as = assigned.*;
-                const then_n = try ac.compile(x.t, locals, &t_as, false);
-                const else_n = try ac.compile(x.e, locals, &e_as, false);
+                const then_n = try ac.compile(x.t, locals, &t_as, .settled);
+                const else_n = try ac.compile(x.e, locals, &e_as, .settled);
                 assigned.* = t_as & e_as;
                 return ac.pushNode(.{ .if_else = .{ .cond = cond, .then_n = then_n, .else_n = else_n } });
+            },
+            .case_ => |x| {
+                if (!enumerates(n, 0)) return ac.guard(n, locals, assigned.*);
+                // no arm applies: an error, which the interpreter reports
+                const other = x.other orelse return error.VmBailout;
+                var as = assigned.*;
+                var node = try ac.compile(other, locals, &as, .settled);
+                var i = x.arms.len;
+                while (i > 0) {
+                    i -= 1;
+                    var arm_as = assigned.*;
+                    const cond = try compileExprToPool(ac.cs, x.arms[i].cond, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*);
+                    const val = try ac.compile(x.arms[i].val, locals, &arm_as, .settled);
+                    as &= arm_as;
+                    node = try ac.pushNode(.{ .if_else = .{ .cond = cond, .then_n = val, .else_n = node } });
+                }
+                assigned.* = as;
+                return node;
             },
             .let => |l| {
                 var cur_locals = locals;
@@ -4500,7 +5264,7 @@ const ActCompiler = struct {
                 defer ac.next_act_reg = cur_reg;
                 var wrapper_defs: std.ArrayList(struct { reg: u8, expr: u32 }) = .empty;
                 for (l.defs) |d| {
-                    if (d.params.len > 0 or d.fn_binds != null) {
+                    if (d.params.len > 0 or d.fn_binds != null or enumerates(d.body, 0)) {
                         const nl = try ac.cs.a.alloc(LocalBind, cur_locals.len + 1);
                         @memcpy(nl[0..cur_locals.len], cur_locals);
                         nl[cur_locals.len] = .{ .reg = 0, .td = ac.cs.td_bool, .op_def = d, .op_env_len = cur_locals.len + 1 };
@@ -4512,7 +5276,11 @@ const ActCompiler = struct {
                         @memcpy(nl[0..self_idx], cur_locals);
                         nl[self_idx] = .{ .reg = 0, .td = ac.cs.td_bool, .is_expr_alias = true };
                         cur_locals = nl;
-                        const eid = try compileExprToPool(ac.cs, d.body, null, cur_locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
+                        const eid = compileExprToPool(ac.cs, d.body, null, cur_locals, false, ac.init_mode, ac.init_mode, assigned.*) catch |e| {
+                            if (e != error.VmBailout) return e;
+                            nl[self_idx] = .{ .reg = 0, .td = ac.cs.td_bool, .op_def = d, .op_env_len = self_idx + 1 };
+                            continue;
+                        };
                         const r = try ac.allocActReg();
                         try wrapper_defs.append(ac.cs.a, .{ .reg = r, .expr = eid });
                         nl[self_idx] = .{
@@ -4523,7 +5291,7 @@ const ActCompiler = struct {
                         };
                     }
                 }
-                var body = try ac.compile(l.body, cur_locals, assigned, false);
+                var body = try ac.compile(l.body, cur_locals, assigned, naming);
                 var i = wrapper_defs.items.len;
                 while (i > 0) {
                     i -= 1;
@@ -4537,18 +5305,22 @@ const ActCompiler = struct {
                     const def = id.ref.op;
                     ac.inline_depth += 1;
                     defer ac.inline_depth -= 1;
-                    const body = try ac.compile(def.body, locals, assigned, def == ac.cov_root);
-                    if (track_label and def.cov_id != 0 and def != ac.cov_root) {
-                        return ac.pushNode(.{ .label = .{ .cov_id = def.cov_id, .body = body } });
-                    }
-                    return body;
+                    return ac.compileDefBody(def, locals, assigned, naming);
                 }
-                const gid = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                return ac.pushNode(.{ .guard = gid });
+                if (localAt(id.ref, locals)) |lb| {
+                    if (ac.inline_depth >= max_inline_depth) return error.VmBailout;
+                    ac.inline_depth += 1;
+                    defer ac.inline_depth -= 1;
+                    if (lb.arg) |x| return ac.compile(x.n, x.env, assigned, naming);
+                    if (lb.op_def) |def| if (def.params.len == 0 and def.fn_binds == null)
+                        return ac.compileDefBody(def, locals[0..lb.op_env_len], assigned, naming);
+                }
+                return ac.guard(n, locals, assigned.*);
             },
             .app => |ap| {
-                if (ap.ref == .op and !ap.ref.op.higherOrder() and ap.ref.op.fn_binds == null and ap.args.len == ap.ref.op.params.len) {
-                    const def = ap.ref.op;
+                const lb = localAt(ap.ref, locals);
+                const def_opt: ?*ast.Def = if (ap.ref == .op) ap.ref.op else if (lb) |x| x.op_def else null;
+                if (def_opt) |def| if (!def.higherOrder() and def.fn_binds == null and ap.args.len == def.params.len) {
                     if (ac.inline_depth >= max_inline_depth) return error.VmBailout;
                     // Only inline as an action if it contains assignments/disjunctions/exists; otherwise compile as fast guard expr!
                     if (nodeMayAssignOrBranch(def.body, 0)) {
@@ -4556,31 +5328,33 @@ const ActCompiler = struct {
                         defer ac.inline_depth -= 1;
                         const saved_reg = ac.next_act_reg;
                         defer ac.next_act_reg = saved_reg;
-                        var cur_locals = locals;
+                        // a LET definition sees the scope it is in
+                        var cur_locals = if (lb) |x| locals[0..x.op_env_len] else locals;
                         var binds: std.ArrayList(struct { reg: u8, expr: u32 }) = .empty;
                         for (ap.args) |an| {
-                            const eid = try compileExprToPool(ac.cs, an, null, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                            const r = try ac.allocActReg();
-                            try binds.append(ac.cs.a, .{ .reg = r, .expr = eid });
                             const nl = try ac.cs.a.alloc(LocalBind, cur_locals.len + 1);
                             @memcpy(nl[0..cur_locals.len], cur_locals);
+                            const eid = compileExprToPool(ac.cs, an, null, locals, false, ac.init_mode, ac.init_mode, assigned.*) catch |e| {
+                                if (e != error.VmBailout) return e;
+                                nl[cur_locals.len] = .{ .reg = 0, .td = ac.cs.td_bool, .arg = .{ .n = an, .env = locals } };
+                                cur_locals = nl;
+                                continue;
+                            };
+                            const r = try ac.allocActReg();
+                            try binds.append(ac.cs.a, .{ .reg = r, .expr = eid });
                             nl[cur_locals.len] = .{ .reg = r, .td = ac.cs.exprs.items[eid].ret_td };
                             cur_locals = nl;
                         }
-                        var body = try ac.compile(def.body, cur_locals, assigned, false);
+                        var body = try ac.compileDefBody(def, cur_locals, assigned, naming);
                         var i = binds.items.len;
                         while (i > 0) {
                             i -= 1;
                             body = try ac.pushNode(.{ .let_bind = .{ .reg = binds.items[i].reg, .expr = binds.items[i].expr, .body = body } });
                         }
-                        if (track_label and def.cov_id != 0 and def != ac.cov_root) {
-                            return ac.pushNode(.{ .label = .{ .cov_id = def.cov_id, .body = body } });
-                        }
                         return body;
                     }
-                }
-                const gid = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                return ac.pushNode(.{ .guard = gid });
+                };
+                return ac.guard(n, locals, assigned.*);
             },
             .unop => |u| {
                 if (u.op == .unchanged and !ac.init_mode) {
@@ -4613,10 +5387,16 @@ const ActCompiler = struct {
                     return error.VmBailout;
                 }
                 if (try ac.tryFuseGuard(n, locals)) |fg| return fg;
-                const gid = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                return ac.pushNode(.{ .guard = gid });
+                return ac.guard(n, locals, assigned.*);
             },
             .binop => |b| {
+                if (b.op == .implies and enumerates(b.r, 0)) {
+                    // P => A is A where P holds, and nothing more where it does not
+                    const cond = try compileExprToPool(ac.cs, b.l, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*);
+                    var as = assigned.*;
+                    const then_n = try ac.compile(b.r, locals, &as, .settled);
+                    return ac.pushNode(.{ .if_else = .{ .cond = cond, .then_n = then_n, .else_n = try ac.pushNode(.noop) } });
+                }
                 // `x' = e` (or `x = e` in Init)
                 if (b.op == .eq) {
                     if (ac.targetVar(b.l)) |vi| {
@@ -4627,13 +5407,13 @@ const ActCompiler = struct {
                                 return fa;
                             }
                             const vinfo = ac.cs.vars[vi];
-                            const eid = try compileExprToPool(ac.cs, b.r, vinfo.td, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
+                            const eid = try compileExprToPool(ac.cs, b.r, vinfo.td, locals, false, ac.init_mode, ac.init_mode, assigned.*);
                             assigned.* |= bit;
                             return ac.pushNode(.{ .assign_var = .{ .vi = @intCast(vi), .expr = eid } });
                         }
                         // Already assigned -> emit equality guard (or assign_var which checks eq at runtime!)
                         const vinfo = ac.cs.vars[vi];
-                        const eid = try compileExprToPool(ac.cs, b.r, vinfo.td, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
+                        const eid = try compileExprToPool(ac.cs, b.r, vinfo.td, locals, false, ac.init_mode, ac.init_mode, assigned.*);
                         return ac.pushNode(.{ .assign_var = .{ .vi = @intCast(vi), .expr = eid } });
                     }
                 }
@@ -4643,31 +5423,95 @@ const ActCompiler = struct {
                         const bit: u64 = @as(u64, 1) << @intCast(vi);
                         if ((assigned.* & bit) == 0) {
                             const vinfo = ac.cs.vars[vi];
-                            const iter = try ac.compileIter(b.r, locals, assigned.*, vinfo.td);
+                            const native = try ac.compileIter(b.r, locals, assigned.*, vinfo.td);
+                            const iter = if (ac.fits(native, vinfo.td)) native else try ac.boxedIter(b.r, locals, assigned.*, vinfo.td);
                             assigned.* |= bit;
                             return ac.pushNode(.{ .choose_var = .{ .vi = @intCast(vi), .iter = iter } });
                         }
                     }
                 }
                 if (try ac.tryFuseGuard(n, locals)) |fg| return fg;
-                const gid = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                return ac.pushNode(.{ .guard = gid });
+                return ac.guard(n, locals, assigned.*);
             },
             .apply => |ap| {
                 _ = ap;
                 if (try ac.tryFuseGuard(n, locals)) |fg| return fg;
-                const gid = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                return ac.pushNode(.{ .guard = gid });
+                return ac.guard(n, locals, assigned.*);
             },
             else => {
-                const gid = try compileExprToPool(ac.cs, n, ac.cs.td_bool, locals, false, ac.init_mode, ac.init_mode, assigned.*, ac.next_act_reg);
-                return ac.pushNode(.{ .guard = gid });
+                return ac.guard(n, locals, assigned.*);
             },
         }
     }
 
-    fn compileExistsBinds(ac: *ActCompiler, binds: []const ast.Bind, bi: usize, body: *Node, locals: []const LocalBind, assigned: *u64, track_label: bool) Error!u32 {
-        if (bi >= binds.len) return ac.compile(body, locals, assigned, track_label);
+    /// The guards an \E starts with (see eval.Hoist), tested as soon as the
+    /// variables they read are bound.
+    const Pre = struct {
+        hoist: ?*const E.Hoist = null,
+        /// the scope the \E is in, and how many names it binds
+        scope: []const LocalBind = &.{},
+        names: usize = 0,
+    };
+
+    /// `body`, after the guards that read bound variable `level` and no later
+    /// one. `locals` has the variables up to it.
+    fn preGuards(ac: *ActCompiler, pre: Pre, level: i32, locals: []const LocalBind, body: u32) Error!u32 {
+        const h = pre.hoist orelse return body;
+        const a = ac.cs.a;
+        const nb = pre.scope.len + pre.names;
+        const args: []*Node = if (h.call) |call| (if (call.data == .app) call.data.app.args else &.{}) else &.{};
+        const scope = try a.alloc(LocalBind, nb + args.len);
+        // a guard reads none of the variables still to be bound
+        for (scope, 0..) |*x, i| x.* = if (i < locals.len) locals[i] else .{ .reg = 0, .td = ac.cs.td_bool, .is_expr_alias = true };
+        for (args, scope[nb..]) |an, *x| {
+            if (!opaqueFree(an, scope[0..nb])) return body;
+            x.* = .{ .reg = 0, .td = ac.cs.td_bool, .arg = .{ .n = an, .env = scope[0..nb] } };
+        }
+        // the body of an operator sees its parameters alone
+        const env = if (h.call == null) scope[0..nb] else scope[nb..];
+        var children: std.ArrayList(u32) = .empty;
+        for (h.guards, h.levels) |g, l| {
+            if (!E.noActionNode(g) or (h.call == null and !opaqueFree(g, env))) break;
+            if (l != level) continue;
+            const id = compileExprToPool(ac.cs, g, ac.cs.td_bool, env, false, false, false, 0) catch |e| if (e == error.VmBailout) break else return e;
+            try children.append(a, try ac.pushNode(.{ .guard = id }));
+        }
+        if (children.items.len == 0) return body;
+        try children.append(a, body);
+        const start: u32 = @intCast(ac.cs.act_children.items.len);
+        try ac.cs.act_children.appendSlice(a, children.items);
+        return ac.pushNode(.{ .seq = .{ .start = start, .len = @intCast(children.items.len) } });
+    }
+
+    /// n is a value: no prime in it nor in the locals it reads.
+    fn opaqueFree(n: *Node, scope: []const LocalBind) bool {
+        if (!E.noActionNode(n)) return false;
+        for (scope, 0..) |lb, i| {
+            if ((lb.op_def != null or lb.arg != null) and !E.closedIn(n, @intCast(scope.len - 1 - i), 1)) return false;
+        }
+        return true;
+    }
+
+    /// Building the set cannot fail: what comes after it may come first.
+    fn surely(n: *const Node, depth: u32) bool {
+        if (n.kval != null) return true;
+        if (depth > 8) return false;
+        return switch (n.data) {
+            .num, .str, .boolean, .boolean_set => true,
+            .ident => |x| switch (x.ref) {
+                .variable => true,
+                .op => |d| d.params.len == 0 and d.fn_binds == null and surely(d.body, depth + 1),
+                else => false,
+            },
+            .set_enum => |xs| for (xs) |x| {
+                if (!surely(x, depth + 1)) break false;
+            } else true,
+            else => false,
+        };
+    }
+
+    fn compileExistsBinds(ac: *ActCompiler, binds: []const ast.Bind, bi: usize, body: *Node, pre: Pre, locals: []const LocalBind, assigned: *u64, naming: Naming) Error!u32 {
+        if (bi >= binds.len) return ac.compile(body, locals, assigned, naming);
         const bind = binds[bi];
         if (bind.pattern != null or bind.names.len != 1) return error.VmBailout;
         const saved_reg = ac.next_act_reg;
@@ -4677,8 +5521,13 @@ const ActCompiler = struct {
         const nl = try ac.cs.a.alloc(LocalBind, locals.len + 1);
         @memcpy(nl[0..locals.len], locals);
         nl[locals.len] = .{ .reg = r, .td = iter.elem_td };
-        const sub = try ac.compileExistsBinds(binds, bi + 1, body, nl, assigned, track_label);
-        return ac.pushNode(.{ .exists = .{ .reg = r, .iter = iter, .body = sub } });
+        var sub = try ac.compileExistsBinds(binds, bi + 1, body, pre, nl, assigned, naming);
+        const last = bi + 1 == binds.len;
+        if (!last) sub = try ac.preGuards(pre, @intCast(bi), nl, sub);
+        const first = bi == 0 and surely(bind.set, 0);
+        if (bi == 0 and !first and !last) sub = try ac.preGuards(pre, E.none_read, nl, sub);
+        const all = try ac.pushNode(.{ .exists = .{ .reg = r, .iter = iter, .body = sub } });
+        return if (first) ac.preGuards(pre, E.none_read, locals, all) else all;
     }
 
     fn targetVar(ac: *const ActCompiler, lhs: *Node) ?u32 {
@@ -4693,10 +5542,38 @@ const ActCompiler = struct {
     }
 };
 
+/// Does an action go through the ways n can hold, a step for each, as the
+/// interpreter does (Ctx.actWithDefer), not only test whether it does?
+fn enumerates(n: *const Node, depth: u32) bool {
+    if (depth > 16) return true;
+    return switch (n.data) {
+        .disj, .exists, .action_sq, .action_angle => true,
+        .conj => |xs| for (xs) |x| {
+            if (enumerates(x, depth + 1)) break true;
+        } else false,
+        .if_ => |x| enumerates(x.t, depth + 1) or enumerates(x.e, depth + 1),
+        .case_ => |x| (if (x.other) |o| enumerates(o, depth + 1) else false) or for (x.arms) |arm| {
+            if (enumerates(arm.val, depth + 1)) break true;
+        } else false,
+        .let => |x| enumerates(x.body, depth + 1),
+        .binop => |x| x.op == .implies and enumerates(x.r, depth + 1),
+        .ident => |x| x.ref == .op and enumerates(x.ref.op.body, depth + 1),
+        .app => |x| switch (x.ref) {
+            .op => |d| d.higherOrder() or enumerates(d.body, depth + 1),
+            .builtin => |b| b == .cdot,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 fn nodeMayAssignOrBranch(n: *Node, depth: u32) bool {
     if (depth > 16) return true;
     return switch (n.data) {
-        .prime, .disj, .exists => true,
+        .prime, .disj, .exists, .action_sq, .action_angle => true,
+        .case_ => |x| (if (x.other) |o| nodeMayAssignOrBranch(o, depth + 1) else false) or for (x.arms) |arm| {
+            if (nodeMayAssignOrBranch(arm.val, depth + 1)) break true;
+        } else false,
         .unop => |u| u.op == .unchanged or nodeMayAssignOrBranch(u.e, depth + 1),
         .conj => |xs| blk: {
             for (xs) |x| if (nodeMayAssignOrBranch(x, depth + 1)) break :blk true;
@@ -4809,10 +5686,21 @@ fn collectFastScalar(cs: *CompilerState, n: *Node, out: *std.ArrayList(FastConst
     return false;
 }
 
+/// The search this engine can do: no VIEW, and no temporal property under
+/// SYMMETRY (a cycle of orbits need not be one of states).
+pub fn eligible(p: *const E.Program, live: ?*const L.Live) bool {
+    if (p.view != null or p.dead_rules.len > 0 or p.por != null) return false;
+    return p.sym.isEmpty() or live == null or !(live.?.graph or live.?.acts.len > 0);
+}
+
 pub fn compile(backing: std.mem.Allocator, p: *const E.Program) ?*CompiledProgram {
+    return compileLive(backing, p, null);
+}
+
+pub fn compileLive(backing: std.mem.Allocator, p: *const E.Program, live: ?*const L.Live) ?*CompiledProgram {
     const nvars = p.m.variables.len;
     if (nvars == 0 or nvars > max_vars) return null;
-    if (p.view != null or !p.sym.isEmpty() or p.dead_rules.len > 0 or p.por != null) return null;
+    if (!eligible(p, live)) return null;
 
     var arena = std.heap.ArenaAllocator.init(backing);
     errdefer arena.deinit();
@@ -4832,13 +5720,14 @@ pub fn compile(backing: std.mem.Allocator, p: *const E.Program) ?*CompiledProgra
         .plan = plan,
         .td_bool = a.create(TypeDesc) catch return null,
         .td_i64 = a.create(TypeDesc) catch return null,
-        .td_str = a.create(TypeDesc) catch return null,
-        .td_model = a.create(TypeDesc) catch return null,
+        .td_atom = a.create(TypeDesc) catch return null,
+        .pool = BoxPool.create(a) catch return null,
     };
+    var done = false;
+    defer if (!done) cs.pool.deinit();
     @constCast(cs.td_bool).* = .{ .tag = .boolean, .size = 1 };
     @constCast(cs.td_i64).* = .{ .tag = .{ .int = .i64 }, .size = 8 };
-    @constCast(cs.td_str).* = .{ .tag = .{ .str_atom = false }, .size = 4 };
-    @constCast(cs.td_model).* = .{ .tag = .{ .str_atom = true }, .size = 4 };
+    @constCast(cs.td_atom).* = .{ .tag = .str_atom, .size = 4 };
 
     // Copy domains from plan.doms (deep-copy values into `prog.arena` so `layout_arena` can be freed).
     cs.doms.ensureTotalCapacity(a, plan.doms.len) catch return null;
@@ -4865,16 +5754,20 @@ pub fn compile(backing: std.mem.Allocator, p: *const E.Program) ?*CompiledProgra
     }
     cs.vars = vars;
     cs.state_bytes = off;
+    // Nothing is packed: the VM would only add a pool lookup to every read.
+    for (vars) |v| {
+        if (v.td.tag != .boxed) break;
+    } else return null;
 
     // Compile Init and Next actions
     const cov_root = E.coverageRoot(p);
     var init_ac = ActCompiler{ .cs = &cs, .init_mode = true, .cov_root = cov_root };
     var init_assigned: u64 = 0;
-    const init_root = init_ac.compile(p.init, &.{}, &init_assigned, false) catch return null;
+    const init_root = init_ac.compile(p.init, &.{}, &init_assigned, .settled) catch return null;
 
     var next_ac = ActCompiler{ .cs = &cs, .init_mode = false, .cov_root = cov_root };
     var next_assigned: u64 = 0;
-    const next_root = next_ac.compile(p.next, &.{}, &next_assigned, true) catch return null;
+    const next_root = next_ac.compile(p.next, &.{}, &next_assigned, .root) catch return null;
 
     // Compile CONSTRAINT / ACTION_CONSTRAINT
     const fast_constraints: []const FastConstraint = (compileFastConstraints(&cs, p) catch null) orelse &.{};
@@ -4883,19 +5776,32 @@ pub fn compile(backing: std.mem.Allocator, p: *const E.Program) ?*CompiledProgra
     else blk: {
         const cs_arr = a.alloc(u32, p.constraints.len) catch return null;
         for (p.constraints, cs_arr) |cn, *dst| {
-            dst.* = compileExprToPool(&cs, cn, cs.td_bool, &.{}, false, true, false, ~@as(u64, 0), 0) catch return null;
+            dst.* = compileExprToPool(&cs, cn, cs.td_bool, &.{}, false, true, false, ~@as(u64, 0)) catch return null;
         }
         break :blk cs_arr;
     };
     const action_constraints = a.alloc(u32, p.action_constraints.len) catch return null;
     for (p.action_constraints, action_constraints) |an, *dst| {
-        dst.* = compileExprToPool(&cs, an, cs.td_bool, &.{}, false, false, false, ~@as(u64, 0), 0) catch return null;
+        dst.* = compileExprToPool(&cs, an, cs.td_bool, &.{}, false, false, false, ~@as(u64, 0)) catch return null;
     }
 
-    // Compile invariants
-    const invariants = a.alloc(u32, p.invariants.len) catch return null;
-    for (p.invariants, invariants) |inv, *dst| {
-        dst.* = compileExprToPool(&cs, inv, cs.td_bool, &.{}, false, true, false, ~@as(u64, 0), 0) catch return null;
+    // Compile invariants, with the properties []P that are ones
+    const live_invs: []const u32 = if (live) |lv| lv.invs else &.{};
+    const invariants = a.alloc(u32, p.invariants.len + live_invs.len) catch return null;
+    const invariant_names = a.alloc([]const u8, invariants.len) catch return null;
+    @memcpy(invariant_names[0..p.invariants.len], p.invariant_names);
+    for (live_invs, invariants[p.invariants.len..], invariant_names[p.invariants.len..]) |pi, *dst, *name| {
+        const pr = live.?.props[pi];
+        const pd = live.?.preds[pr.p];
+        dst.* = LiveCode.predicate(&cs, pd.node, pd.env) catch return null;
+        name.* = pr.name;
+    }
+    const live_code: ?LiveCode = if (live) |lv| blk: {
+        if (!lv.graph and lv.acts.len == 0) break :blk null;
+        break :blk LiveCode.compile(&cs, lv) catch return null;
+    } else null;
+    for (p.invariants, invariants[0..p.invariants.len]) |inv, *dst| {
+        dst.* = compileExprToPool(&cs, inv, cs.td_bool, &.{}, false, true, false, ~@as(u64, 0)) catch return null;
     }
 
     const prog = backing.create(CompiledProgram) catch return null;
@@ -4912,6 +5818,9 @@ pub fn compile(backing: std.mem.Allocator, p: *const E.Program) ?*CompiledProgra
         .const_sets = cs.const_sets.toOwnedSlice(a) catch return null,
         .op_aux = cs.op_aux.toOwnedSlice(a) catch return null,
         .imm64_pool = cs.imm64_pool.toOwnedSlice(a) catch return null,
+        .pool = cs.pool,
+        .ast_evals = cs.ast_evals.toOwnedSlice(a) catch return null,
+        .serial = next_serial.fetchAdd(1, .monotonic),
         .exprs = cs.exprs.toOwnedSlice(a) catch return null,
         .act_nodes = cs.act_nodes.toOwnedSlice(a) catch return null,
         .act_children = cs.act_children.toOwnedSlice(a) catch return null,
@@ -4921,11 +5830,187 @@ pub fn compile(backing: std.mem.Allocator, p: *const E.Program) ?*CompiledProgra
         .fast_constraints = fast_constraints,
         .action_constraints = action_constraints,
         .invariants = invariants,
-        .invariant_names = p.invariant_names,
+        .invariant_names = invariant_names,
         .cov_root = cov_root,
+        .live = live_code,
     };
+    done = true;
     return prog;
 }
+
+// ============================================================ Interpreted expressions
+
+/// One thread's memory for the expressions left to the interpreter: the
+/// variables of the states it is at, unpacked once for all of them.
+const Eval = struct {
+    serial: u64,
+    base: std.heap.ArenaAllocator,
+    /// values of variables, kept from state to state
+    vals: std.heap.ArenaAllocator,
+    /// per kind of state (AstEval.where), per variable: its bytes, its value
+    seen: [3][]Seen,
+    at: [3]At,
+    /// SYMMETRY: the fingerprint of the orbit, by the state's own
+    orbits: []Orbit = &.{},
+    scratch: std.heap.ArenaAllocator,
+
+    const Orbit = struct { raw: u64, fp: u64 };
+    const n_orbits = 1 << 16;
+
+    const Seen = struct { bytes: []u8, val: Value, ok: bool };
+
+    /// The state expressions are evaluated in, with what they computed there
+    /// that the next one may use again (Ctx.memo).
+    const At = struct {
+        arena: std.heap.ArenaAllocator,
+        state: []u8,
+        ctx: E.Ctx,
+        cur: []Value,
+        have: u64 = 0,
+        ok: bool = false,
+    };
+
+    threadlocal var mine: ?*Eval = null;
+
+    fn get(prog: *const CompiledProgram) Error!*Eval {
+        if (mine) |ev| {
+            if (ev.serial == prog.serial) return ev;
+            release();
+        }
+        const pa = std.heap.page_allocator;
+        const ev = try pa.create(Eval);
+        ev.* = .{ .serial = prog.serial, .base = .init(pa), .vals = .init(pa), .scratch = .init(pa), .seen = undefined, .at = undefined };
+        errdefer {
+            ev.base.deinit();
+            pa.destroy(ev);
+        }
+        const a = ev.base.allocator();
+        const vars = prog.layout.vars;
+        for (&ev.seen, &ev.at) |*seen, *at| {
+            seen.* = try a.alloc(Seen, vars.len);
+            for (seen.*, vars) |*x, vi| x.* = .{ .bytes = try a.alloc(u8, vi.size), .val = undefined, .ok = false };
+            at.* = .{
+                .arena = .init(pa),
+                .state = try a.alloc(u8, prog.layout.state_bytes),
+                .cur = try a.alloc(Value, vars.len),
+                .ctx = undefined,
+            };
+        }
+        if (!prog.p.sym.isEmpty()) {
+            ev.orbits = try a.alloc(Orbit, n_orbits);
+            @memset(ev.orbits, .{ .raw = 0, .fp = 0 });
+        }
+        mine = ev;
+        return ev;
+    }
+
+    /// Frees this thread's Eval.
+    fn release() void {
+        const ev = mine orelse return;
+        mine = null;
+        for (&ev.at) |*at| at.arena.deinit();
+        ev.vals.deinit();
+        ev.scratch.deinit();
+        ev.base.deinit();
+        std.heap.page_allocator.destroy(ev);
+    }
+
+    /// The value of variable vi, `bytes` in state kind k.
+    fn value(ev: *Eval, prog: *const CompiledProgram, k: usize, vi: usize, bytes: []const u8) Error!Value {
+        const td = prog.layout.vars[vi].td;
+        switch (td.tag) {
+            .boolean, .int, .str_atom, .enum_str, .boxed => return unpackAs(true, undefined, td, prog.layout.doms, bytes),
+            else => {},
+        }
+        const s = &ev.seen[k][vi];
+        if (s.ok and std.mem.eql(u8, s.bytes, bytes)) return s.val;
+        s.ok = false;
+        s.val = try unpackAs(true, ev.vals.allocator(), td, prog.layout.doms, bytes);
+        @memcpy(s.bytes, bytes);
+        s.ok = true;
+        return s.val;
+    }
+
+    /// Drops the values kept once they take too much memory.
+    fn trim(ev: *Eval) void {
+        if (ev.vals.queryCapacity() <= 8 << 20) return;
+        for (&ev.seen) |xs| for (xs) |*x| {
+            x.ok = false;
+        };
+        for (&ev.at) |*x| x.ok = false;
+        _ = ev.vals.reset(.{ .retain_with_limit = 1 << 20 });
+    }
+
+    /// The fingerprint every state of the orbit of `bytes` has.
+    fn orbitFp(ev: *Eval, prog: *const CompiledProgram, bytes: []const u8) Error!u64 {
+        const raw = hashState(bytes);
+        const slot = &ev.orbits[raw & (n_orbits - 1)];
+        if (slot.raw == raw and raw != 0) return slot.fp;
+        ev.trim();
+        _ = ev.scratch.reset(.retain_capacity);
+        const a = ev.scratch.allocator();
+        const vars = prog.layout.vars;
+        const vals = try a.alloc(Value, vars.len);
+        // successors differ in few variables: the others are unpacked already
+        for (vals, vars, 0..) |*v, vi, i| v.* = try ev.value(prog, @backingInt(@as(@FieldType(AstEval, "where"), .init)), i, bytes[vi.offset..][0..vi.size]);
+        const fp = try Sym.canonicalGroupFp(a, vals, prog.p.sym);
+        slot.* = .{ .raw = raw, .fp = fp };
+        return fp;
+    }
+
+    /// The Ctx to evaluate d in the state f is at.
+    fn ctx(ev: *Eval, f: *Frame, d: *const AstEval) Error!*E.Ctx {
+        const prog = f.prog;
+        const vars = prog.layout.vars;
+        const k: usize = @backingInt(d.where);
+        const at = &ev.at[k];
+        ev.trim();
+        const init = d.where == .init;
+        if (init or !at.ok or at.arena.queryCapacity() > 8 << 20 or !std.mem.eql(u8, at.state, f.cur)) {
+            _ = at.arena.reset(.{ .retain_with_limit = 1 << 20 });
+            at.ctx = .{ .p = prog.p, .a = at.arena.allocator(), .cur = if (init) &.{} else at.cur, .next = &.{}, .init_mode = init };
+            at.have = 0;
+            at.ok = true;
+            if (!init) @memcpy(at.state, f.cur);
+        }
+        const c = &at.ctx;
+        var rem = d.reads & prog.layout.all_vars_mask;
+        if (!init) {
+            var new = rem & ~at.have;
+            at.have |= new;
+            while (new != 0) : (new &= new - 1) {
+                const vi: usize = @ctz(new);
+                at.cur[vi] = try ev.value(prog, k, vi, f.cur[vars[vi].offset..][0..vars[vi].size]);
+            }
+        }
+        if (d.next) {
+            const next = try c.a.alloc(?Value, vars.len);
+            @memset(next, null);
+            rem &= f.assigned;
+            while (rem != 0) : (rem &= rem - 1) {
+                const vi: usize = @ctz(rem);
+                next[vi] = try ev.value(prog, @backingInt(@as(@TypeOf(d.where), .init)), vi, f.next[vars[vi].offset..][0..vars[vi].size]);
+            }
+            c.next = next;
+        } else c.next = &.{};
+        return c;
+    }
+
+    fn scope(ev: *Eval, f: *Frame, a: std.mem.Allocator, env: []const EnvDesc) Error!E.Env {
+        if (env.len == 0) return null;
+        const frames = try a.alloc(E.Frame, env.len);
+        for (env, frames, 0..) |d, *fr, i| fr.* = .{
+            .next = if (i == 0) null else &frames[i - 1],
+            .b = switch (d) {
+                .unused => .{ .val = .{ .boolean = false } },
+                .reg => |x| .{ .val = try Frame.regValue(a, f.prog, x.td, f.regs[x.reg]) },
+                .def => |x| .{ .op = .{ .def = x.d, .env = if (x.env_len == 0) null else &frames[x.env_len - 1] } },
+                .arg => |x| .{ .expr = .{ .n = x.n, .env = try ev.scope(f, a, x.env) } },
+            },
+        };
+        return &frames[env.len - 1];
+    }
+};
 
 // ============================================================ Bytecode VM Exec
 
@@ -4945,6 +6030,50 @@ const Frame = struct {
         const out = f.scratch[f.sp..][0..size];
         f.sp += size;
         return out;
+    }
+
+    /// The set to go through, which the pool keeps.
+    fn boxedSet(f: *Frame, iter: IterDesc) Error![]const Value {
+        const id = try f.execExpr(iter.expr);
+        const v = f.prog.pool.get(@truncate(id));
+        return if (v == .set) v.set else error.VmBailout;
+    }
+
+    noinline fn interpret(f: *Frame, id: u32) Error!u64 {
+        const d = &f.prog.ast_evals[id];
+        const ev = try Eval.get(f.prog);
+        const c = try ev.ctx(f, d);
+        const env = try ev.scope(f, c.a, d.env);
+        c.at = if (d.at) |x| try regValue(c.a, f.prog, x.td, f.regs[x.reg]) else null;
+        c.primed = d.primed;
+        const v = c.eval(d.n, env) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // the interpreter, searching from the start, reports the error
+            else => return error.VmBailout,
+        };
+        switch (d.td.tag) {
+            .boolean => return if (v == .boolean) @intFromBool(v.boolean) else error.VmBailout,
+            .int => return if (v == .int) @bitCast(v.int) else error.VmBailout,
+            else => {},
+        }
+        const doms = f.prog.layout.doms;
+        if (d.td.isScalar()) {
+            var buf: [8]u8 = undefined;
+            if (!encodeValue(d.td, doms, v, buf[0..d.td.size])) return error.VmBailout;
+            return d.td.readScalar(&buf);
+        }
+        const out = try f.allocScratch(d.td.size);
+        if (!encodeValue(d.td, doms, v, out)) return error.VmBailout;
+        return regFromPtr(out.ptr);
+    }
+
+    fn regValue(a: std.mem.Allocator, prog: *const CompiledProgram, td: *const TypeDesc, raw: u64) Error!Value {
+        const doms = prog.layout.doms;
+        if (!td.isScalar()) return unpackAs(true, a, td, doms, ptrFromReg(raw)[0..td.size]);
+        if (td.tag == .int) return .{ .int = @bitCast(raw) };
+        var buf: [8]u8 = undefined;
+        if (!td.writeScalar(&buf, raw)) return error.VmBailout;
+        return unpackAs(true, a, td, doms, buf[0..td.size]);
     }
 
     inline fn ptrFromReg(r: u64) [*]const u8 {
@@ -4993,6 +6122,7 @@ const Frame = struct {
                 if (v == std.math.minInt(i64)) return error.VmBailout;
                 regs[ins.dst] = @bitCast(-v);
             },
+            .interp => regs[ins.dst] = try f.interpret(ins.imm),
             .bail => return error.VmBailout,
             .mem_eq => regs[ins.dst] = @intFromBool(std.mem.eql(u8, ptrFromReg(regs[ins.a])[0..ins.imm], ptrFromReg(regs[ins.b])[0..ins.imm])),
             .mem_neq => regs[ins.dst] = @intFromBool(!std.mem.eql(u8, ptrFromReg(regs[ins.a])[0..ins.imm], ptrFromReg(regs[ins.b])[0..ins.imm])),
@@ -5979,7 +7109,11 @@ fn execAction(
     ctx: anytype,
 ) Error!void {
     const entry_as = f.assigned;
-    defer f.assigned = entry_as;
+    const entry_label = f.cur_label;
+    defer {
+        f.assigned = entry_as;
+        f.cur_label = entry_label;
+    }
     const nodes = f.prog.act_nodes;
     const children = f.prog.act_children;
     const doms = f.prog.layout.doms;
@@ -6313,6 +7447,17 @@ fn execAction(
                             }
                         }
                     },
+                    .boxed_set => {
+                        const set = try f.boxedSet(iter);
+                        f.sp = saved_sp;
+                        for (set) |v| {
+                            if (!encodeValue(vinfo.td, doms, v, f.next[vinfo.offset..][0..vinfo.size])) return error.VmBailout;
+                            f.assigned = saved_as | bit;
+                            try execRest(f, cur_rest, ctx);
+                            f.assigned = saved_as;
+                            if (ctx.stopped()) return;
+                        }
+                    },
                     .dom_all => return error.VmBailout,
                 }
                 return;
@@ -6433,6 +7578,21 @@ fn execAction(
                             }
                         }
                     },
+                    .boxed_set => {
+                        const set = try f.boxedSet(iter);
+                        f.sp = saved_sp;
+                        const etd = iter.elem_td;
+                        const buf = try f.allocScratch(etd.size);
+                        const set_sp = f.sp;
+                        for (set) |v| {
+                            if (!encodeValue(etd, doms, v, buf)) return error.VmBailout;
+                            f.regs[ex.reg] = if (etd.isScalar()) etd.readScalar(buf.ptr) else Frame.regFromPtr(buf.ptr);
+                            try execAction(f, ex.body, cur_rest, ctx);
+                            f.sp = set_sp;
+                            if (ctx.stopped()) return;
+                        }
+                        f.sp = saved_sp;
+                    },
                     .dom_all => return error.VmBailout,
                 }
                 return;
@@ -6454,11 +7614,9 @@ fn execAction(
                 return;
             },
             .label => |lbl| {
-                const saved_lbl = f.cur_label;
                 f.cur_label = lbl.cov_id;
-                try execAction(f, lbl.body, cur_rest, ctx);
-                f.cur_label = saved_lbl;
-                return;
+                cur_id = lbl.body;
+                continue;
             },
         }
         if (advance) {
@@ -6569,13 +7727,366 @@ fn nowNs(io: std.Io) i96 {
     return std.Io.Timestamp.now(io, .awake).nanoseconds;
 }
 
+/// When a search looks at its limits next: every few ms, however long it is
+/// at a state (one the interpreter evaluates a large set in can take a second).
+const Pace = struct {
+    every: u32 = 1,
+    left: u32 = 1,
+    last: i96 = 0,
+
+    inline fn due(p: *Pace, io: std.Io) bool {
+        p.left -= 1;
+        if (p.left > 0) return false;
+        p.set(nowNs(io));
+        return true;
+    }
+
+    fn set(p: *Pace, now: i96) void {
+        const took = now - p.last;
+        p.last = now;
+        p.every = if (took < std.time.ns_per_ms) @min(p.every * 2, 4096) else if (took > 8 * std.time.ns_per_ms) @max(p.every / 8, 1) else p.every;
+        p.left = p.every;
+    }
+};
+
+/// A limit that stops the search now, in res.
+fn limitHit(opts: check.Options, t_start: i96, res: *check.Result) bool {
+    if (check.overBudget(opts, t_start)) {
+        res.outcome = .budget;
+        return true;
+    }
+    if (opts.deadline_ns) |d| if (nowNs(opts.io) >= d) {
+        res.outcome = .bound;
+        res.bound = .timeout;
+        return true;
+    };
+    if (rt.overMaxMem(opts.max_mem_bytes, 0)) {
+        res.outcome = .bound;
+        res.bound = .maxmem;
+        res.peak_rss_bytes = rt.currentRssBytes();
+        res.max_mem_bytes = opts.max_mem_bytes orelse 0;
+        return true;
+    }
+    return false;
+}
+
+/// The fingerprint a state is stored by.
+inline fn stateFp(prog: *const CompiledProgram, bytes: []const u8) Error!u64 {
+    if (prog.p.sym.isEmpty()) return hashState(bytes);
+    return (try Eval.get(prog)).orbitFp(prog, bytes);
+}
+
+/// Adds a state found from `parent` (0: an initial state).
+inline fn insertState(visited: *rt.Visited, fp: u64, parent: u64) !bool {
+    if (visited.keep_parents) return visited.insertOwnedFrom(fp, parent);
+    return visited.insertOwned(fp);
+}
+
+/// What one worker records of the states it expands for the temporal
+/// properties: the counterpart of check.Worker.record.
+const LiveRec = struct {
+    prog: *const CompiledProgram,
+    code: *const LiveCode,
+    rec: G.Records = .{},
+    cur_fp: u64 = 0,
+    /// the successors of the state being expanded, in the model, as found
+    succ: std.ArrayList(Succ) = .empty,
+    states: std.ArrayList(u8) = .empty,
+    /// the atoms true on some step that leaves the model
+    out_bits: u64 = 0,
+    fps: std.ArrayList(u64) = .empty,
+    masks: std.ArrayList(u64) = .empty,
+    preds: []u64,
+    next: []u8,
+    aux: Frame = undefined,
+    fair: Frame = undefined,
+    /// the first step found that breaks a [][A]_v
+    act_viol: ?ActViol = null,
+
+    const Succ = struct { fp: u64, bits: u64, at: u32 };
+    const ActViol = struct { from: u64, to: u64, act: u32 };
+    const gpa = std.heap.smp_allocator;
+
+    fn init(prog: *const CompiledProgram) Error!?LiveRec {
+        const code = if (prog.live) |*c| c else return null;
+        const next = try gpa.alloc(u8, prog.layout.state_bytes);
+        errdefer gpa.free(next);
+        return .{ .prog = prog, .code = code, .next = next, .preds = try gpa.alloc(u64, npw(code.lv)) };
+    }
+
+    fn deinit(l: *LiveRec) void {
+        l.rec.deinit();
+        l.succ.deinit(gpa);
+        l.states.deinit(gpa);
+        l.fps.deinit(gpa);
+        l.masks.deinit(gpa);
+        gpa.free(l.preds);
+        gpa.free(l.next);
+    }
+
+    fn npw(lv: *const L.Live) usize {
+        return (lv.preds.len + 63) / 64;
+    }
+
+    fn begin(l: *LiveRec, cur: []const u8) void {
+        l.cur_fp = rt.normFp(hashState(cur));
+        l.succ.clearRetainingCapacity();
+        l.states.clearRetainingCapacity();
+        l.out_bits = 0;
+    }
+
+    /// A Boolean expression on a step.
+    fn holds(l: *LiveRec, id: u32, cur: []const u8, next: []u8, assigned: u64) Error!bool {
+        const f = &l.aux;
+        f.prog = l.prog;
+        f.cur = cur;
+        f.next = next;
+        f.init_mode = false;
+        f.assigned = assigned;
+        f.sp = 0;
+        return (try f.execExpr(id)) & 1 != 0;
+    }
+
+    /// The atoms that hold on a step (see check.atomBits).
+    fn atomBits(l: *LiveRec, cur: []const u8, next: []u8) Error!u64 {
+        const lv = l.code.lv;
+        const all = l.prog.layout.all_vars_mask;
+        var bits: u64 = 0;
+        for (lv.atoms, l.code.atoms, 0..) |at, x, j| {
+            const ok = switch (at.kind) {
+                .plain => try l.holds(x.a, cur, next, all),
+                .angle => try l.holds(x.a, cur, next, all) and !try l.holds(x.same.?, cur, next, all),
+                .square => try l.holds(x.same.?, cur, next, all) or try l.holds(x.a, cur, next, all),
+            };
+            if (ok) bits |= @as(u64, 1) << @intCast(lv.fair.len + j);
+        }
+        return bits;
+    }
+
+    /// A step, in the model or not: checks the [][A]_v, returns its atoms.
+    fn step(l: *LiveRec, f: *Frame) Error!u64 {
+        if (l.act_viol == null) for (l.code.acts, 0..) |x, k| {
+            const all = l.prog.layout.all_vars_mask;
+            if (x.same) |same| {
+                if (try l.holds(same, f.cur, f.next, all)) continue;
+            } else if (std.mem.eql(u8, f.cur, f.next)) continue;
+            if (try l.holds(x.a, f.cur, f.next, all)) continue;
+            l.act_viol = .{ .from = l.cur_fp, .to = rt.normFp(hashState(f.next)), .act = @intCast(k) };
+            break;
+        };
+        if (l.code.atoms.len == 0) return 0;
+        return l.atomBits(f.cur, f.next);
+    }
+
+    fn found(l: *LiveRec, next: []const u8, fp: u64, bits: u64) Error!void {
+        if (!l.code.lv.graph) return;
+        try l.succ.append(gpa, .{ .fp = rt.normFp(fp), .bits = bits, .at = @intCast(l.succ.items.len) });
+        try l.states.appendSlice(gpa, next);
+    }
+
+    /// Steps of one fairness action: they mark their edge and enable it.
+    const FairSink = struct {
+        l: *LiveRec,
+        x: LiveCode.Fair,
+        bit: u64,
+        enabled: u64 = 0,
+
+        inline fn stopped(_: *const FairSink) bool {
+            return false;
+        }
+
+        fn emit(s: *FairSink, f: *Frame) Error!void {
+            const l = s.l;
+            const layout = &l.prog.layout;
+            const all = f.assigned == layout.all_vars_mask;
+            // <<A>>_v with an A that leaves variables of v open is an error,
+            // which the interpreter words
+            if (!all and (s.x.same == null or s.x.sub_reads & layout.all_vars_mask & ~f.assigned != 0)) return error.VmBailout;
+            if (s.x.same) |same| {
+                if (try l.holds(same, f.cur, f.next, f.assigned)) return;
+            } else if (std.mem.eql(u8, f.cur, f.next)) return;
+            s.enabled |= s.bit;
+            const succ = l.succ.items;
+            if (all) {
+                const fp = rt.normFp(hashState(f.next));
+                var lo: usize = 0;
+                var hi: usize = succ.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    if (succ[mid].fp < fp) lo = mid + 1 else hi = mid;
+                }
+                if (lo < succ.len and succ[lo].fp == fp) succ[lo].bits |= s.bit;
+                return;
+            }
+            // the variables A leaves open take any value: its steps are the
+            // ones of Next that agree on the others
+            const sb = layout.state_bytes;
+            for (succ) |*x| {
+                const st = l.states.items[x.at * @as(usize, sb) ..][0..sb];
+                var rem = f.assigned;
+                const agrees = while (rem != 0) : (rem &= rem - 1) {
+                    const vi = layout.vars[@ctz(rem)];
+                    if (!std.mem.eql(u8, st[vi.offset..][0..vi.size], f.next[vi.offset..][0..vi.size])) break false;
+                } else true;
+                if (agrees) x.bits |= s.bit;
+            }
+        }
+    };
+
+    /// The state is expanded: records it with its edges.
+    fn end(l: *LiveRec, cur: []const u8) Error!void {
+        const lv = l.code.lv;
+        if (!lv.graph) return;
+        const all = l.succ.items;
+        std.mem.sort(Succ, all, {}, struct {
+            fn lt(_: void, x: Succ, y: Succ) bool {
+                return x.fp < y.fp;
+            }
+        }.lt);
+        var n: usize = 0;
+        for (all) |x| {
+            if (x.fp == l.cur_fp) continue;
+            if (n > 0 and all[n - 1].fp == x.fp) {
+                all[n - 1].bits |= x.bits;
+                continue;
+            }
+            all[n] = x;
+            n += 1;
+        }
+        l.succ.items.len = n;
+        var enabled: u64 = 0;
+        for (l.code.fair, 0..) |x, k| {
+            var fs = FairSink{ .l = l, .x = x, .bit = @as(u64, 1) << @intCast(k) };
+            const f = &l.fair;
+            f.prog = l.prog;
+            f.cur = cur;
+            f.next = l.next;
+            f.init_mode = false;
+            f.assigned = 0;
+            f.sp = 0;
+            try execAction(f, x.root, null, &fs);
+            enabled |= fs.enabled;
+        }
+        l.fps.clearRetainingCapacity();
+        l.masks.clearRetainingCapacity();
+        for (l.succ.items) |x| {
+            try l.fps.append(gpa, x.fp);
+            try l.masks.append(gpa, x.bits);
+        }
+        if (lv.stutter) {
+            @memcpy(l.next, cur);
+            try l.fps.append(gpa, l.cur_fp);
+            try l.masks.append(gpa, if (lv.atoms.len > 0) try l.atomBits(cur, l.next) else 0);
+        }
+        @memset(l.preds, 0);
+        for (l.code.preds, 0..) |id, i| {
+            const f = &l.aux;
+            f.prog = l.prog;
+            f.cur = cur;
+            f.next = &.{};
+            f.init_mode = true;
+            f.sp = 0;
+            if ((try f.execExpr(id)) & 1 != 0) l.preds[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+        }
+        l.rec.add(l.cur_fp, enabled, l.preds, l.fps.items, l.masks.items) catch return error.OutOfMemory;
+    }
+};
+
+/// The temporal properties on the states expanded so far (`partial`) or on all
+/// of them: TRUE if one is violated, which is then in `res` (see check.liveCheck).
+fn liveCheck(prog: *const CompiledProgram, visited: *rt.Visited, recs: []const *LiveRec, order: ?[]const u64, res: *check.Result, partial: bool) Error!bool {
+    const pa = std.heap.page_allocator;
+    const lv = prog.live.?.lv;
+    var n: usize = 0;
+    for (&visited.shards) |*sd| n += sd.rw.count.raw;
+    visited.count.store(n, .monotonic);
+    for (recs) |r| if (r.act_viol) |av| {
+        const fps = visited.path(pa, av.from) catch return error.VmBailout;
+        defer pa.free(fps);
+        const all = try std.mem.concat(pa, u64, &.{ fps, &.{av.to} });
+        defer pa.free(all);
+        var labs: []u32 = &.{};
+        res.trace = try replayTrace(prog, all, true, pa, &labs);
+        res.trace_labels = labs;
+        res.outcome = .property;
+        res.prop_kind = .action_box;
+        res.bad_invariant = for (lv.props) |pr| {
+            if (pr.kind == .action_box and pr.act == av.act) break pr.name;
+        } else "";
+        return true;
+    };
+    if (!lv.graph) return false;
+    const grecs = try pa.alloc(*G.Records, recs.len);
+    defer pa.free(grecs);
+    for (recs, grecs) |r, *x| x.* = &r.rec;
+    var shard_views: [rt.Visited.num_shards]G.ShardSlice = undefined;
+    const ord = if (order) |o| (if (o.len == n) o else null) else null;
+    var built = G.buildSharded(visited.shardViews(&shard_views), n, grecs, LiveRec.npw(lv), false, ord, !partial) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return if (partial) false else error.VmBailout,
+    };
+    defer built.free();
+    const g = &built.g;
+    const strong = try pa.alloc(bool, lv.fair.len);
+    defer pa.free(strong);
+    for (lv.fair, strong) |f, *x| x.* = f.strong;
+    const verdict = G.analyzeAll(g, strong, lv.cond_mask, lv.props, lv.auts, if (partial) built.expanded else null) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return if (partial) false else error.VmBailout,
+    };
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(pa);
+    const prop = switch (verdict) {
+        .ok => return false,
+        .bad => |b| blk: {
+            try all.appendSlice(pa, visited.path(pa, g.fps[b.node]) catch return error.VmBailout);
+            break :blk b.prop;
+        },
+        .lasso => |x| blk: {
+            const base = visited.path(pa, g.fps[x.l.via[0]]) catch return error.VmBailout;
+            try all.appendSlice(pa, base);
+            for (x.l.via[1..]) |u| try all.append(pa, g.fps[u]);
+            for (x.l.cycle[1..]) |u| try all.append(pa, g.fps[u]);
+            if (!x.l.stutter and !x.l.finite) res.back_to = base.len - 1 + x.l.via.len - 1;
+            res.stutter = x.l.stutter;
+            break :blk x.prop;
+        },
+    };
+    var labs: []u32 = &.{};
+    res.trace = try replayTrace(prog, all.items, false, pa, &labs);
+    res.trace_labels = labs;
+    res.outcome = .property;
+    res.prop_kind = lv.props[prop].kind;
+    res.bad_invariant = lv.props[prop].name;
+    return true;
+}
+
+/// How many stored states the temporal properties are first checked at, before
+/// the search is over; then each time there are twice as many.
+const first_live_check = 20000;
+
 fn runProgram(prog: *const CompiledProgram, opts: check.Options) Error!check.Result {
+    if (opts.max_mem_bytes) |m| prog.pool.limit_bytes = @min(prog.pool.limit_bytes, m / 4);
+    defer {
+        Eval.release();
+        E.deinitThreadScratch();
+    }
     var res = try runFast(prog, opts);
+    // Several workers find any violation of a temporal property: one finds the
+    // same one every time.
+    if (res.outcome == .property and opts.threads > 1) {
+        var one = opts;
+        one.threads = 1;
+        const again = try runFast(prog, one);
+        if (again.outcome == .property) res = again;
+    }
     // On invariant or deadlock violation, re-run with keep_parents = true to
     // reconstruct exact counterexample trace & action labels.
     if (res.outcome == .invariant or res.outcome == .deadlock) {
+        // Cut short (deadline, -maxmem), the violation found still stands: it is
+        // reported with the bad state alone.
         if (runWithParents(prog, opts)) |pres| {
-            res = pres;
+            if (pres) |r| res = r else res.no_path = true;
         } else |e| switch (e) {
             error.VmBailout => return error.VmBailout,
             error.OutOfMemory => return error.OutOfMemory,
@@ -6604,13 +8115,18 @@ fn runProgram(prog: *const CompiledProgram, opts: check.Options) Error!check.Res
     return res;
 }
 
+/// The violating state itself, for when its trace cannot be rebuilt.
+fn keepBad(prog: *const CompiledProgram, res: *check.Result, bytes: []const u8) void {
+    res.bad_state = unpackState(std.heap.page_allocator, &prog.layout, bytes) catch null;
+}
+
 fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result {
     const sb = prog.layout.state_bytes;
     const pa = std.heap.page_allocator;
     const t_start = nowNs(opts.io);
     const nthreads = @max(@as(usize, 1), opts.threads);
 
-    var visited = rt.Visited.initMode(1 << 16, false, true) catch return error.OutOfMemory;
+    var visited = rt.Visited.initMode(1 << 16, prog.live != null, true) catch return error.OutOfMemory;
     visited.max_mem_bytes = opts.max_mem_bytes orelse 0;
     defer visited.deinit();
 
@@ -6630,6 +8146,8 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
         frontier: *std.ArrayList(u8),
         res: *check.Result,
         opts: check.Options,
+        t_start: i96,
+        pace: Pace = .{},
         generated: u64 = 0,
         distinct: u64 = 0,
         stop: bool = false,
@@ -6640,6 +8158,10 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
 
         fn emit(s: *@This(), f: *Frame) Error!void {
             if (s.stop) return;
+            if (s.pace.due(s.opts.io) and limitHit(s.opts, s.t_start, s.res)) {
+                s.stop = true;
+                return;
+            }
             if (f.assigned != s.prog.layout.all_vars_mask) return error.VmBailout;
             s.generated += 1;
             const in_model = try checkConstraints(s.prog, f.cur, f.next, true);
@@ -6648,12 +8170,13 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
                     s.res.outcome = .invariant;
                     s.res.bad_invariant = name;
                     s.res.bad_out = true;
+                    keepBad(s.prog, s.res, f.next);
                     s.stop = true;
                 }
                 return;
             }
-            const fp = hashState(f.next);
-            const is_new = s.visited.insertOwned(fp) catch |e| switch (e) {
+            const fp = try stateFp(s.prog, f.next);
+            const is_new = insertState(s.visited, fp, 0) catch |e| switch (e) {
                 error.MaxMemExceeded => {
                     s.res.outcome = .bound;
                     s.res.bound = .maxmem;
@@ -6669,6 +8192,7 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
                 s.res.outcome = .invariant;
                 s.res.bad_invariant = name;
                 s.res.bad_fp = fp;
+                keepBad(s.prog, s.res, f.next);
                 s.stop = true;
                 return;
             }
@@ -6683,6 +8207,7 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
         .frontier = &cur_frontier,
         .res = &res,
         .opts = opts,
+        .t_start = t_start,
     };
     var init_frame = Frame{
         .prog = prog,
@@ -6701,7 +8226,9 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
 
     // 2. Single-threaded or Multi-threaded Partitioned-Owner BFS
     if (nthreads == 1) {
-        try bfsSingle(prog, opts, &visited, &cur_frontier, &next_frontier, next_buf, t_start, &res);
+        var live = try LiveRec.init(prog);
+        defer if (live) |*l| l.deinit();
+        try bfsSingle(prog, opts, &visited, &cur_frontier, &next_frontier, next_buf, t_start, if (live) |*l| l else null, &res);
     } else {
         try bfsParallel(prog, opts, nthreads, &visited, &cur_frontier, &next_frontier, t_start, &res);
     }
@@ -6709,11 +8236,11 @@ fn runFast(prog: *const CompiledProgram, opts: check.Options) Error!check.Result
 }
 
 fn checkLevelBounds(opts: check.Options, t_start: i96, res: *check.Result, queue_len: usize) bool {
-    if (opts.budget_s) |b| if (@as(f64, @floatFromInt(nowNs(opts.io) - t_start)) / 1e9 > b) {
+    if (check.overBudget(opts, t_start)) {
         res.outcome = .budget;
         res.queue_left = queue_len;
         return true;
-    };
+    }
     if (opts.progress) |pg| pg.f(pg.ctx, .{
         .depth = res.depth,
         .generated = res.generated,
@@ -6751,10 +8278,18 @@ fn bfsSingle(
     next_frontier: *std.ArrayList(u8),
     next_buf: []u8,
     t_start: i96,
+    live: ?*LiveRec,
     res: *check.Result,
 ) Error!void {
     const pa = std.heap.page_allocator;
     const sb = prog.layout.state_bytes;
+    // liveness: the states in the order found
+    var order: std.ArrayList(u64) = .empty;
+    defer order.deinit(pa);
+    if (live != null) for (0..cur_frontier.items.len / sb) |i| {
+        try order.append(pa, hashState(cur_frontier.items[i * sb ..][0..sb]));
+    };
+    var next_live_check: usize = first_live_check;
 
     const Sink = struct {
         prog: *const CompiledProgram,
@@ -6763,6 +8298,8 @@ fn bfsSingle(
         res: *check.Result,
         opts: check.Options,
         aux: *Frame,
+        live: ?*LiveRec,
+        order: *std.ArrayList(u64),
         out_ptr: [*]u8 = undefined,
         out_len: usize = 0,
         out_cap: usize = 0,
@@ -6781,6 +8318,7 @@ fn bfsSingle(
             if (f.assigned != pr.layout.all_vars_mask) return error.VmBailout;
             s.generated += 1;
             s.has_succ = true;
+            const bits = if (s.live) |l| try l.step(f) else 0;
             if (pr.fast_constraints.len > 0 or pr.constraints.len > 0 or pr.action_constraints.len > 0) {
                 const in_model = try checkConstraintsF(pr, f.cur, f.next, false, s.aux);
                 if (!in_model) {
@@ -6788,13 +8326,20 @@ fn bfsSingle(
                         s.res.outcome = .invariant;
                         s.res.bad_invariant = name;
                         s.res.bad_out = true;
+                        keepBad(s.prog, s.res, f.next);
                         s.stop = true;
                     }
+                    if (s.live) |l| l.out_bits |= bits;
                     return;
                 }
             }
-            const fp = hashState(f.next);
-            const is_new = s.visited.insertOwned(fp) catch |e| switch (e) {
+            const fp = try stateFp(pr, f.next);
+            var parent: u64 = 0;
+            if (s.live) |l| {
+                try l.found(f.next, fp, bits);
+                parent = l.cur_fp;
+            }
+            const is_new = insertState(s.visited, fp, parent) catch |e| switch (e) {
                 error.MaxMemExceeded => {
                     s.res.outcome = .bound;
                     s.res.bound = .maxmem;
@@ -6811,11 +8356,13 @@ fn bfsSingle(
                     s.res.outcome = .invariant;
                     s.res.bad_invariant = name;
                     s.res.bad_fp = fp;
+                    keepBad(s.prog, s.res, f.next);
                     s.stop = true;
                     return;
                 }
             }
             s.distinct += 1;
+            if (s.live != null) try s.order.append(std.heap.page_allocator, fp);
             if (s.opts.max_states != null and s.distinct >= s.opts.max_states.?) {
                 s.res.outcome = .bound;
                 s.res.bound = .maxstates;
@@ -6842,8 +8389,11 @@ fn bfsSingle(
         .res = res,
         .opts = opts,
         .aux = &aux_frame,
+        .live = live,
+        .order = &order,
     };
     sink.distinct = res.distinct;
+    var pace = Pace{};
 
     while (cur_frontier.items.len > 0) {
         const count = cur_frontier.items.len / sb;
@@ -6861,39 +8411,26 @@ fn bfsSingle(
         };
         var i: usize = 0;
         while (i < count) : (i += 1) {
-            if ((i & 4095) == 0 and i > 0) {
-                if (opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?) {
-                    next_frontier.items.len = sink.out_len;
-                    res.outcome = .bound;
-                    res.bound = .timeout;
-                    res.generated += sink.generated;
-                    res.distinct = sink.distinct;
-                    res.queue_left = (count - i) + (next_frontier.items.len / sb);
-                    return;
-                }
-                if (rt.overMaxMem(opts.max_mem_bytes, 0)) {
-                    next_frontier.items.len = sink.out_len;
-                    res.outcome = .bound;
-                    res.bound = .maxmem;
-                    res.peak_rss_bytes = rt.currentRssBytes();
-                    res.max_mem_bytes = opts.max_mem_bytes orelse 0;
-                    res.generated += sink.generated;
-                    res.distinct = sink.distinct;
-                    res.queue_left = (count - i) + (next_frontier.items.len / sb);
-                    return;
-                }
+            if (pace.due(opts.io) and limitHit(opts, t_start, res)) {
+                next_frontier.items.len = sink.out_len;
+                res.generated += sink.generated;
+                res.distinct = sink.distinct;
+                res.queue_left = (count - i) + (next_frontier.items.len / sb);
+                return;
             }
             frame.cur = cur_frontier.items[i * sb ..][0..sb];
             frame.assigned = 0;
             frame.sp = 0;
             sink.has_succ = false;
+            if (live) |l| l.begin(frame.cur);
             execAction(&frame, prog.next_root, null, &sink) catch |e| {
                 next_frontier.items.len = sink.out_len;
                 return e;
             };
             if (!sink.stop and opts.check_deadlock and !sink.has_succ) {
                 res.outcome = .deadlock;
-                res.bad_fp = hashState(frame.cur);
+                res.bad_fp = try stateFp(prog, frame.cur);
+                keepBad(prog, res, frame.cur);
                 sink.stop = true;
             }
             if (sink.stop) {
@@ -6903,16 +8440,21 @@ fn bfsSingle(
                 res.queue_left = (count - i - 1) + (next_frontier.items.len / sb);
                 return;
             }
+            if (live) |l| try l.end(frame.cur);
         }
         next_frontier.items.len = sink.out_len;
         res.generated += sink.generated;
         sink.generated = 0;
         res.distinct = sink.distinct;
         std.mem.swap(std.ArrayList(u8), cur_frontier, next_frontier);
+        if (live) |l| if (l.act_viol != null or res.distinct >= next_live_check) {
+            next_live_check = @intCast(res.distinct * 2);
+            if (try liveCheck(prog, visited, &.{l}, order.items, res, true)) return;
+        };
         if (cur_frontier.items.len > 0) res.depth += 1;
     }
-    _ = pa;
     res.queue_left = 0;
+    if (live) |l| _ = try liveCheck(prog, visited, &.{l}, order.items, res, false);
 }
 
 const outbox_chunk_bytes: usize = 16 * 1024;
@@ -6933,9 +8475,19 @@ const ParShared = struct {
     bad_inv: []const u8 = "",
     bad_fp: u64 = 0,
     bad_out: bool = false,
+    bad_bytes: ?[]u8 = null,
+    /// the interpreter's budget ran out mid-level
+    budget_hit: std.atomic.Value(bool) = .init(false),
+    t_start: i96 = 0,
     bound_hit: std.atomic.Value(u8) = .init(0),
 
-    fn recordFail(sh: *ParShared, out: check.Outcome, inv: []const u8, fp: u64, is_out: bool) void {
+    /// The bytes before the state in an outbox entry: its fingerprint and,
+    /// for the temporal properties, the one of the state it was found from.
+    inline fn entryHead(sh: *const ParShared) usize {
+        return if (sh.prog.live != null) 16 else 8;
+    }
+
+    fn recordFail(sh: *ParShared, out: check.Outcome, inv: []const u8, fp: u64, is_out: bool, bytes: []const u8) void {
         while (sh.fail_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer sh.fail_lock.store(false, .release);
         if (sh.outcome == .ok) {
@@ -6943,6 +8495,7 @@ const ParShared = struct {
             sh.bad_inv = inv;
             sh.bad_fp = fp;
             sh.bad_out = is_out;
+            sh.bad_bytes = std.heap.page_allocator.dupe(u8, bytes) catch null;
             sh.stop.store(true, .monotonic);
         }
     }
@@ -6951,7 +8504,8 @@ const ParShared = struct {
 const PWorker = struct {
     id: usize,
     sh: *ParShared,
-    /// Owner-partitioned outboxes: `outboxes[owner]` contains `(fp: u64, state: [sb]u8)`.
+    /// Owner-partitioned outboxes: `outboxes[owner]` contains `(fp: u64, state: [sb]u8)`
+    /// (see ParShared.entryHead).
     outboxes: []std.ArrayList(u8),
     /// Newly discovered states for the next frontier owned by this worker.
     next_local: std.ArrayList(u8) = .empty,
@@ -6962,30 +8516,74 @@ const PWorker = struct {
     generated: u64 = 0,
     distinct_added: u64 = 0,
     err: ?Error = null,
+    live: ?LiveRec = null,
     has_succ: bool = false,
     stop_local: bool = false,
+    pace: Pace = .{},
+    fresh: std.ArrayList(usize) = .empty,
 
     inline fn stopped(w: *const PWorker) bool {
         return w.stop_local or w.sh.stop.load(.monotonic);
     }
 
+    /// Stops all workers at a limit.
+    fn cutShort(w: *PWorker) void {
+        const sh = w.sh;
+        if (!w.pace.due(sh.opts.io)) return;
+        var res = check.Result{};
+        if (!limitHit(sh.opts, sh.t_start, &res)) return;
+        if (res.outcome == .budget) {
+            sh.budget_hit.store(true, .monotonic);
+        } else _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(res.bound), .monotonic, .monotonic);
+        sh.stop.store(true, .monotonic);
+    }
+
     fn flushOutbox(w: *PWorker, owner: usize) void {
         const sh = w.sh;
-        var ob = &w.outboxes[owner];
+        const ob = &w.outboxes[owner];
         if (ob.items.len == 0) return;
+        defer ob.clearRetainingCapacity();
         const sbytes = sh.prog.layout.state_bytes;
-        const esz = 8 + @as(usize, sbytes);
+        w.fresh.clearRetainingCapacity();
+        w.storeOutbox(owner);
+        // out of the lock: an invariant may take long
+        if (sh.prog.invariants.len > 0) for (w.fresh.items) |off| {
+            w.cutShort();
+            if (sh.stop.load(.monotonic)) return;
+            const st_bytes = ob.items[off + sh.entryHead() ..][0..sbytes];
+            const name = checkInvariantsF(sh.prog, st_bytes, &w.aux) catch |e| {
+                w.err = e;
+                sh.stop.store(true, .monotonic);
+                return;
+            } orelse continue;
+            return sh.recordFail(.invariant, name, std.mem.readInt(u64, ob.items[off..][0..8], .little), false, st_bytes);
+        };
+    }
+
+    fn keep(w: *PWorker, owner: *PWorker, off: usize, st_bytes: []const u8) error{OutOfMemory}!void {
+        try owner.next_local.appendSlice(std.heap.page_allocator, st_bytes);
+        try w.fresh.append(std.heap.smp_allocator, off);
+    }
+
+    /// The states of the outbox the owner does not know go in its next
+    /// frontier, and their places in `fresh`.
+    fn storeOutbox(w: *PWorker, owner: usize) void {
+        const sh = w.sh;
+        const ob = &w.outboxes[owner];
+        const sbytes = sh.prog.layout.state_bytes;
+        const esz = sh.entryHead() + @as(usize, sbytes);
         var lock = &sh.owner_locks[owner];
         while (lock.swap(true, .acquire)) std.atomic.spinLoopHint();
         defer lock.store(false, .release);
-        var dst_w = &sh.workers[owner];
+        const dst_w = &sh.workers[owner];
         var added: u64 = 0;
         var off: usize = 0;
         while (off + esz <= ob.items.len) : (off += esz) {
             if (sh.stop.load(.monotonic)) break;
             const fp = std.mem.readInt(u64, ob.items[off..][0..8], .little);
-            const st_bytes = ob.items[off + 8 ..][0..sbytes];
-            const is_new = sh.visited.insertOwned(fp) catch |e| switch (e) {
+            const st_bytes = ob.items[off + sh.entryHead() ..][0..sbytes];
+            const parent = if (w.live != null) std.mem.readInt(u64, ob.items[off + 8 ..][0..8], .little) else 0;
+            const is_new = insertState(sh.visited, fp, parent) catch |e| switch (e) {
                 error.MaxMemExceeded => {
                     _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(check.Bound.maxmem), .monotonic, .monotonic);
                     sh.stop.store(true, .monotonic);
@@ -6998,25 +8596,14 @@ const PWorker = struct {
                 },
             };
             if (!is_new) continue;
-            if (checkInvariantsF(sh.prog, st_bytes, &w.aux)) |name_opt| {
-                if (name_opt) |name| {
-                    sh.recordFail(.invariant, name, fp, false);
-                    break;
-                }
-            } else |e| {
-                w.err = e;
-                sh.stop.store(true, .monotonic);
-                break;
-            }
             added += 1;
-            dst_w.next_local.appendSlice(std.heap.page_allocator, st_bytes) catch {
+            w.keep(dst_w, off, st_bytes) catch {
                 w.err = error.OutOfMemory;
                 sh.stop.store(true, .monotonic);
                 break;
             };
         }
         w.distinct_added += added;
-        ob.clearRetainingCapacity();
     }
 
     fn emit(w: *PWorker, f: *Frame) Error!void {
@@ -7024,18 +8611,22 @@ const PWorker = struct {
         if (f.assigned != w.sh.prog.layout.all_vars_mask) return error.VmBailout;
         w.generated += 1;
         w.has_succ = true;
+        const bits = if (w.live) |*l| try l.step(f) else 0;
         const in_model = try checkConstraintsF(w.sh.prog, f.cur, f.next, false, &w.aux);
         if (!in_model) {
             if (try checkInvariantsF(w.sh.prog, f.next, &w.aux)) |name| {
-                w.sh.recordFail(.invariant, name, 0, true);
+                w.sh.recordFail(.invariant, name, 0, true, f.next);
                 w.stop_local = true;
             }
+            if (w.live) |*l| l.out_bits |= bits;
             return;
         }
-        const fp = hashState(f.next);
+        const fp = try stateFp(w.sh.prog, f.next);
+        if (w.live) |*l| try l.found(f.next, fp, bits);
         const owner = rt.Visited.shardOwner(rt.Visited.shardIdx(rt.normFp(fp)), w.sh.nthreads);
         var ob = &w.outboxes[owner];
-        const esz = 8 + f.next.len;
+        const head = w.sh.entryHead();
+        const esz = head + f.next.len;
         if (ob.items.len + esz > outbox_chunk_bytes) {
             w.flushOutbox(owner);
             if (w.err) |e| return e;
@@ -7046,7 +8637,8 @@ const PWorker = struct {
         ob.items.len = old + esz;
         const dst = ob.items[old..][0..esz];
         std.mem.writeInt(u64, dst[0..8], fp, .little);
-        @memcpy(dst[8..], f.next);
+        if (w.live) |*l| std.mem.writeInt(u64, dst[8..16], l.cur_fp, .little);
+        @memcpy(dst[head..], f.next);
     }
 
     fn stepExpandAndDrain(w: *PWorker) void {
@@ -7069,30 +8661,30 @@ const PWorker = struct {
         };
         var i: usize = 0;
         while (i < cnt) : (i += 1) {
-            if ((i & 4095) == 0 and i > 0) {
-                if (sh.opts.deadline_ns != null and nowNs(sh.opts.io) >= sh.opts.deadline_ns.?) {
-                    _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(check.Bound.timeout), .monotonic, .monotonic);
-                    sh.stop.store(true, .monotonic);
-                    break;
-                }
-                if (rt.overMaxMem(sh.opts.max_mem_bytes, 0)) {
-                    _ = sh.bound_hit.cmpxchgStrong(0, @backingInt(check.Bound.maxmem), .monotonic, .monotonic);
-                    sh.stop.store(true, .monotonic);
-                    break;
-                }
-            }
+            w.cutShort();
             if (w.stopped()) break;
             frame.cur = slice[i * sbytes ..][0..sbytes];
             frame.assigned = 0;
             frame.sp = 0;
             w.has_succ = false;
+            if (w.live) |*l| l.begin(frame.cur);
             execAction(&frame, sh.prog.next_root, null, w) catch |e| {
                 w.err = e;
                 sh.stop.store(true, .monotonic);
                 break;
             };
+            if (w.live) |*l| l.end(frame.cur) catch |e| {
+                w.err = e;
+                sh.stop.store(true, .monotonic);
+                break;
+            };
             if (!w.stopped() and sh.opts.check_deadlock and !w.has_succ) {
-                sh.recordFail(.deadlock, "", hashState(frame.cur), false);
+                if (stateFp(sh.prog, frame.cur)) |fp| {
+                    sh.recordFail(.deadlock, "", fp, false, frame.cur);
+                } else |e| {
+                    w.err = e;
+                    sh.stop.store(true, .monotonic);
+                }
                 break;
             }
         }
@@ -7106,6 +8698,10 @@ const PWorker = struct {
     }
 
     fn poolLoop(w: *PWorker) void {
+        defer {
+            Eval.release();
+            E.deinitThreadScratch();
+        }
         const sh = w.sh;
         while (true) {
             sh.level_barrier.wait(sh.opts.io, sh.nthreads);
@@ -7128,14 +8724,12 @@ fn bfsParallel(
 ) Error!void {
     const pa = std.heap.page_allocator;
     const sb = prog.layout.state_bytes;
-    const entry_sz = 8 + @as(usize, sb);
-
-    _ = entry_sz;
     var sh = ParShared{
         .prog = prog,
         .opts = opts,
         .visited = visited,
         .nthreads = nthreads,
+        .t_start = t_start,
     };
 
     const owner_locks = try pa.alloc(std.atomic.Value(bool), nthreads);
@@ -7154,13 +8748,22 @@ fn bfsParallel(
             .sh = &sh,
             .outboxes = obs,
             .next_buf = try pa.alloc(u8, sb),
+            .live = try LiveRec.init(prog),
         };
     }
+    const recs = try pa.alloc(*LiveRec, if (prog.live != null) nthreads else 0);
+    defer pa.free(recs);
+    if (prog.live != null) for (recs, workers) |*x, *w| {
+        x.* = &w.live.?;
+    };
+    var next_live_check: usize = first_live_check;
     defer for (workers) |*w| {
         for (w.outboxes) |*ob| ob.deinit(std.heap.smp_allocator);
         pa.free(w.outboxes);
         w.next_local.deinit(pa);
+        w.fresh.deinit(std.heap.smp_allocator);
         w.cur_local.deinit(pa);
+        if (w.live) |*l| l.deinit();
         pa.free(w.next_buf);
     };
 
@@ -7210,6 +8813,7 @@ fn bfsParallel(
             const TinySink = struct {
                 sh: *ParShared,
                 next_out: *std.ArrayList(u8),
+                live: ?*LiveRec,
                 gen: u64 = 0,
                 dist: u64 = 0,
                 has_succ: bool = false,
@@ -7222,16 +8826,23 @@ fn bfsParallel(
                     if (f.assigned != s.sh.prog.layout.all_vars_mask) return error.VmBailout;
                     s.gen += 1;
                     s.has_succ = true;
+                    const bits = if (s.live) |l| try l.step(f) else 0;
                     const in_m = try checkConstraints(s.sh.prog, f.cur, f.next, false);
                     if (!in_m) {
                         if (try checkInvariants(s.sh.prog, f.next)) |name| {
-                            s.sh.recordFail(.invariant, name, 0, true);
+                            s.sh.recordFail(.invariant, name, 0, true, f.next);
                             s.stop = true;
                         }
+                        if (s.live) |l| l.out_bits |= bits;
                         return;
                     }
-                    const fp = hashState(f.next);
-                    const is_new = s.sh.visited.insertOwned(fp) catch |e| switch (e) {
+                    const fp = try stateFp(s.sh.prog, f.next);
+                    var parent: u64 = 0;
+                    if (s.live) |l| {
+                        try l.found(f.next, fp, bits);
+                        parent = l.cur_fp;
+                    }
+                    const is_new = insertState(s.sh.visited, fp, parent) catch |e| switch (e) {
                         error.MaxMemExceeded => {
                             _ = s.sh.bound_hit.cmpxchgStrong(0, @backingInt(check.Bound.maxmem), .monotonic, .monotonic);
                             s.stop = true;
@@ -7241,7 +8852,7 @@ fn bfsParallel(
                     };
                     if (!is_new) return;
                     if (try checkInvariants(s.sh.prog, f.next)) |name| {
-                        s.sh.recordFail(.invariant, name, fp, false);
+                        s.sh.recordFail(.invariant, name, fp, false, f.next);
                         s.stop = true;
                         return;
                     }
@@ -7249,22 +8860,24 @@ fn bfsParallel(
                     try s.next_out.appendSlice(std.heap.page_allocator, f.next);
                 }
             };
-            var ts = TinySink{ .sh = &sh, .next_out = &workers[0].next_local };
+            var ts = TinySink{ .sh = &sh, .next_out = &workers[0].next_local, .live = if (workers[0].live) |*l| l else null };
             var i: usize = 0;
             while (i < total_cnt) : (i += 1) {
                 frame.cur = workers[0].cur_local.items[i * sb ..][0..sb];
                 frame.assigned = 0;
                 frame.sp = 0;
                 ts.has_succ = false;
+                if (ts.live) |l| l.begin(frame.cur);
                 execAction(&frame, prog.next_root, null, &ts) catch |e| {
                     sink_err = e;
                     break;
                 };
                 if (!ts.stop and opts.check_deadlock and !ts.has_succ) {
-                    sh.recordFail(.deadlock, "", hashState(frame.cur), false);
+                    sh.recordFail(.deadlock, "", try stateFp(prog, frame.cur), false, frame.cur);
                     ts.stop = true;
                 }
                 if (ts.stop) break;
+                if (sink_err == null) if (ts.live) |l| try l.end(frame.cur);
             }
             if (sink_err) |e| return e;
             res.generated += ts.gen;
@@ -7296,6 +8909,14 @@ fn bfsParallel(
             res.bad_invariant = sh.bad_inv;
             res.bad_fp = sh.bad_fp;
             res.bad_out = sh.bad_out;
+            if (sh.bad_bytes) |bb| {
+                keepBad(prog, res, bb);
+                pa.free(bb);
+            }
+            return;
+        }
+        if (sh.budget_hit.load(.monotonic)) {
+            res.outcome = .budget;
             return;
         }
         const bh = sh.bound_hit.load(.monotonic);
@@ -7308,17 +8929,27 @@ fn bfsParallel(
             }
             return;
         }
+        if (recs.len > 0) {
+            const act = for (recs) |x| {
+                if (x.act_viol != null) break true;
+            } else false;
+            if (act or res.distinct >= next_live_check) {
+                next_live_check = @intCast(res.distinct * 2);
+                if (try liveCheck(prog, visited, recs, null, res, true)) return;
+            }
+        }
         var next_q: usize = 0;
         for (workers) |*w| next_q += w.cur_local.items.len / sb;
         if (next_q > 0) res.depth += 1;
     }
     _ = next_frontier;
     res.queue_left = 0;
+    if (recs.len > 0) _ = try liveCheck(prog, visited, recs, null, res, false);
 }
 
 // ============================================================ Parent-Tracked Replay
 
-fn runWithParents(prog: *const CompiledProgram, opts: check.Options) Error!check.Result {
+fn runWithParents(prog: *const CompiledProgram, opts: check.Options) Error!?check.Result {
     const sb = prog.layout.state_bytes;
     const pa = std.heap.page_allocator;
     var res = check.Result{};
@@ -7351,6 +8982,12 @@ fn runWithParents(prog: *const CompiledProgram, opts: check.Options) Error!check
         distinct: u64 = 0,
         has_succ: bool = false,
         stop: bool = false,
+        /// A violation was found. The other successors of its parent still
+        /// count, as they do in the interpreter; one that cannot be evaluated
+        /// bails out to it.
+        failed: bool = false,
+        /// out of time or memory before the violation was reached again
+        cut: bool = false,
 
         inline fn stopped(s: *const @This()) bool {
             return s.stop;
@@ -7364,29 +9001,40 @@ fn runWithParents(prog: *const CompiledProgram, opts: check.Options) Error!check
             const in_model = try checkConstraints(s.prog, f.cur, f.next, s.init_mode);
             if (!in_model) {
                 if (try checkInvariants(s.prog, f.next)) |name| {
+                    if (s.failed) return;
                     s.res.outcome = .invariant;
                     s.res.bad_invariant = name;
                     s.res.bad_out = true;
                     s.res.bad_parent = s.cur_fp;
-                    s.res.bad_fp = hashState(f.next);
+                    s.res.bad_fp = try stateFp(s.prog, f.next);
                     const cp = try std.heap.page_allocator.dupe(u8, f.next);
                     s.bad_bytes.* = cp;
                     s.bad_parent_fp.* = s.cur_fp;
-                    s.stop = true;
+                    s.failed = true;
                 }
                 return;
             }
-            const fp = hashState(f.next);
+            const fp = try stateFp(s.prog, f.next);
             const norm_parent = if (s.cur_fp == 0) 0 else rt.normFp(s.cur_fp);
+            // one level can add more states than a shard has room for
+            if (s.visited.needsGrow(fp, 1)) s.visited.growOverloaded(1) catch |e| switch (e) {
+                error.MaxMemExceeded => {
+                    s.cut = true;
+                    s.stop = true;
+                    return;
+                },
+                else => return error.OutOfMemory,
+            };
             const is_new = s.visited.insertNoCount(fp, norm_parent);
             if (!is_new) return;
             _ = s.visited.count.fetchAdd(1, .monotonic);
             if (try checkInvariants(s.prog, f.next)) |name| {
+                if (s.failed) return;
                 s.res.outcome = .invariant;
                 s.res.bad_invariant = name;
                 s.res.bad_fp = fp;
                 s.bad_bytes.* = try std.heap.page_allocator.dupe(u8, f.next);
-                s.stop = true;
+                s.failed = true;
                 return;
             }
             s.distinct += 1;
@@ -7416,38 +9064,38 @@ fn runWithParents(prog: *const CompiledProgram, opts: check.Options) Error!check
         sink.frontier = &next_frontier;
         while (cur_frontier.items.len > 0) {
             visited.growOverloaded(32) catch |e| switch (e) {
-                error.MaxMemExceeded => {
-                    res.outcome = .bound;
-                    res.bound = .maxmem;
-                    return res;
-                },
+                error.MaxMemExceeded => return null,
                 else => return error.OutOfMemory,
             };
             next_frontier.clearRetainingCapacity();
             const count = cur_frontier.items.len / sb;
             var frame = Frame{ .prog = prog, .cur = &.{}, .next = next_buf, .init_mode = false };
+            var pace = Pace{};
             var i: usize = 0;
             while (i < count) : (i += 1) {
+                if (pace.due(opts.io) and opts.deadline_ns != null and nowNs(opts.io) >= opts.deadline_ns.?) return null;
                 frame.cur = cur_frontier.items[i * sb ..][0..sb];
                 frame.assigned = 0;
                 frame.sp = 0;
-                sink.cur_fp = hashState(frame.cur);
+                sink.cur_fp = try stateFp(prog, frame.cur);
                 sink.has_succ = false;
                 try execAction(&frame, prog.next_root, null, &sink);
-                if (!sink.stop and opts.check_deadlock and !sink.has_succ) {
+                if (!sink.stop and !sink.failed and opts.check_deadlock and !sink.has_succ) {
                     res.outcome = .deadlock;
                     res.bad_fp = sink.cur_fp;
                     sink.stop = true;
                 }
-                if (sink.stop) break;
+                if (sink.stop or sink.failed) break;
             }
             res.generated = sink.generated;
             res.distinct = sink.distinct;
-            if (sink.stop) break;
+            if (sink.stop or sink.failed) break;
             std.mem.swap(std.ArrayList(u8), &cur_frontier, &next_frontier);
             if (cur_frontier.items.len > 0) res.depth += 1;
         }
     }
+
+    if (sink.cut and !sink.failed) return null;
 
     // Reconstruct trace using VM replay + unpackState!
     if (res.outcome == .invariant or res.outcome == .deadlock) {
@@ -7516,7 +9164,7 @@ fn replayTrace(
             if (!s.allow_out) {
                 if (!try checkConstraints(s.prog, f.cur, f.next, s.init_mode)) return;
             }
-            if (rt.normFp(hashState(f.next)) != s.target) return;
+            if (rt.normFp(try stateFp(s.prog, f.next)) != s.target) return;
             @memcpy(s.found_buf, f.next);
             s.label = f.cur_label;
             s.found = true;

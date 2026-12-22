@@ -1,8 +1,8 @@
 //! tlz: explicit-state TLA+ model checker CLI.
 //!
-//! By default it runs hybrid: if the interpreter does not finish within a short
-//! budget (default 2 s), it compiles the spec to a native Zig checker and caches
-//! it. Use `-interp` for interpreter-only or `-compiled` for compiled-only.
+//! By default it runs hybrid: next to the interpreter, Zig builds a native
+//! checker of the spec, which takes over if it is ready first, and is cached
+//! (with -budget SECS, only once the interpreter used those up). Use `-interp` for interpreter-only or `-compiled` for compiled-only.
 
 const std = @import("std");
 const ast = @import("ast.zig");
@@ -85,7 +85,8 @@ const usage =
     \\
     \\Common options (kebab-case + legacy TLC flags accepted):
     \\  --timeout SECS           stop after SECS seconds (default: 60; 0 disables; exit 98)
-    \\  --max-mem SIZE|PCT       stop if RSS exceeds cap (default: 70%; 0 disables; exit 98)
+    \\  --max-mem SIZE|PCT       stop if RSS exceeds cap (default: 70% of RAM, at most 90% of
+    \\                           what is free; 0 disables; exit 98)
     \\  --max-states N           stop after N distinct states (exit 98)
     \\  --max-depth N            stop at BFS depth N (exit 98)
     \\  --workers N|auto         worker threads (default: auto)
@@ -453,6 +454,8 @@ const InterpRunOpts = struct {
     path_note: ?[]const u8 = null,
     fallback_reason: ?[]const u8 = null,
     no_zig_budget: ?f64 = null,
+    /// the compiled checker being built alongside
+    build: ?*const cache.Background = null,
     skip_inductive_base: bool = false,
 };
 
@@ -483,7 +486,7 @@ fn checkInductiveBase(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Pre
     const secs = format.secsSince(io, t0);
     const code = format.exitCode(res);
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
     if (o.json) {
         try format.jsonResult(a, w, &pr.p, res, false, .{
@@ -546,6 +549,7 @@ fn runInterp(
         .check_deadlock = pr.check_deadlock,
         .io = io,
         .budget_s = ro.budget,
+        .give_up = if (ro.build) |b| &b.ready else null,
         .live = live,
         .coverage = o.coverage,
         .max_states = o.max_states,
@@ -574,6 +578,10 @@ fn runInterp(
             note(o, "zig not found in PATH: ran in interpreter only (install Zig to compile large specs)", .{});
         }
     };
+    if (ro.build) |b| if (b.failed.load(.acquire)) {
+        fb_reason = "zig-build-failed";
+        if (b.err) |ze| note(o, "zig build failed ({s}): the interpreter went on", .{ze});
+    };
     if (ro.path_note) |n| note(o, "{s}", .{n});
     if (o.dump_trace_fmt) |dfmt| if (o.dump_trace_path) |dpath| {
         const tr_opt: ?[]const []const V.Value = res.trace orelse if (res.bad_state) |b| blk: {
@@ -590,7 +598,7 @@ fn runInterp(
     };
 
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
     if (o.json) {
         try format.jsonResult(a, w, p, res, o.coverage, .{
@@ -730,7 +738,7 @@ fn runSim(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep, fallback_
         .timeout, .maxmem => 98,
     };
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
     if (o.json) {
         const sim_is_cti = pr.inductive and res.outcome == .invariant and res.trace != null and res.trace.?.len >= 2;
@@ -852,6 +860,7 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
                 .max_mem_bytes = o.max_mem_bytes,
             }, hit.bin, hit.consts, hit.spath, hit.src_files);
             if (rc != 97) return rc;
+            if (cache.takeSpill(a, io, hit.consts)) |at| cache.saveSpill(a, io, cache_dir, std.fs.path.basename(std.fs.path.dirname(hit.bin).?), at);
         }
     };
 
@@ -869,20 +878,29 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
     logReductionNotes(o, epr);
     if (epr.p.init.data == .boolean and !epr.p.init.data.boolean) return runInterp(a, io, o, epr, .{});
 
+    while (true) {
+        if (try hybridRun(init, o, a, rep, epr, cache_dir, fast_key, t_run)) |rc| return rc;
+    }
+}
+
+/// The part of `hybrid` after the front end. Null: the compiled spec met a value
+/// its state layout does not hold. That is noted in the cache, so the next call
+/// takes a wider layout.
+fn hybridRun(init: std.process.Init, o: *Opts, a: std.mem.Allocator, rep: Rep, epr: *Prep, cache_dir: []const u8, fast_key: ?[32]u8, t_run: std.Io.Timestamp) !?u8 {
+    const io = init.io;
+    const mcpu = cache.targetMcpu(init.environ_map);
     var why: []const u8 = "";
-    const em = prep.emitZig(a, epr, &why);
-    if (em == null) {
+    const settled = try prep.settle(a, io, epr, cache_dir, mcpu, &why);
+    if (settled == null and why.len == 0) return try leaveCompiled(a, io, o, epr);
+    if (settled == null) {
         if (o.strict_pack and epr.strict_pack_err) return rep.fail("semantic", 150, "{s}", .{why});
         if (o.mode == .compiled) return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ epr.spath, why });
         note(o, "path=interp (not compiled: {s})", .{why[0..@min(why.len, 120)]});
-        if (o.simulate) return runSim(a, io, o, epr, null);
-        return runInterp(a, io, o, epr, .{});
+        if (o.simulate) return try runSim(a, io, o, epr, null);
+        return try runInterp(a, io, o, epr, .{});
     }
-    const e = em.?;
-
-    const mcpu = cache.targetMcpu(init.environ_map);
-    const hh = cache.cacheKeyFor(e.code, mcpu);
-    const hash: []const u8 = &hh;
+    const e = settled.?.em;
+    const hash = settled.?.hash;
     const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, hash });
     const cwd = std.Io.Dir.cwd();
 
@@ -898,11 +916,12 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             }, "zig was not found in PATH; cannot build the compiled checker", .{});
             if (o.simulate) {
                 note(o, "zig not found in PATH: running simulation in interpreter only (install Zig to compile large specs)", .{});
-                return runSim(a, io, o, epr, "zig-not-found");
+                return try runSim(a, io, o, epr, "zig-not-found");
             }
-            return runInterp(a, io, o, epr, .{ .no_zig_budget = o.budget orelse 2.0 });
+            return try runInterp(a, io, o, epr, .{ .no_zig_budget = o.budget orelse 2.0 });
         }
         var build_s: f64 = 0;
+        var built_alongside = false;
         if (o.mode == .auto and !o.simulate) {
             var arena2 = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena2.deinit();
@@ -912,29 +931,49 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             if (pc2 != 0) return pc2;
             defer ipr.deinit();
             var over = false;
-            const budget = o.budget orelse 2.0;
+            // An explicit -budget runs one after the other: the interpreter for
+            // that long, then the build.
+            const bg: ?*cache.Background = if (o.budget != null) null else blk: {
+                const b = try a.create(cache.Background);
+                b.* = .{ .io = io, .cache_dir = cache_dir, .hash = hash, .em = e, .mcpu = mcpu, .deadline_ns = o.deadline_ns };
+                b.start();
+                break :blk b;
+            };
+            errdefer if (bg) |b| b.stop();
             const code = try runInterp(a2, io, o, ipr, .{
-                .budget = budget,
+                .budget = o.budget,
                 .over = &over,
                 .budget_stats = &budget_stats,
                 .path_note = "path=interp",
                 .skip_inductive_base = true,
+                .build = bg,
             });
-            if (!over) return code;
+            if (!over) {
+                if (bg) |b| b.stop();
+                return code;
+            }
+            if (bg) |b| {
+                b.join();
+                bin = b.bin;
+                build_s = b.build_s;
+                built_alongside = true;
+            }
         }
-        if (!cache.haveZig(io)) {
+        if (!built_alongside and !cache.haveZig(io)) {
             if (o.mode == .compiled) return rep.failAt("semantic", 150, .{
                 .hint = "install Zig (https://ziglang.org/download/) in PATH, or rerun with -interp",
             }, "zig was not found in PATH; cannot build the compiled checker", .{});
             note(o, "zig not found in PATH: using the interpreter only (install Zig to compile large specs)", .{});
-            if (o.simulate) return runSim(a, io, o, epr, "zig-not-found");
-            return runInterp(a, io, o, epr, .{ .fallback_reason = "zig-not-found" });
+            if (o.simulate) return try runSim(a, io, o, epr, "zig-not-found");
+            return try runInterp(a, io, o, epr, .{ .fallback_reason = "zig-not-found" });
         }
         const t0 = std.Io.Timestamp.now(io, .awake);
         cwd.createDirPath(io, cache_dir) catch {};
         var zig_err: ?[]const u8 = null;
-        bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns, &zig_err);
-        build_s = format.secsSince(io, t0);
+        if (!built_alongside) {
+            bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns, null, &zig_err);
+            build_s = format.secsSince(io, t0);
+        }
         if (bin == null and o.deadline_ns != null and std.Io.Timestamp.now(io, .awake).nanoseconds >= o.deadline_ns.?) {
             return cache.timedOutBuilding(rep, o.json, budget_stats, format.secsSince(io, t_run));
         }
@@ -961,8 +1000,8 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
             const pc3 = try prep.prepare(a3, io, o.toPrep(), rep, ipr);
             if (pc3 != 0) return pc3;
             defer ipr.deinit();
-            if (o.simulate) return runSim(a3, io, o, ipr, "zig-build-failed");
-            return runInterp(a3, io, o, ipr, .{ .fallback_reason = "zig-build-failed" });
+            if (o.simulate) return try runSim(a3, io, o, ipr, "zig-build-failed");
+            return try runInterp(a3, io, o, ipr, .{ .fallback_reason = "zig-build-failed" });
         }
         how = try std.fmt.allocPrint(a, "path={s}->compiled build={d:.2}s", .{ if (o.mode == .auto) "interp" else "compiled", build_s });
     }
@@ -999,11 +1038,21 @@ fn hybrid(init: std.process.Init, o: *Opts) !u8 {
         .inductive = epr.inductive,
     }, bin.?, cpath, epr.spath, epr.p.src_files);
     if (rc == 97) {
-        note(o, "bitset domain exceeded -> interpreter", .{});
-        if (o.simulate) return runSim(a, io, o, epr, null);
-        return runInterp(a, io, o, epr, .{ .skip_inductive_base = true });
+        const spill = cache.takeSpill(a, io, cpath) orelse return try leaveCompiled(a, io, o, epr);
+        note(o, "a value does not fit in {s}: compiling with a wider layout", .{try settled.?.comp.spillText(spill)});
+        settled.?.spilled(a, io, cache_dir, spill);
+        // without the note (a cache that cannot be written) this would not end
+        if (cache.readSpill(a, io, cache_dir, hash) == null) return try leaveCompiled(a, io, o, epr);
+        return null;
     }
     return rc;
+}
+
+/// No layout of the compiled checker holds the spec's values.
+fn leaveCompiled(a: std.mem.Allocator, io: std.Io, o: *Opts, epr: *Prep) !u8 {
+    note(o, "path=interp (its values do not fit in a compiled layout)", .{});
+    if (o.simulate) return runSim(a, io, o, epr, null);
+    return runInterp(a, io, o, epr, .{ .skip_inductive_base = true });
 }
 
 const known_options = [_][]const u8{ "config", "config-old", "config-new", "profile", "const", "D", "workers", "deadlock", "no-deadlock", "json", "budget", "interp", "compiled", "deterministic", "reduce", "auto-symmetry", "auto-canonicalize", "por", "v", "coverage", "maxstates", "max-states", "maxdepth", "max-depth", "timeout", "maxmem", "max-mem", "progress", "version", "help", "trace", "hidden", "stutter", "behavior", "limit", "noconstraints", "require-all-actions", "require-all-fields", "require-witnesses", "emit-zig", "emit-tla", "out", "simulate", "sim", "guided", "num", "depth", "seed", "I", "dumpTrace", "dump-trace", "why-not", "find-path", "inspect-state", "trace-diff", "difftrace", "require-lock", "strict-pack", "verdict", "no-witness", "mutate", "max-mutants", "mutant-maxstates", "mutant-timeout", "w", "write", "check", "cmd", "http", "runs", "shrink", "replay", "repro-dir", "no-repro", "probe-disabled", "no-probe-disabled", "strict-error-order", "export-repro", "init-harness", "gen", "lang", "html", "port", "repro", "coverage-target", "maxtraces", "format", "check-refinement", "inductive", "inv", "no-daemon", "no-config", "collect-all", "static", "lock-status", "propose-law", "summary-md", "watch", "status", "propose" };
@@ -1050,7 +1099,7 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn warnDeprecatedAlias(io: std.Io, old_cmd: []const u8, replacement: []const u8) void {
     var eb: [256]u8 = undefined;
-    var ew = std.Io.File.stderr().writer(io, &eb);
+    var ew = std.Io.File.stderr().writerStreaming(io, &eb);
     ew.interface.print("tlz: deprecated alias '{s}' — use '{s}' instead.\n", .{ old_cmd, replacement }) catch return;
     ew.interface.flush() catch {};
 }
@@ -1173,13 +1222,13 @@ fn realMain(init: std.process.Init) !u8 {
         if (daemon.tryClientRun(a, io, init.environ_map, args[1..])) |dr| {
             if (dr.stdout.len > 0) {
                 var ob: [4096]u8 = undefined;
-                var ow = std.Io.File.stdout().writer(io, &ob);
+                var ow = std.Io.File.stdout().writerStreaming(io, &ob);
                 try ow.interface.writeAll(dr.stdout);
                 try ow.interface.flush();
             }
             if (dr.stderr.len > 0) {
                 var eb: [4096]u8 = undefined;
-                var ew = std.Io.File.stderr().writer(io, &eb);
+                var ew = std.Io.File.stderr().writerStreaming(io, &eb);
                 try ew.interface.writeAll(dr.stderr);
                 try ew.interface.flush();
             }
@@ -1188,7 +1237,7 @@ fn realMain(init: std.process.Init) !u8 {
     }
     if (i == 1 and i < args.len and std.mem.eql(u8, args[i], "version")) {
         var vb: [64]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &vb);
+        var fw = std.Io.File.stdout().writerStreaming(io, &vb);
         try fw.interface.print("tlz {s}\n", .{rt.version});
         try fw.interface.flush();
         return 0;
@@ -1689,7 +1738,7 @@ fn realMain(init: std.process.Init) !u8 {
             o.json_agent = true;
         } else if (eq(u8, name, "version")) {
             var vb: [64]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &vb);
+            var fw = std.Io.File.stdout().writerStreaming(io, &vb);
             try fw.interface.print("tlz {s}\n", .{rt.version});
             try fw.interface.flush();
             return 0;
@@ -1759,7 +1808,7 @@ fn realMain(init: std.process.Init) !u8 {
             o.verbose = true;
         } else if (eq(u8, name, "help") or eq(u8, name, "h")) {
             var hb: [4096]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &hb);
+            var fw = std.Io.File.stdout().writerStreaming(io, &hb);
             try fw.interface.writeAll(if (o.conform) conform_usage else if (o.eval_mode) eval_usage else if (o.sim_cmd) sim_usage else if (o.mbt_mode) mbt_usage else if (o.testgen_mode) testgen_usage else if (o.diff_mode) diff_usage else usage);
             try fw.interface.flush();
             return 0;
@@ -1843,7 +1892,7 @@ fn realMain(init: std.process.Init) !u8 {
             return rep.failAt("parse", 150, .{ .file = spath, .line = pdiag.line, .col = pdiag.col }, "{s}:{d}:{d}: {s} (near '{s}')", .{ spath, pdiag.line, pdiag.col, pdiag.msg, pdiag.near });
         const wr = try lock.writeLockFile(a, io, spath, &parsed);
         var obuf: [4096]u8 = undefined;
-        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
         if (o.json) {
             try ofw.interface.writeAll("{\"status\":\"ok\",\"lockPath\":");
             try rt.jsonStr(&ofw.interface, wr.path);
@@ -1868,7 +1917,7 @@ fn realMain(init: std.process.Init) !u8 {
             try lock.printLockStatusJson(io, st);
         } else {
             var obuf: [1024]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             try ofw.interface.print("{s}: {s}\n", .{ st.lock_path, if (!st.locked) (if (st.ok) "unlocked" else st.reason orelse "missing") else if (st.ok) "ok" else st.reason orelse "tampered" });
             try ofw.interface.flush();
         }
@@ -1887,12 +1936,12 @@ fn realMain(init: std.process.Init) !u8 {
             const same = std.mem.eql(u8, src, formatted);
             if (!same and !o.json) {
                 var eb: [512]u8 = undefined;
-                var ew = std.Io.File.stderr().writer(io, &eb);
+                var ew = std.Io.File.stderr().writerStreaming(io, &eb);
                 try ew.interface.print("{s}: needs formatting (run `tlz fmt -w {s}`)\n", .{ spath, spath });
                 try ew.interface.flush();
             } else if (o.json) {
                 var obuf: [512]u8 = undefined;
-                var ofw = std.Io.File.stdout().writer(io, &obuf);
+                var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
                 try ofw.interface.print("{{\"status\":\"{s}\",\"formatted\":{},\"file\":", .{ if (same) "ok" else "needs-format", same });
                 try rt.jsonStr(&ofw.interface, spath);
                 try ofw.interface.print(",\"version\":\"{s}\",\"schema\":{d}}}\n", .{ rt.version, rt.schema });
@@ -1904,7 +1953,7 @@ fn realMain(init: std.process.Init) !u8 {
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = spath, .data = formatted });
         } else {
             var obuf: [16 * 1024]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             try ofw.interface.writeAll(formatted);
             try ofw.interface.flush();
         }
@@ -2067,7 +2116,7 @@ fn realMain(init: std.process.Init) !u8 {
             .no_deadlock = o.no_deadlock,
         });
         var obuf: [4096]u8 = undefined;
-        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
         if (o.json) {
             try propose.writeJson(&ofw.interface, report);
         } else {
@@ -2082,7 +2131,7 @@ fn realMain(init: std.process.Init) !u8 {
             const msg = if (o.spec == null) "no spec file given" else "tlz test requires --cmd CMD or --http URL";
             if (o.json) return rep.failAt("config", 151, .{ .hint = "tlz test --cmd \"./harness\" [--runs N] [--depth N] [--shrink] SPEC.tlz" }, "{s}", .{msg});
             var buf: [4096]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &buf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &buf);
             try fw.interface.print("Error: {s}\n\n{s}", .{ msg, mbt_usage });
             try fw.interface.flush();
             return 151;
@@ -2127,7 +2176,7 @@ fn realMain(init: std.process.Init) !u8 {
         if (o.spec == null or o.trace == null) {
             if (o.json) return rep.failAt("config", 1, .{ .hint = "tlz conform -trace FILE SPEC" }, "Missing {s}.", .{if (o.trace == null) "trace file (-trace FILE)" else "spec file"});
             var buf: [4096]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &buf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &buf);
             try fw.interface.print("Error: Missing {s}.\n\n{s}", .{ if (o.trace == null) "trace file (-trace FILE)" else "spec file", conform_usage });
             try fw.interface.flush();
             return 1;
@@ -2229,7 +2278,7 @@ fn realMain(init: std.process.Init) !u8 {
             } else |_| {}
         }
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         try format.writeInspect(&fw.interface, &m, if (cfg_val) |*cv| cv else null, spath, o.json, dead_rules, por_plan);
         try fw.interface.flush();
         return 0;
@@ -2291,7 +2340,7 @@ fn realMain(init: std.process.Init) !u8 {
             cwd.writeFile(io, .{ .sub_path = tp, .data = tla_src }) catch return rep.fail("semantic", 150, "cannot write {s}", .{tp});
             cwd.writeFile(io, .{ .sub_path = cp, .data = cfg_src }) catch return rep.fail("semantic", 150, "cannot write {s}", .{cp});
             var obuf: [1024]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             if (o.json) {
                 try ofw.interface.writeAll("{\"status\":\"ok\",\"tla\":");
                 try rt.jsonStr(&ofw.interface, tp);
@@ -2304,7 +2353,7 @@ fn realMain(init: std.process.Init) !u8 {
             try ofw.interface.flush();
         } else {
             var obuf: [16 * 1024]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             try ofw.interface.writeAll(tla_src);
             try ofw.interface.flush();
         }
@@ -2427,7 +2476,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     for (wts) |wt| {
         if (wt.status != .reachable) {
             var obuf: [2048]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             if (o.json) {
                 try ofw.interface.writeAll("{\"status\":\"audit-failed\",\"verdict\":\"SOME LAWS FAIL\",\"kind\":\"unreachable-witness\",\"witness\":");
                 try rt.jsonStr(&ofw.interface, wt.name);
@@ -2443,7 +2492,10 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     // 2. Full state-space verification + independent cross-check + dead-action gate
     const live: ?*const L.Live = if (pr.prop_nodes.len > 0) &pr.live else null;
     var why: []const u8 = "";
-    const em = prep.emitZig(a, pr, &why);
+    const cache_dir = try cache.cacheDir(a, io, init.environ_map);
+    const mcpu = cache.targetMcpu(init.environ_map);
+    const settled = try prep.settle(a, io, pr, cache_dir, mcpu, &why);
+    const em: ?cache.Emitted = if (settled) |s| s.em else null;
     if (em == null and pr.strict_pack_err) {
         if (!o.json) std.debug.print("Verdict: SOME LAWS FAIL\n", .{});
         return rep.fail("semantic", 150, "{s}", .{why});
@@ -2458,7 +2510,8 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     var dead_actions: [][]const u8 = &.{};
 
     const can_compile = em != null and o.mode != .interp and cache.zigInPath(a, io, init.environ_map);
-    if (o.mode == .compiled and !can_compile) {
+    // em null without a reason: no compiled layout holds the spec's values
+    if (o.mode == .compiled and !can_compile and (em != null or why.len > 0)) {
         if (!o.json) std.debug.print("Verdict: SOME LAWS FAIL\n", .{});
         if (em == null) return rep.fail("semantic", 150, "cannot compile {s}: {s}", .{ pr.spath, why });
         return rep.fail("semantic", 150, "zig was not found in PATH; cannot build compiled checker", .{});
@@ -2466,16 +2519,13 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
 
     if (can_compile) {
         const e = em.?;
-        const cache_dir = try cache.cacheDir(a, io, init.environ_map);
-        const mcpu = cache.targetMcpu(init.environ_map);
-        const hh = cache.cacheKeyFor(e.code, mcpu);
-        const hash: []const u8 = &hh;
+        const hash = settled.?.hash;
         const cached_bin = try std.fmt.allocPrint(a, "{s}/{s}/spec", .{ cache_dir, hash });
         const cwd = std.Io.Dir.cwd();
         var bin: ?[]const u8 = if (cache.exists(io, cached_bin)) cached_bin else null;
         if (bin == null) {
             cwd.createDirPath(io, cache_dir) catch {};
-            bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns, null);
+            bin = try cache.buildBinary(a, io, cache_dir, hash, e, mcpu, o.deadline_ns, null, null);
         }
         if (bin) |bpath| {
             var sfx: [8]u8 = undefined;
@@ -2513,10 +2563,11 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
             const trimmed = std.mem.trim(u8, rres.stdout, " \t\r\n");
             const last_line = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |nl| trimmed[nl + 1 ..] else trimmed;
 
+            if (rc == 97) if (cache.takeSpill(a, io, cpath)) |at| settled.?.spilled(a, io, cache_dir, at);
             if (rc != 97) {
                 if (rc != 0) {
                     var obuf: [4096]u8 = undefined;
-                    var ofw = std.Io.File.stdout().writer(io, &obuf);
+                    var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
                     if (o.json) {
                         if (last_line.len >= 2 and last_line[0] == '{' and last_line[last_line.len - 1] == '}') {
                             try ofw.interface.writeAll(last_line[0 .. last_line.len - 1]);
@@ -2564,7 +2615,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
                     });
                     if (ires.outcome != .ok or ires.distinct != distinct or ires.generated != generated) {
                         var obuf: [2048]u8 = undefined;
-                        var ofw = std.Io.File.stdout().writer(io, &obuf);
+                        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
                         if (o.json) {
                             try ofw.interface.print(
                                 "{{\"status\":\"error\",\"verdict\":\"SOME LAWS FAIL\",\"kind\":\"cross-check-mismatch\",\"message\":\"compiled ({d} distinct, {d} generated) disagreed with interpreter ({d} distinct, {d} generated, outcome={s})\",\"version\":\"{s}\",\"schema\":{d}}}\n",
@@ -2605,7 +2656,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
         if (code != 0) {
             const secs = format.secsSince(io, t0);
             var obuf: [4096]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             if (o.json) {
                 var jbuf: std.Io.Writer.Allocating = .init(a);
                 try format.jsonResult(a, &jbuf.writer, &pr.p, ires, false, .{ .path = "interp", .secs = secs, .spath = pr.spath });
@@ -2633,7 +2684,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     // 3. Dead-action gate
     if (dead_actions.len > 0) {
         var obuf: [2048]u8 = undefined;
-        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
         if (o.json) {
             try ofw.interface.writeAll("{\"status\":\"audit-failed\",\"verdict\":\"SOME LAWS FAIL\",\"kind\":\"dead-actions\",\"deadActions\":[");
             for (dead_actions, 0..) |dn, di| {
@@ -2653,7 +2704,7 @@ fn runVerdict(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     // 4. All gates passed!
     const secs = format.secsSince(io, t0);
     var obuf: [4096]u8 = undefined;
-    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &ofw.interface;
     if (o.json) {
         try w.print(
@@ -2684,7 +2735,7 @@ fn checkWitnessGate(a: std.mem.Allocator, io: std.Io, o: *const Opts, pr: *Prep)
     for (wts) |wt| {
         if (wt.status == .unreachable_) {
             var obuf: [2048]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             if (o.json) {
                 try ofw.interface.writeAll("{\"status\":\"audit-failed\",\"kind\":\"unreachable-witness\",\"witness\":");
                 try rt.jsonStr(&ofw.interface, wt.name);
@@ -2807,7 +2858,7 @@ fn runBuild(a: std.mem.Allocator, io: std.Io, o: *const Opts, lang_str: []const 
     const out_path = o.emit_tla_out orelse try std.fmt.allocPrint(a, "{s}.tlz.gen.{s}", .{ stem, ext });
     if (std.mem.eql(u8, out_path, "-")) {
         var obuf: [16 * 1024]u8 = undefined;
-        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
         try ofw.interface.writeAll(content);
         try ofw.interface.flush();
         return 0;
@@ -2819,7 +2870,7 @@ fn runBuild(a: std.mem.Allocator, io: std.Io, o: *const Opts, lang_str: []const 
     cwd.writeFile(io, .{ .sub_path = out_path, .data = content }) catch |e|
         return rep.fail("semantic", 150, "cannot write '{s}': {s}", .{ out_path, @errorName(e) });
     var obuf: [1024]u8 = undefined;
-    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
     if (o.json) {
         try ofw.interface.writeAll("{\"status\":\"ok\",\"lang\":");
         try rt.jsonStr(&ofw.interface, lang_str);
@@ -2853,7 +2904,7 @@ fn runInitHarness(a: std.mem.Allocator, io: std.Io, o: *const Opts, lang: codege
     const out_path = o.emit_tla_out orelse try std.fmt.allocPrint(a, "{s}.harness.{s}", .{ stem, ext });
     if (std.mem.eql(u8, out_path, "-")) {
         var obuf: [16 * 1024]u8 = undefined;
-        var ofw = std.Io.File.stdout().writer(io, &obuf);
+        var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
         try ofw.interface.writeAll(content);
         try ofw.interface.flush();
         return 0;
@@ -2865,7 +2916,7 @@ fn runInitHarness(a: std.mem.Allocator, io: std.Io, o: *const Opts, lang: codege
     cwd.writeFile(io, .{ .sub_path = out_path, .data = content }) catch |e|
         return rep.fail("semantic", 150, "cannot write '{s}': {s}", .{ out_path, @errorName(e) });
     var obuf: [1024]u8 = undefined;
-    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
     if (o.json) {
         try ofw.interface.writeAll("{\"status\":\"ok\",\"lang\":");
         try rt.jsonStr(&ofw.interface, ext);
@@ -3075,7 +3126,7 @@ fn runCheckWithSummary(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
 
         if (std.mem.eql(u8, md_target, "-")) {
             var obuf: [8192]u8 = undefined;
-            var ofw = std.Io.File.stdout().writer(io, &obuf);
+            var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
             try ofw.interface.writeAll(md);
             try ofw.interface.flush();
             return code;
@@ -3086,7 +3137,7 @@ fn runCheckWithSummary(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     }
 
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &fw.interface;
     if (o.json) {
         try format.jsonResult(a, w, &pr.p, res, o.coverage, .{ .path = if (o.no_vm) "interp" else "vm", .secs = secs, .spath = pr.spath });
@@ -3135,7 +3186,7 @@ fn runAgentCheck(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
     if (pc != 0) {
         const msg = std.mem.trim(u8, err_buf.written(), " \t\r\n");
         var out_buf: [4096]u8 = undefined;
-        var ofw = std.Io.File.stdout().writer(io, &out_buf);
+        var ofw = std.Io.File.stdout().writerStreaming(io, &out_buf);
         try agent_json.writeVerdictJson(a, &ofw.interface, null, .{
             .status = "setup-error",
             .spec = o.spec,
@@ -3349,7 +3400,7 @@ fn runAgentCheck(init: std.process.Init, o: *Opts, rep: Rep) !u8 {
 
     const secs = format.secsSince(io, t0);
     var obuf: [8192]u8 = undefined;
-    var ofw = std.Io.File.stdout().writer(io, &obuf);
+    var ofw = std.Io.File.stdout().writerStreaming(io, &obuf);
     try agent_json.writeVerdictJson(a, &ofw.interface, &pr.p, .{
         .status = status_str,
         .spec = pr.spath,

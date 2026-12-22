@@ -660,7 +660,7 @@ pub fn run(io: std.Io) !u8 {
     var inbuf: [1 << 20]u8 = undefined;
     var in = std.Io.File.stdin().reader(io, &inbuf);
     var outbuf: [1 << 16]u8 = undefined;
-    var out = std.Io.File.stdout().writer(io, &outbuf);
+    var out = std.Io.File.stdout().writerStreaming(io, &outbuf);
     const w = &out.interface;
     while (true) {
         const line = in.interface.takeDelimiter('\n') catch |e| switch (e) {

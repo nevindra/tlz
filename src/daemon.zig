@@ -590,7 +590,9 @@ pub const WarmEngine = struct {
         };
 
         var used_vm = false;
-        const vm_eligible = !req.no_vm and live == null and !req.coverage and p.por == null and p.view == null and p.sym.isEmpty() and p.dead_rules.len == 0;
+        // kept with the entry when there are no temporal properties, whose code
+        // depends on them; with them check.run compiles it
+        const vm_eligible = !req.no_vm and live == null and !req.coverage and vm.eligible(p, null);
         var res_opt: ?check.Result = null;
         if (vm_eligible) {
             if (!entry.vm_tried) {
@@ -618,7 +620,7 @@ pub const WarmEngine = struct {
             .max_depth = copts.max_depth,
             .deadline_ns = copts.deadline_ns,
             .max_mem_bytes = copts.max_mem_bytes,
-            .no_vm = true,
+            .no_vm = req.no_vm or live == null,
         }) catch |e| {
             const code = rep.fail("semantic", 255, "{s}", .{@errorName(e)});
             return .{ .exit_code = code, .stdout = out_buf.written(), .stderr = err_buf.written(), .cache_hit = hit };
@@ -1951,7 +1953,7 @@ fn pingDaemon(a: std.mem.Allocator, io: std.Io, st: StateInfo) ?[]const u8 {
 
 fn printDaemonHelp(io: std.Io) !u8 {
     var buf: [1024]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     try fw.interface.writeAll(
         \\Usage:
         \\  tlz daemon start [-idle SECS] [-json]   start the warm local daemon (default idle: 600s)
@@ -2004,7 +2006,7 @@ pub fn runCmd(
 
     const cache_dir = try cache.cacheDir(a, io, env);
     var obuf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &obuf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &obuf);
     const w = &fw.interface;
 
     if (std.mem.eql(u8, sub, "status")) {

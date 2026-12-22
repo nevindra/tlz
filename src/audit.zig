@@ -966,7 +966,7 @@ pub fn runExplain(
     }
 
     var outbuf: [16 * 1024]u8 = undefined;
-    var outw = std.Io.File.stdout().writer(io, &outbuf);
+    var outw = std.Io.File.stdout().writerStreaming(io, &outbuf);
     const w = &outw.interface;
 
     if (json) {
@@ -1096,7 +1096,7 @@ pub fn runAudit(
     const exit_code: u8 = if (failed) 15 else 0;
 
     var outbuf: [16 * 1024]u8 = undefined;
-    var outw = std.Io.File.stdout().writer(io, &outbuf);
+    var outw = std.Io.File.stdout().writerStreaming(io, &outbuf);
     const w = &outw.interface;
 
     if (opts.json) {

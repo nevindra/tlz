@@ -342,6 +342,15 @@ fn isEmptyPath(p: *const Path) bool {
 
 // --------------------------------------------------------------- compiler
 
+/// Compact layouts that a run showed not to hold every value the spec reaches:
+/// the state variables (see inferStatePacking) and the domains of sets stored as
+/// bits (see Compiler.domKey) to do without.
+pub const Deny = struct {
+    vars: []const u32 = &.{},
+    doms: []const u64 = &.{},
+    all: bool = false,
+};
+
 pub const Compiler = struct {
     a: std.mem.Allocator,
     p: *E.Program,
@@ -432,8 +441,80 @@ pub const Compiler = struct {
     /// rt.Val (.any) or heap-allocated dynamic Set/Seq/Func instead of packed fixed-state types.
     strict_pack: bool = false,
     strict_pack_err: bool = false,
+    /// what an earlier attempt showed not to hold every value
+    deny: Deny = .{},
     /// Optional mutant Next ASTs compiled into one parameterized binary for `tlz audit --mutate`.
     mutants: []const *Node = &.{},
+
+    fn domKey(c: *const Compiler, dom_id: u32) u64 {
+        var h: u64 = 0;
+        for (c.doms.items[dom_id].vals) |v| h = V.hash(h, v);
+        return h;
+    }
+
+    /// Whether sets of elements of this domain may be stored as bits.
+    fn asBits(c: *const Compiler, dom_id: u32) bool {
+        if (c.deny.all) return false;
+        if (c.deny.doms.len == 0) return true;
+        return std.mem.indexOfScalar(u64, c.deny.doms, c.domKey(dom_id)) == null;
+    }
+
+    /// The next attempt after a compiled spec ended with 97, saying `spill` (see
+    /// rt.noteSpill): without the compact layout that did not hold a value. Null
+    /// when nothing is left to give up.
+    pub fn denyMore(c: *const Compiler, spill: u32) Err!?Deny {
+        var d = c.deny;
+        if (d.all) return null;
+        if (d.vars.len + d.doms.len >= 6) return .{ .all = true };
+        if (spill % 2 == 1) {
+            if (spill / 2 >= c.vty.len or std.mem.indexOfScalar(u32, d.vars, spill / 2) != null) return .{ .all = true };
+            d.vars = try std.mem.concat(c.a, u32, &.{ d.vars, &.{spill / 2} });
+        } else {
+            if (spill / 2 >= c.doms.items.len or !c.asBits(spill / 2)) return .{ .all = true };
+            d.doms = try std.mem.concat(c.a, u64, &.{ d.doms, &.{c.domKey(spill / 2)} });
+        }
+        return d;
+    }
+
+    /// What `spill` is about, for -v.
+    pub fn spillText(c: *const Compiler, spill: u32) Err![]const u8 {
+        const i = spill / 2;
+        if (spill % 2 == 1) {
+            if (i >= c.vty.len) return "a state variable";
+            return std.fmt.allocPrint(c.a, "the compact field of variable '{s}'", .{c.p.var_names[i]});
+        }
+        if (i >= c.doms.items.len) return "a set's domain";
+        var users: std.ArrayList(u8) = .empty;
+        for (c.vty, c.p.var_names) |t, nm| if (usesDom(t, i)) {
+            try users.print(c.a, "{s}'{s}'", .{ if (users.items.len > 0) ", " else " of variable ", nm });
+        };
+        var out: std.Io.Writer.Allocating = .init(c.a);
+        const w = &out.writer;
+        const vals = c.doms.items[i].vals;
+        w.print("the {d}-element domain {{", .{vals.len}) catch return error.OutOfMemory;
+        for (vals[0..@min(vals.len, 4)], 0..) |v, k| {
+            if (k > 0) w.writeAll(", ") catch return error.OutOfMemory;
+            V.format(v, c.p.intern.names.items, w) catch return error.OutOfMemory;
+        }
+        w.print("{s}}}{s}", .{ if (vals.len > 4) ", .." else "", users.items }) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn usesDom(t: T, dom_id: u32) bool {
+        return switch (t.*) {
+            .bitset => |d| d == dom_id,
+            .set, .seq => |e| usesDom(e, dom_id),
+            .func => |f| usesDom(f.k, dom_id) or usesDom(f.v, dom_id),
+            .dom_fn => |f| usesDom(f.v, dom_id),
+            .tuple => |xs| for (xs) |x| {
+                if (usesDom(x, dom_id)) break true;
+            } else false,
+            .rec => |fs| for (fs) |f| {
+                if (usesDom(f.ty, dom_id)) break true;
+            } else false,
+            else => false,
+        };
+    }
 
     pub fn create(a: std.mem.Allocator, p: *E.Program) Err!Compiler {
         const vty = try a.alloc(T, p.var_names.len);
@@ -722,7 +803,7 @@ pub const Compiler = struct {
             return c.coerce(line, sl, target);
         }
         if (target.* == .bitset and x.ty.* == .set and !clash(x.ty.set, c.doms.items[target.bitset].elem)) {
-            return .{ .code = try c.pr("(try {s}.fromSliceChecked({s}))", .{ try c.zt(target), x.code }), .ty = target };
+            return .{ .code = try c.pr("(try rt.inDom({d}, {s}.fromSliceChecked({s})))", .{ target.bitset, try c.zt(target), x.code }), .ty = target };
         }
         if (target.* == .func and x.ty.* == .dom_fn) {
             const d = c.doms.items[x.ty.dom_fn.dom];
@@ -745,6 +826,12 @@ pub const Compiler = struct {
                 const sq = Ex{ .code = try c.pr("(try c.a.dupe({s}, &({s}).vals))", .{ try c.zt(x.ty.dom_fn.v), x.code }), .ty = try c.mk(.{ .seq = x.ty.dom_fn.v }) };
                 return c.coerce(line, sq, target);
             }
+        }
+        // an element of a set of functions, say, in a set of sequences; one on
+        // another domain has no place there, and the interpreter takes over
+        if (target.* == .seq and x.ty.* == .func and x.ty.func.k.* == .int) {
+            const sq = Ex{ .code = try c.pr("(rt.fnSeq({s}, {s}) orelse return error.BitSetOverflow)", .{ try c.zt(x.ty.func.v), x.code }), .ty = try c.mk(.{ .seq = x.ty.func.v }) };
+            return c.coerce(line, sq, target);
         }
         if (target.* == .set and x.ty.* == .set and target.set.* == .any and x.ty.set.* != .any) {
             return .{ .code = try c.pr("(try rt.boxSlice({s}, \"{s}\", false, c.a, names, {s}))", .{ try c.zt(x.ty.set), try c.shapeStr(x.ty.set), x.code }), .ty = target };
@@ -808,6 +895,8 @@ pub const Compiler = struct {
         if (!c.final or !clash(x.ty, t)) return x;
         if (t.* == .any) return .{ .code = try c.boxVal(x), .ty = t_any };
         const y = try c.expr(n, env, path, t);
+        // the second attempt (see emit) builds it as a sequence
+        if (!c.seqs and t.* == .seq and y.ty.* == .func) return c.fail(n.line, "type clash: {s} vs {s}", .{ try c.describe(y.ty), try c.describe(t) });
         const y2 = try c.coerce(n.line, y, t);
         if (!clash(y2.ty, t)) return y2;
         if (y2.ty.* == .tuple and t.* == .seq) {
@@ -2518,7 +2607,7 @@ pub const Compiler = struct {
         if (n.kval) |kp| if (c.no_hoist != n) {
             const kv = @as(*const Value, @ptrCast(@alignCast(kp))).*;
             const ci: ?u32 = if (n.data == .ident and n.data.ident.ref == .constant) n.data.ident.ref.constant else null;
-            if (allowsBitSet(expect)) if (try c.registerDom(kv, ci)) |dom_id| {
+            if (allowsBitSet(expect)) if (try c.registerDom(kv, ci)) |dom_id| if (c.asBits(dom_id)) {
                 const bt = try c.mk(.{ .bitset = dom_id });
                 return .{ .code = if (c.final) try c.pr("{s}.full()", .{try c.zt(bt)}) else "", .ty = bt };
             };
@@ -2541,7 +2630,7 @@ pub const Compiler = struct {
             .ident => |x| switch (x.ref) {
                 .variable => |i| return c.readVar(n, i, path),
                 .constant => |i| {
-                    if (allowsBitSet(expect)) if (try c.registerDom(c.p.consts[i], i)) |dom_id| {
+                    if (allowsBitSet(expect)) if (try c.registerDom(c.p.consts[i], i)) |dom_id| if (c.asBits(dom_id)) {
                         const bt = try c.mk(.{ .bitset = dom_id });
                         return .{ .code = if (c.final) try c.pr("{s}.full()", .{try c.zt(bt)}) else "", .ty = bt };
                     };
@@ -2700,7 +2789,7 @@ pub const Compiler = struct {
                     et = try c.meet(e.line, et, v.ty);
                     if (cand_dom == null and v.dom != null) cand_dom = v.dom;
                 }
-                if (allow_bs) if (cand_dom) |dom_id| {
+                if (allow_bs) if (cand_dom) |dom_id| if (c.asBits(dom_id)) {
                     const dm = c.doms.items[dom_id];
                     if (dm.wide) {
                         if (want_bs_dom == dom_id and !clash(et, dm.elem)) {
@@ -2708,16 +2797,16 @@ pub const Compiler = struct {
                             if (!c.final) return .{ .code = "", .ty = bt };
                             for (xs, vs, codes) |e, v, *code| code.* = (try c.as(v, e, env, path, dm.elem)).code;
                             if (xs.len == 1) {
-                                return .{ .code = try c.pr("(try {s}.empty().addChecked({s}))", .{ try c.zt(bt), codes[0] }), .ty = bt };
+                                return .{ .code = try c.pr("(try rt.inDom({d}, {s}.empty().addChecked({s})))", .{ dom_id, try c.zt(bt), codes[0] }), .ty = bt };
                             }
                             const en = try c.zt(dm.elem);
                             var s: std.ArrayList(u8) = .empty;
-                            try s.print(c.a, "(try {s}.fromSliceChecked(&[_]{s}{{ ", .{ try c.zt(bt), en });
+                            try s.print(c.a, "(try rt.inDom({d}, {s}.fromSliceChecked(&[_]{s}{{ ", .{ dom_id, try c.zt(bt), en });
                             for (codes, 0..) |code, i| {
                                 if (i > 0) try s.appendSlice(c.a, ", ");
                                 try s.appendSlice(c.a, code);
                             }
-                            try s.appendSlice(c.a, " }))");
+                            try s.appendSlice(c.a, " })))");
                             return .{ .code = s.items, .ty = bt };
                         }
                     } else {
@@ -2803,7 +2892,7 @@ pub const Compiler = struct {
                 const o = try c.openBinds(&b, env, path);
                 const pred = try c.boolEx(x.pred, o.env, path);
                 const v = o.env.?.b.val;
-                if (allowsBitSet(expect)) if (v.dom) |dom_id| if (v.dom_idx) |di| {
+                if (allowsBitSet(expect)) if (v.dom) |dom_id| if (v.dom_idx) |di| if (c.asBits(dom_id)) {
                     const bt = try c.mk(.{ .bitset = dom_id });
                     if (!c.final) return .{ .code = "", .ty = bt };
                     const lbl = try c.fresh("b");
@@ -3582,7 +3671,7 @@ pub const Compiler = struct {
         for (defs, 0..) |d, di| {
             if (can_memo and d.params.len == 0 and d.fn_binds == null and d.cached == null and E.closedIn(d.body, 0, 1) and !hasActionConstruct(d.body) and astSize(d.body, 4) >= 3) {
                 const body_idx: u32 = @intCast(defs.len - 1 - di);
-                var under_p = usedUnderPrime(body, body_idx, false);
+                var under_p = d.elsewhere or usedUnderPrime(body, body_idx, false);
                 if (!under_p) {
                     for (defs[di + 1 ..], 1..) |d2, step| {
                         const extra: u32 = @intCast(d2.params.len + if (d2.fn_binds) |bs| bindNameCount(bs) else 0);
@@ -4155,7 +4244,7 @@ pub const Compiler = struct {
                 return switch (f.ty.*) {
                     .any => .{ .code = if (c.final) try c.pr("(try rt.valDomain(c, {d}, {s}))", .{ n.line, f.code }) else "", .ty = try c.mk(.{ .set = t_any }) },
                     .dom_fn => |ft| blk: {
-                        if (allowsBitSet(expect)) {
+                        if (allowsBitSet(expect) and c.asBits(ft.dom)) {
                             const bt = try c.mk(.{ .bitset = ft.dom });
                             break :blk .{ .code = if (c.final) try c.pr("{s}.full()", .{try c.zt(bt)}) else "", .ty = bt };
                         }
@@ -4445,7 +4534,7 @@ pub const Compiler = struct {
                             return .{ .code = try c.pr("(({s}).cup({s}.bit({d})))", .{ a.code, try c.zt(a.ty), ci }), .ty = a.ty };
                         };
                         const mv2 = try c.as(mv, elem_n, env, path, dm.elem);
-                        return .{ .code = try c.pr("(try ({s}).addChecked({s}))", .{ a.code, mv2.code }), .ty = a.ty };
+                        return .{ .code = try c.pr("(try rt.inDom({d}, ({s}).addChecked({s})))", .{ a.ty.bitset, a.code, mv2.code }), .ty = a.ty };
                     }
                 }
                 if (op == .setminus and a.ty.* == .bitset and r.data == .set_enum and r.data.set_enum.len == 1) {
@@ -4472,19 +4561,19 @@ pub const Compiler = struct {
                             return .{ .code = try c.pr("(({s}).cup({s}.bit({s})))", .{ b.code, try c.zt(b.ty), mv.dom_idx.? }), .ty = b.ty };
                         }
                         const mv2 = try c.as(mv, elem_n, env, path, dm.elem);
-                        return .{ .code = try c.pr("(try ({s}).addChecked({s}))", .{ b.code, mv2.code }), .ty = b.ty };
+                        return .{ .code = try c.pr("(try rt.inDom({d}, ({s}).addChecked({s})))", .{ b.ty.bitset, b.code, mv2.code }), .ty = b.ty };
                     }
                 }
                 // BitSet/WideBitSet \cup set -> checked union staying BitSet
                 if (op == .cup and a.ty.* == .bitset and b.ty.* == .set and !clash(b.ty.set, c.doms.items[a.ty.bitset].elem)) {
                     if (!c.final) return .{ .code = "", .ty = a.ty };
                     const bs_t = try c.zt(a.ty);
-                    return .{ .code = try c.pr("(({s}).cup(try {s}.fromSliceChecked({s})))", .{ a.code, bs_t, b.code }), .ty = a.ty };
+                    return .{ .code = try c.pr("(({s}).cup(try rt.inDom({d}, {s}.fromSliceChecked({s}))))", .{ a.code, a.ty.bitset, bs_t, b.code }), .ty = a.ty };
                 }
                 if (op == .cup and b.ty.* == .bitset and a.ty.* == .set and !clash(a.ty.set, c.doms.items[b.ty.bitset].elem)) {
                     if (!c.final) return .{ .code = "", .ty = b.ty };
                     const bs_t = try c.zt(b.ty);
-                    return .{ .code = try c.pr("(({s}).cup(try {s}.fromSliceChecked({s})))", .{ b.code, bs_t, a.code }), .ty = b.ty };
+                    return .{ .code = try c.pr("(({s}).cup(try rt.inDom({d}, {s}.fromSliceChecked({s}))))", .{ b.code, b.ty.bitset, bs_t, a.code }), .ty = b.ty };
                 }
                 // Special case: bitset \ set or bitset \cap set stays bitset (result is always ⊆ a's domain)!
                 if (op != .cup and a.ty.* == .bitset and b.ty.* == .set and tyEql(c.doms.items[a.ty.bitset].elem, b.ty.set)) {
@@ -4926,7 +5015,7 @@ pub const Compiler = struct {
             },
             else => {},
         }
-        const st = try c.expr(s, env, path, if (x.dom) |d| try c.mk(.{ .bitset = d }) else null);
+        const st = try c.expr(s, env, path, if (x.dom) |d| (if (c.asBits(d)) try c.mk(.{ .bitset = d }) else null) else null);
         if (st.ty.* == .bitset) {
             const dom_id = st.ty.bitset;
             const de = c.doms.items[dom_id].elem;
@@ -5367,15 +5456,15 @@ pub const Compiler = struct {
                     const q = try c.fresh("q");
                     var ev = try c.expr(u.val.data.app.args[1], env, path, leaf_ty.seq);
                     ev = try c.coerce(u.val.data.app.args[1].line, ev, leaf_ty.seq);
-                    try out.print(c.a, "const {s} = &({s}); if ({s}.len >= {s}.items.len) return error.BitSetOverflow; {s}.items[{s}.len] = try rt.packVal(@TypeOf({s}.items[0]), {s}); {s}.len += 1; }} ", .{
-                        q, target_expr, q, q, q, q, q, ev.code, q,
+                    try out.print(c.a, "const {s} = &({s}); if ({s}.len >= {s}.items.len) return rt.outOfVar({d}); {s}.items[{s}.len] = try rt.inVar({d}, rt.packVal(@TypeOf({s}.items[0]), {s})); {s}.len += 1; }} ", .{
+                        q, target_expr, q, q, vi, q, q, vi, q, ev.code, q,
                     });
                     continue;
                 }
             }
             var nv = try c.expr(u.val, env, path, leaf_ty);
             nv = try c.coerce(u.val.line, nv, leaf_ty);
-            try out.print(c.a, "{s} = try rt.packVal(@TypeOf({s}), {s}); }} ", .{ target_expr, target_expr, nv.code });
+            try out.print(c.a, "{s} = try rt.inVar({d}, rt.packVal(@TypeOf({s}), {s})); }} ", .{ target_expr, vi, target_expr, nv.code });
         }
         try out.print(c.a, "break :{s} {s}; }})", .{ lbl, pf });
         return out.items;
@@ -5457,7 +5546,7 @@ pub const Compiler = struct {
             if (path.same[i]) {
                 try s.print(c.a, ".@\"{s}\" = s.@\"{s}\", ", .{ c.p.var_names[i], c.p.var_names[i] });
             } else if (!path.packed_nx[i] and c.var_pack_zt[i] != null) {
-                try s.print(c.a, ".@\"{s}\" = (try rt.packVal({s}, {s})), ", .{ c.p.var_names[i], c.var_pack_zt[i].?, code });
+                try s.print(c.a, ".@\"{s}\" = (try rt.inVar({d}, rt.packVal({s}, {s}))), ", .{ c.p.var_names[i], i, c.var_pack_zt[i].?, code });
             } else {
                 try s.print(c.a, ".@\"{s}\" = {s}, ", .{ c.p.var_names[i], code });
             }
@@ -5532,6 +5621,7 @@ pub const Compiler = struct {
             for (c.doms.items, 0..) |dm, i| {
                 if (dm.vals.len == 0 or dm.vals.len > 64) continue;
                 if (dm.wide and dm.words() != 1) continue;
+                if (!c.asBits(@intCast(i))) continue;
                 if (c.domMatchesNode(@intCast(i), sup_n)) break :blk @intCast(i);
             }
             return null;
@@ -6645,6 +6735,7 @@ pub fn emit(c: *Compiler, check_deadlock: bool, spec_path: []const u8, cfg_path:
         c2.live = live;
         c2.strict_pack = strict_pack;
         c2.mutants = mutants;
+        c2.deny = c.deny;
         c2.seqs = true;
         const code = emitOnce(&c2, check_deadlock, spec_path, cfg_path) catch |e2| return if (e2 == error.CompileFailed) e else e2;
         c.* = c2;
@@ -6659,11 +6750,13 @@ fn registerBitSetHintDom(c: *Compiler, sn: *Node, elem_ty: T) Err!?u32 {
     const ci: ?u32 = if (sn.data == .ident and sn.data.ident.ref == .constant) sn.data.ident.ref.constant else null;
     if (v.set.len <= 64) {
         if (try c.registerDom(v, ci)) |dom_id| {
+            if (!c.asBits(dom_id)) return null;
             if (tyEql(c.doms.items[dom_id].elem, elem_ty)) return dom_id;
         }
     }
     if (!c.p.sym.isEmpty()) return null;
-    return c.registerWideDom(v.set, elem_ty);
+    const wide = try c.registerWideDom(v.set, elem_ty) orelse return null;
+    return if (c.asBits(wide)) wide else null;
 }
 
 fn collectWideHints(c: *Compiler, n: *Node, depth: u32, promoted: *bool) Err!void {
@@ -7534,7 +7627,9 @@ fn inferStatePacking(c: *Compiler) Err!void {
         if (cd.excluded or !cd.in_cfg) continue;
         try collectPackBounds(c, cd.node, 0, &pb);
     }
+    if (c.deny.all) return;
     for (c.vty, 0..) |ty, vi| {
+        if (std.mem.indexOfScalar(u32, c.deny.vars, @intCast(vi)) != null) continue;
         if (try inferPackedZt(c, ty, hints[vi], pb.var_b[vi], &pb, @intCast(vi), 0)) |p| {
             c.var_pack_zt[vi] = p.zt;
             c.var_pack_shape[vi] = p.shape;

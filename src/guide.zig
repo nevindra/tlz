@@ -45,7 +45,7 @@ pub fn writeTo(w: *std.Io.Writer, topic: Topic, json: bool) !void {
 
 pub fn run(io: std.Io, topic: Topic, json: bool) !u8 {
     var outbuf: [16 * 1024]u8 = undefined;
-    var outw = std.Io.File.stdout().writer(io, &outbuf);
+    var outw = std.Io.File.stdout().writerStreaming(io, &outbuf);
     try writeTo(&outw.interface, topic, json);
     try outw.interface.flush();
     return 0;

@@ -390,7 +390,7 @@ pub fn writeLockStatusJson(w: *std.Io.Writer, st: VerifyStatus) !void {
 
 pub fn printLockStatusJson(io: std.Io, st: VerifyStatus) !void {
     var buf: [4096]u8 = undefined;
-    var fw = std.Io.File.stdout().writer(io, &buf);
+    var fw = std.Io.File.stdout().writerStreaming(io, &buf);
     try writeLockStatusJson(&fw.interface, st);
     try fw.interface.flush();
 }

@@ -33,7 +33,7 @@ pub const ProgressPrinter = struct {
         pp.last_s = t;
         var buf: [512]u8 = undefined;
         if (pp.json) {
-            var fw = std.Io.File.stdout().writer(pp.io, &buf);
+            var fw = std.Io.File.stdout().writerStreaming(pp.io, &buf);
             fw.interface.print("{{\"event\":\"progress\",\"depth\":{d},\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"elapsed\":{d:.3}}}\n", .{ st.depth, st.generated, st.distinct, st.queue, t }) catch return;
             fw.interface.flush() catch return;
         } else std.debug.print("Progress({d}) at {d:.1} s: {d} states generated, {d} distinct states found, {d} states left on queue.\n", .{ st.depth, t, st.generated, st.distinct, st.queue });
@@ -77,7 +77,7 @@ pub const Rep = struct {
                 r.setupJson(w, kind, msg, loc) catch {};
             } else {
                 var buf: [4096]u8 = undefined;
-                var fw = std.Io.File.stdout().writer(r.io, &buf);
+                var fw = std.Io.File.stdout().writerStreaming(r.io, &buf);
                 const w = &fw.interface;
                 r.setupJson(w, kind, msg, loc) catch {};
                 w.flush() catch {};
@@ -130,7 +130,7 @@ pub const Rep = struct {
                 w.writeAll("}\n") catch return 10;
             } else {
                 var buf: [2048]u8 = undefined;
-                var fw = std.Io.File.stdout().writer(r.io, &buf);
+                var fw = std.Io.File.stdout().writerStreaming(r.io, &buf);
                 const w = &fw.interface;
                 w.print("{{\"status\":\"{s}\",\"message\":", .{status}) catch return 10;
                 rt.jsonStr(w, msg) catch return 10;
@@ -329,7 +329,7 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
         try w.writeAll("\"ok\"");
     } else switch (res.outcome) {
         .ok => try w.writeAll("\"ok\""),
-        .invariant => try w.writeAll(if (is_cti) "\"cti\"" else if (trace != null and trace.?.len == 1) "\"invariant-init\"" else "\"invariant\""),
+        .invariant => try w.writeAll(if (is_cti) "\"cti\"" else if (trace != null and trace.?.len == 1 and !res.no_path) "\"invariant-init\"" else "\"invariant\""),
         .deadlock => try w.writeAll("\"deadlock\""),
         .property => try w.writeAll(if (res.prop_kind == .action_box) "\"action-property\"" else "\"liveness\""),
         .eval_error => try w.writeAll("\"error\""),
@@ -357,8 +357,9 @@ pub fn jsonResult(a: std.mem.Allocator, w: *std.Io.Writer, p: *const E.Program, 
             try w.writeAll(",\"hint\":\"the search stopped before exploring every state; no error was found in the states explored so far. Raise the bound or add a CONSTRAINT to make the state space finite\"");
         }
     }
-    const at_init = res.outcome == .invariant and trace != null and trace.?.len == 1;
-    try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and trace != null) trace.?.len else res.depth });
+    const at_init = res.outcome == .invariant and trace != null and trace.?.len == 1 and !res.no_path;
+    try w.print(",\"generated\":{d},\"distinct\":{d},\"queue\":{d},\"depth\":{d}", .{ res.generated, if (at_init) 1 else res.distinct, if (at_init) 1 else res.queue_left, if (at_init) 1 else if (res.outcome == .invariant and trace != null and !res.no_path) trace.?.len else res.depth });
+    if (res.no_path) try w.writeAll(",\"hint\":\"a bound (-timeout, -maxmem) was reached before the path to this state was found: the trace is the violating state alone. Raise the bound for the whole trace\"");
     if (res.outcome == .property) {
         if (res.back_to) |k| try w.print(",\"loopTo\":{d}", .{k}) else try w.writeAll(",\"loopTo\":-1");
         if (res.jumped) try w.print(",\"hint\":\"{s}\"", .{rt.jumped_note});

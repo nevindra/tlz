@@ -455,7 +455,7 @@ fn fail(io: std.Io, o: Opts, f: Failure, line_base: u32) !u8 {
             try writeFailJson(w, f, in_expr);
         } else {
             var buf: [4096]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &buf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &buf);
             try writeFailJson(&fw.interface, f, in_expr);
             try fw.interface.flush();
         }
@@ -474,7 +474,7 @@ fn writeOut(io: std.Io, o: Opts, data: []const u8) !void {
         try ow.writeAll(data);
     } else {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         try fw.interface.writeAll(data);
         try fw.interface.flush();
     }
@@ -773,7 +773,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
             try ow.writeAll(out_buf.written());
         } else {
             var buf: [4096]u8 = undefined;
-            var fw = std.Io.File.stdout().writer(io, &buf);
+            var fw = std.Io.File.stdout().writerStreaming(io, &buf);
             try fw.interface.writeAll(out_buf.written());
             try fw.interface.flush();
         }
@@ -903,7 +903,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, p: *E.Program, o: Opts, line_base: 
         try ow.writeAll(out_buf.written());
     } else {
         var buf: [4096]u8 = undefined;
-        var fw = std.Io.File.stdout().writer(io, &buf);
+        var fw = std.Io.File.stdout().writerStreaming(io, &buf);
         try fw.interface.writeAll(out_buf.written());
         try fw.interface.flush();
     }
